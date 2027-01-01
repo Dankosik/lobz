@@ -5,7 +5,7 @@ fuzzing findings are welcome.
 
 ## Development setup
 
-`lobz` targets Rust Edition 2024 (`rust-version = "1.88"`).
+`lobz` targets Rust Edition 2024 (`rust-version = "1.101"`).
 
 ```sh
 # Run the full test suite (core + Arrow + CLI + doctests)
@@ -15,8 +15,8 @@ cargo test --doc
 
 # Lint and formatting checks
 cargo fmt --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo clippy --all-targets --no-default-features -- -D warnings
+CARGO_BUILD_WARNINGS=deny cargo clippy --all-targets --all-features
+CARGO_BUILD_WARNINGS=deny cargo clippy --all-targets --no-default-features
 ```
 
 ## Guidelines

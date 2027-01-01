@@ -99,10 +99,7 @@ fn core_roundtrip_exercises_all_quantity_commands_and_ring_wrap() -> Result<()> 
     assert_f64_bits_eq(&decoded.qty, &qty);
 
     // Enforcing max_rows strictly fails closed with LimitExceeded.
-    assert!(matches!(
-        decode_book(&encoded, n - 1),
-        Err(Error::LimitExceeded(_))
-    ));
+    std::assert_matches!(decode_book(&encoded, n - 1), Err(Error::LimitExceeded(_)));
     Ok(())
 }
 
@@ -133,10 +130,7 @@ fn core_rejects_header_mutations_truncation_and_trailing_bytes() -> Result<()> {
     // Appended trailing byte must fail CRC.
     let mut with_tail = encoded.clone();
     with_tail.push(0);
-    assert!(matches!(
-        decode_book(&with_tail, 16),
-        Err(Error::CorruptData(_))
-    ));
+    std::assert_matches!(decode_book(&with_tail, 16), Err(Error::CorruptData(_)));
 
     // Flipping any byte must fail CRC.
     for pos in 0..encoded.len() {
@@ -154,8 +148,9 @@ fn core_rejects_header_mutations_truncation_and_trailing_bytes() -> Result<()> {
         mutated[idx] = val;
         let crc = crc32fast::hash(&mutated);
         mutated.extend_from_slice(&crc.to_le_bytes());
-        assert!(
-            matches!(decode_book(&mutated, 16), Err(Error::CorruptData(_))),
+        std::assert_matches!(
+            decode_book(&mutated, 16),
+            Err(Error::CorruptData(_)),
             "accepted header mutation at byte {idx}"
         );
     }

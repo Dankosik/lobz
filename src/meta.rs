@@ -92,9 +92,9 @@ fn read_lane(src: &mut &[u8], values: &mut [i64]) -> Result<()> {
 
 fn interval(rows: &[Frame]) -> u64 {
     let mut sample: Vec<_> = rows
-        .windows(2)
+        .array_windows::<2>()
         .take(8192)
-        .filter_map(|x| x[1].ts.checked_sub(x[0].ts).filter(|&v| v > 0))
+        .filter_map(|[prev, next]| next.ts.checked_sub(prev.ts).filter(|&v| v > 0))
         .collect();
     sample.sort_unstable();
     sample
@@ -489,7 +489,7 @@ mod tests {
             cts: 1_700_000_000_001_000_000 + i * 10_000_000 + (i % 13) * 1_000,
             u: i + 1,
             seq: i * 57,
-            snap: u8::from(i % 1000 == 0),
+            snap: u8::from(i.is_multiple_of(1000)),
             bids: (i % 4) as u32,
             asks: 1 + (i % 7) as u32,
         }));

@@ -113,6 +113,7 @@ impl EncodeModel {
 /// - `Small` (`alphabet <= 16`): zero heap allocation, branchless CDF scan.
 /// - `Binary` (`alphabet > 16`, cold): compact CDF slice with binary search.
 /// - `Lookup` (`alphabet > 16`, hot): lazily promoted O(1) 4 KiB lookup table.
+#[cfg_attr(test, derive(Debug))]
 pub(crate) enum DecodeModel {
     Small {
         cdf: [u16; SMALL_ALPHABET + 1],
@@ -301,11 +302,10 @@ impl<'a> Decoder<'a> {
         let (sym, cdf, freq) = model.lookup(slot);
         self.state = u32::from(freq) * (self.state >> SCALE_BITS) + u32::from(slot - cdf);
         if self.state < RANS_L {
-            let (&word, rest) = self
+            let &word = self
                 .words
-                .split_last()
+                .split_off_last()
                 .ok_or_else(|| Error::corrupt("truncated rANS stream"))?;
-            self.words = rest;
             self.state = (self.state << 16) | u32::from(u16::from_le_bytes(word));
             if self.state < RANS_L {
                 return Err(Error::corrupt("underflowed rANS state"));
@@ -317,12 +317,9 @@ impl<'a> Decoder<'a> {
     /// Verifies that the entire compressed stream was consumed and the decoder
     /// returned to the exact sentinel state [`RANS_L`].
     pub(crate) fn finish(self) -> Result<()> {
-        if !self.words.is_empty() || self.state != RANS_L {
-            return Err(Error::corrupt(
-                "rANS stream did not terminate cleanly at sentinel state",
-            ));
-        }
-        Ok(())
+        (self.words.is_empty() && self.state == RANS_L).ok_or_else(|| {
+            Error::corrupt("rANS stream did not terminate cleanly at sentinel state")
+        })
     }
 }
 
@@ -360,13 +357,13 @@ mod tests {
     #[test]
     fn decode_model_variants_match_cdf_for_every_quantile() -> Result<()> {
         for alphabet in [2usize, 8, SMALL_ALPHABET, SMALL_ALPHABET + 1, 64, 256] {
-            let counts: Vec<u32> = (0..alphabet).map(|i| ((i * 37) % 19 + 1) as u32).collect();
+            let counts: Vec<u32> = Vec::from_fn(alphabet, |i| ((i * 37) % 19 + 1) as u32);
             let freqs = quantize(&counts)?;
             let mut model = DecodeModel::from_prefix_frequencies(&freqs[..freqs.len() - 1])?;
             if alphabet <= SMALL_ALPHABET {
-                assert!(matches!(model, DecodeModel::Small { .. }));
+                std::assert_matches!(model, DecodeModel::Small { .. });
             } else {
-                assert!(matches!(model, DecodeModel::Binary { .. }));
+                std::assert_matches!(model, DecodeModel::Binary { .. });
             }
 
             let mut expected = Vec::with_capacity(SCALE as usize);
@@ -384,7 +381,7 @@ mod tests {
                 assert_eq!(model.lookup(q), expected[usize::from(q)]);
             }
             if alphabet > SMALL_ALPHABET {
-                assert!(matches!(model, DecodeModel::Lookup { .. }));
+                std::assert_matches!(model, DecodeModel::Lookup { .. });
                 for q in 0..SCALE as u16 {
                     assert_eq!(model.lookup(q), expected[usize::from(q)]);
                 }

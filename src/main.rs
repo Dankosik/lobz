@@ -108,7 +108,7 @@ fn run() -> Result<()> {
             let src = File::open(&input)?;
             let dir = output
                 .parent()
-                .filter(|p| !p.as_os_str().is_empty())
+                .filter(|p| !p.is_empty())
                 .unwrap_or(Path::new("."));
             let tmp = NamedTempFile::new_in(dir)?;
             {
@@ -143,7 +143,7 @@ fn run() -> Result<()> {
             let info = options.inspect(&mut reader)?;
             let dir = output
                 .parent()
-                .filter(|p| !p.as_os_str().is_empty())
+                .filter(|p| !p.is_empty())
                 .unwrap_or(Path::new("."));
             let tmp = NamedTempFile::new_in(dir)?;
             {
@@ -222,8 +222,7 @@ fn main() {
     }
 }
 
-#[allow(dead_code)]
-fn _assert_error_is_send_sync() {
-    fn assert_ss<T: Send + Sync>() {}
+const _: () = {
+    const fn assert_ss<T: Send + Sync>() {}
     assert_ss::<Error>();
-}
+};

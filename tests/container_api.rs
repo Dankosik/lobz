@@ -31,32 +31,26 @@ fn make_bybit_batch(start_ts: i64, rows: usize) -> RecordBatch {
         Field::new("price", DataType::Float64, false),
         Field::new("qty", DataType::Float64, false),
     ]));
-    let ts: Vec<i64> = (0..rows).map(|i| start_ts + (i as i64 / 4) * 50).collect();
+    let ts: Vec<i64> = Vec::from_fn(rows, |i| start_ts + (i as i64 / 4) * 50);
     let cts: Vec<i64> = ts.iter().map(|&t| t - 3).collect();
-    let u: Vec<i64> = (0..rows).map(|i| 100 + (i as i64 / 4)).collect();
-    let seq: Vec<i64> = (0..rows).map(|i| 9000 + (i as i64 / 4) * 11).collect();
-    let snap: Vec<bool> = (0..rows).map(|i| i < 4).collect();
-    let side: Vec<&str> = (0..rows)
-        .map(|i| if i % 4 < 2 { "bid" } else { "ask" })
-        .collect();
-    let price: Vec<f64> = (0..rows)
-        .map(|i| {
-            if i % 4 < 2 {
-                100.0 - (i % 2) as f64 * 0.05
-            } else {
-                100.05 + (i % 2) as f64 * 0.05
-            }
-        })
-        .collect();
-    let qty: Vec<f64> = (0..rows)
-        .map(|i| {
-            if i % 7 == 0 {
-                0.0
-            } else {
-                (1 + (i % 9)) as f64 * 1.25
-            }
-        })
-        .collect();
+    let u: Vec<i64> = Vec::from_fn(rows, |i| 100 + (i as i64 / 4));
+    let seq: Vec<i64> = Vec::from_fn(rows, |i| 9000 + (i as i64 / 4) * 11);
+    let snap: Vec<bool> = Vec::from_fn(rows, |i| i < 4);
+    let side: Vec<&str> = Vec::from_fn(rows, |i| if i % 4 < 2 { "bid" } else { "ask" });
+    let price: Vec<f64> = Vec::from_fn(rows, |i| {
+        if i % 4 < 2 {
+            100.0 - (i % 2) as f64 * 0.05
+        } else {
+            100.05 + (i % 2) as f64 * 0.05
+        }
+    });
+    let qty: Vec<f64> = Vec::from_fn(rows, |i| {
+        if i.is_multiple_of(7) {
+            0.0
+        } else {
+            (1 + (i % 9)) as f64 * 1.25
+        }
+    });
     RecordBatch::try_new(
         schema,
         vec![
@@ -248,10 +242,10 @@ fn blocked_multi_worker_inspect_verify_and_indexed_range_skip() -> Result<()> {
     assert_eq!(empty.len(), 0);
 
     // Inverted range fails closed with InvalidOptions.
-    assert!(matches!(
+    std::assert_matches!(
         opts.decode_range(Cursor::new(&archive), Some(hi), Some(lo), |_| Ok(())),
         Err(Error::InvalidOptions(_))
-    ));
+    );
 
     // Falsifiable proof that `decode_range` genuinely skips non-overlapping parts:
     // corrupt a byte inside part 4 (far after `hi = 17_500`) — `decode_range` for
@@ -268,23 +262,23 @@ fn blocked_multi_worker_inspect_verify_and_indexed_range_skip() -> Result<()> {
         Ok(())
     })?;
     assert_eq!(concat_all(&skipped), expected_range);
-    assert!(matches!(
+    std::assert_matches!(
         opts.verify(Cursor::new(&corrupted)),
         Err(Error::CorruptData(_))
-    ));
-    assert!(matches!(
+    );
+    std::assert_matches!(
         opts.decode(Cursor::new(&corrupted), |_| Ok(())),
         Err(Error::CorruptData(_))
-    ));
+    );
 
     // Conversely, corrupting a selected part (part 2) MUST be caught by `decode_range`!
     let mut corrupted_hit = archive.clone();
     let p2 = written_parts[2];
     corrupted_hit[(p2.offset + u64::from(p2.len) / 2) as usize] ^= 0xFF;
-    assert!(matches!(
+    std::assert_matches!(
         opts.decode_range(Cursor::new(&corrupted_hit), Some(lo), Some(hi), |_| Ok(())),
         Err(Error::CorruptData(_))
-    ));
+    );
     Ok(())
 }
 
@@ -310,14 +304,14 @@ fn footer_tampering_and_limits_fail_closed() -> Result<()> {
     let crc = crc32fast::hash(&tampered[..body_len]);
     tampered[body_len..].copy_from_slice(&crc.to_le_bytes());
 
-    assert!(matches!(
+    std::assert_matches!(
         opts.inspect(Cursor::new(&tampered)),
         Err(Error::CorruptData(_))
-    ));
-    assert!(matches!(
+    );
+    std::assert_matches!(
         opts.decode(Cursor::new(&tampered), |_| Ok(())),
         Err(Error::CorruptData(_))
-    ));
+    );
 
     // Tighter row limit on read must fail with LimitExceeded.
     let tight = Options {
@@ -325,10 +319,10 @@ fn footer_tampering_and_limits_fail_closed() -> Result<()> {
         rows: 30,
         max_bytes: 8 << 20,
     };
-    assert!(matches!(
+    std::assert_matches!(
         tight.decode(Cursor::new(&archive), |_| Ok(())),
         Err(Error::LimitExceeded(_))
-    ));
+    );
     Ok(())
 }
 

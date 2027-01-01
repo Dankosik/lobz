@@ -24,7 +24,7 @@ fn inv(x: u64) -> i64 {
 
 #[inline]
 fn width(n: u64) -> u32 {
-    64 - n.leading_zeros()
+    n.bit_width()
 }
 
 // Dense direct arrays for compact/populated grids (up to 16k ticks when rows
@@ -151,9 +151,7 @@ impl Grid {
             s.clear(self.extent);
         }
         if wide {
-            let s = self
-                .summary
-                .get_or_insert_with(|| Box::new(Summary::default()));
+            let s = self.summary.get_or_insert_default();
             s.ensure_len(n);
         }
         self.words.clear();
@@ -847,7 +845,10 @@ pub(crate) fn transfer<C: Stream>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hot inner loop avoids bundling disjoint mutable borrows into a wrapper struct"
+)]
 fn transfer_with<C: Stream, L: LevelAccess>(
     io: &mut C,
     grids: &mut [Grid; 2],

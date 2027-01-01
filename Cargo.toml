@@ -2,10 +2,9 @@
 name = "lobz"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.101"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Dankosik/lobz"
-homepage = "https://github.com/Dankosik/lobz"
 description = "Lossless compression codec and seekable archive format for Level-2 (L2) limit order-book update streams"
 keywords = ["compression", "orderbook", "lob", "market-data", "rans"]
 categories = ["compression", "encoding", "finance"]
@@ -42,6 +41,12 @@ proptest = "1.12.0"
 
 [lints.rust]
 unsafe_code = "forbid"
+unnameable_types = "warn"
+dead_code_pub_in_binary = "warn"
+raw_borrows_via_references = "warn"
+
+[lints.cargo]
+unused_dependencies = "warn"
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
@@ -58,3 +63,4 @@ too_many_lines = "allow"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+trim-paths = "object"

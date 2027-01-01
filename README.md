@@ -1,0 +1,218 @@
+# lobz
+
+**Lossless compression codec and seekable archive format for Level-2 (L2) limit order-book update streams.**
+
+`lobz` models the live state of an order book — active price levels, best-price anchors, per-level quantity history, short-lived order cancellations, and recent lot sizes — then entropy-codes the residuals with a self-contained, deterministic 12-bit rANS coder and Pcodec metadata lanes.
+
+- **~3.3× smaller than Parquet + Zstd-12** and **~1.6× smaller than Pcodec** on real multi-million-row exchange L2 feeds — bit-exact down to IEEE-754 `f64` bit patterns.
+- **Fast streaming writes and low memory:** ~1.15 s to compress 15.8M rows (836 MB Arrow IPC → 31.1 MB) on 4 threads; ~130 MiB peak RSS in single-threaded streaming mode.
+- **O(1) metadata & indexed time-range reads:** `LOBZ` containers append a `LOBX` per-part `[min_ts, max_ts]` footer index (~1 KiB for 32 parts) so 1% time-window queries skip non-overlapping parts directly via `Seek`.
+- **Zero `unsafe` code (`#![forbid(unsafe_code)]`)** and minimal dependencies: the core slice API (`--no-default-features`) depends only on `pco` and `crc32fast`.
+- **Dual-licensed** under `MIT OR Apache-2.0`.
+
+> **Status: source-only preview.** No crate release or frozen wire version has been published yet. The codec, format ([SPEC.md](SPEC.md)), and performance optimizations are actively evolving; build directly from source.
+
+---
+
+## Benchmarks
+
+Measured locally on **Apple M5 Pro (macOS arm64, Rust 1.101.0 release)** across three public single-instrument L2 feeds totaling **15,796,740 rows** (**835.67 MB** uncompressed Arrow IPC):
+
+- **Bybit `LTCUSDT`**: 5,853,409 rows, 8 columns (`ts`, `cts`, `u`, `seq`, `is_snapshot`, `side`, `price`, `qty`)
+- **Binance `AVAX`**: 3,943,331 rows, 6 columns (`timestamp`, `receipt_timestamp`, `sequence_number`, `side_is_bid`, `price`, `size`)
+- **Bybit `BTCUSDT`** (Tardis schema): 6,000,000 rows, 8 columns (`exchange`, `symbol`, `timestamp`, `local_timestamp`, `is_snapshot`, `side`, `price`, `amount`)
+
+Every codec below passed exact lossless roundtrip verification (schema, row order, and exact `f64::to_bits()`). Times are sums of per-table medians (after warmup) for file-to-file Arrow IPC → archive → Arrow IPC; RSS is the maximum child-process peak (`wait4`).
+
+### 1. Full L2 tables (all 6–8 columns)
+
+| Codec / mode | Total size | Bytes / row | Pack | Unpack | 1% time slice | Peak RSS (pack / unpack) |
+|---|---:|---:|---:|---:|---:|---:|
+| Arrow IPC (uncompressed) | 835.67 MB | 52.90 | — | — | — | — |
+| Arrow IPC + Zstd-3 (1t) | 151.30 MB | 9.58 | 1.21 s | 0.61 s | — | 42 / 8 MiB |
+| Parquet + Zstd-3 (524k, 1t) | 109.63 MB | 6.94 | 2.54 s | 1.67 s | — | 876 / 581 MiB |
+| Parquet + Zstd-12 (524k, 1t) | 101.37 MB | 6.42 | 10.10 s | 1.34 s | — | 876 / 578 MiB |
+| Parquet + Zstd-12 (524k, 4t) | 101.37 MB | 6.42 | 3.44 s | 1.15 s | — | 926 / 618 MiB |
+| Parquet + Zstd-19 (524k, 1t) | 92.92 MB | 5.88 | 73.35 s | 1.67 s | — | 876 / 575 MiB |
+| Pcodec raw `f64` (524k, 1t) | 51.26 MB | 3.25 | 1.96 s | 0.50 s | — | 788 / 65 MiB |
+| Pcodec scaled `i64` (524k, 1t) | 48.48 MB | 3.07 | 1.81 s | **0.43 s** | — | 783 / 64 MiB |
+| Aura 1.1.0 *(ref., 4t)*¹ | 34.23 MB | 2.17 | 2.79 s | 0.95 s | 0.52 s | 524 / 586 MiB |
+| **lobz (`524k`, 1t)** | **31.14 MB** | **1.97** | 3.24 s | 3.80 s | **0.37 s** | **128 / 130 MiB** |
+| **lobz (`524k`, 4t)** | **31.14 MB** | **1.97** | **1.15 s** | 1.64 s | 0.43 s | 389 / 360 MiB |
+| **lobz (`--single`, 1t)** | **29.86 MB** | **1.89** | 3.63 s | 3.42 s | — | 939 / 591 MiB |
+
+*¹Aura 1.1.0 sizes and file-to-file 4-thread timings measured on the same machine and identical three tables.*
+
+**Why `lobz` beats scaled Pcodec by ~36%:** even after scaling floats to integer ticks/lots, Pcodec spends **35.83 MB (74% of its entire file)** on `price` and `qty` alone because column-wise codecs do not track active book levels or level histories. `lobz` stores the entire 6–8-column table in **29.86–31.14 MB**.
+
+### 2. Core 5-column L2 stream `[ts, side, price, size, u]` vs Bookpack (`bk1` / `f3`)
+
+Because [Bookpack](https://github.com/ndidichenko/bookpack)'s specialized order-book codecs (`bk1` arithmetic coder and `f3` fast codec) activate specifically on 5-column JSONL feeds, we also ran a dedicated head-to-head on the exact 5-column core of all three tables (15,796,740 rows):
+
+| Codec / mode | Total size | `LTC` / `AVAX` / `BTC`, MB | Pack (1t / 4t) | Read / Unpack (1t / 4t) |
+|---|---:|---|---:|---:|
+| Parquet + Zstd-12 (524k) | 87.99 MB | 28.74 / 24.58 / 34.66 | 8.40 s / — | 0.87 s / — |
+| Pcodec scaled `i64` (524k) | 44.20 MB | 15.68 / 12.69 / 15.83 | 1.34 s / — | 0.62 s / — |
+| Bookpack `fast` (`f3`)² | 37.95 MB | 10.68 / 10.44 / 16.83 | 27.20 s / 21.15 s | **0.32 s / 0.12 s** *(in-mem)* |
+| Bookpack `balanced` (`bk1`/auto)² | 29.68 MB | **8.36** / 9.25 / 12.07 | 123.10 s / 64.44 s | 24.81 s / 11.20 s *(in-mem)* |
+| **lobz (`524k`)** | **28.26 MB** | 9.38 / **8.57** / **10.31** | **2.27 s / 0.93 s** | 2.40 s / 1.18 s *(to IPC)* |
+| **lobz (`--single`)** | **27.00 MB** | 8.98 / **8.25** / **9.77** | 2.59 s / — | 2.85 s / — *(to IPC)* |
+
+*²Bookpack `pack` reads gzipped JSONL and runs its first-reader check (`--verify-later` disables only the second reader); Bookpack read times measure in-memory `read_records(check=False)` without rebuilding JSON or writing Arrow IPC. On `LTC` (`bk1`), Bookpack is 7% smaller than `lobz --single` at ~66× slower pack / ~17× slower read; on `AVAX` (`bk1`), `lobz` is 7–11% smaller and tens of times faster; on `BTC` (no exchange `u`), Bookpack's trial fell back from `bk1` to `xz`.*
+
+### Honest trade-offs
+
+- **Where `lobz` shines:** long single-instrument L2 archives (hundreds of thousands to millions of updates), archival storage cost, fast ingestion/packing, low streaming RAM, and indexed timestamp slicing (`decode_range`).
+- **Where another format is better:**
+  - If **maximum full-table decode throughput** matters more than storage size, **Pcodec** decodes ~6–9× faster single-threaded (at ~1.6× the size).
+  - If you are archiving **thousands of tiny multi-symbol fragments** mixed in small groups (dozens of updates per book before resetting), static per-part rANS tables and headers add overhead — adaptive byte/context coders or general columnar formats can beat `lobz` there.
+  - `lobz` targets **Level-2 (aggregated price-level)** books with exact decimal prices/quantities (`0..=9` decimal places, price span `<= 2^20` ticks per part); it is not designed for L3 order-by-order feeds or arbitrary floating-point scientific data.
+
+---
+
+## Try it yourself in 5 seconds (synthetic benchmark)
+
+No market data files required:
+
+```sh
+cargo run --release --no-default-features --example bench_synthetic
+```
+
+On Apple M5 Pro this compresses 500,000 synthetic L2 rows (20.5 MB raw) down to ~0.75 MB (`1.50 bytes/row`, 27× ratio) with bit-exact `f64` verification.
+
+---
+
+## CLI Usage
+
+Build from source:
+
+```sh
+cargo build --release --bin lobz
+```
+
+```sh
+# Compress an Arrow IPC table into a seekable LOBZ container (524k rows/part, 4 workers)
+lobz pack --workers 4 --rows 524288 book.ipc book.lobz
+
+# Or pack as a single standalone LOBP part for maximum compression
+lobz pack --single --rows 10000000 --max-bytes 536870912 book.ipc book.lobp
+
+# Inspect schema, row counts, timestamp bounds, and part index in O(1)
+lobz info book.lobz
+
+# Verify container CRC32, LOBX footer index, per-part CRC32, and lossless decoding
+lobz verify --workers 4 book.lobz
+
+# Restore the full table back to Arrow IPC
+lobz unpack --workers 4 book.lobz restored.ipc
+
+# Extract only an inclusive timestamp slice (skips non-overlapping parts via LOBX index)
+lobz unpack --workers 4 --from-ts 1748750000000 --to-ts 1748750600000 book.lobz slice.ipc
+```
+
+---
+
+## Rust Library Usage
+
+### Core API (zero Arrow dependency)
+
+Use `default-features = false` in `Cargo.toml` (via a local `path` or `git` dependency):
+
+```rust
+use lobz::core::{BookSlice, decode_book, encode_book};
+
+let ts = [1_748_736_000_000i64; 3];
+let is_bid = [true, true, false];
+let price = [100.0, 99.5, 100.5];
+let qty = [12.5, 4.0, 8.25];
+
+let bytes = encode_book(&BookSlice {
+    ts: &ts,
+    cts: None,
+    u: None,
+    seq: None,
+    is_snapshot: None,
+    is_bid: &is_bid,
+    price: &price,
+    qty: &qty,
+})?;
+
+let restored = decode_book(&bytes, 1024)?;
+assert_eq!(restored.price, price);
+assert_eq!(restored.qty, qty);
+```
+
+### Arrow Table & Seekable Container API (`feature = "arrow"`, default)
+
+```rust
+use lobz::{Format, Options};
+use std::io::Cursor;
+
+let options = Options {
+    workers: 4,
+    rows: 524_288,
+    max_bytes: 128 << 20,
+};
+
+let mut archive = Vec::new();
+let parts = options.encode(batches.into_iter().map(Ok), &mut archive, Format::Blocked)?;
+
+// O(1) footer inspection without decoding any part payloads
+let info = options.inspect(Cursor::new(&archive))?;
+println!("{} rows across {} parts", info.total_rows, info.parts.len());
+
+// Indexed time-range scan (inclusive bounds)
+options.decode_range(Cursor::new(&archive), Some(t0), Some(t1), |batch| {
+    // process matching rows
+    Ok(())
+})?;
+```
+
+---
+
+## How lobz Works
+
+```
+Arrow RecordBatch / BookSlice
+  │
+  ├──► Frame grouper (ts, cts, u, seq, snap, bid_count, ask_count)
+  │       └─► Pcodec metadata lanes (GCD time units, tick+phase clock,
+  │           conditioned side counts, lag buckets, linear seq rate forecast)
+  │
+  └──► Decimal-to-integer scaling + GCD tick grid (price_lo, price_step, span)
+          └─► Stateful L2 predictor (per side):
+                • Active-level bitmap (rank/select + best-bid/ask & edge offsets)
+                • Per-level state (last, older, 12-slot signed lifetime FIFO)
+                • 4,096-entry recent-lot ring + frequency-ordered vocabulary
+                └─► 2-pass cost-minimizing encoder
+                      └─► 17,376 sparse contexts → 12-bit rANS + split literal bit tape
+                            └─► CRC32-checked LOBP parts + LOBX seekable time index
+```
+
+For the full bit-level wire format, see [SPEC.md](SPEC.md).
+
+---
+
+## Testing, Fuzzing, and Verification
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo clippy --all-targets --no-default-features -- -D warnings
+cargo test --no-default-features
+cargo test --all-features
+cargo test --doc --all-features
+```
+
+LibFuzzer targets live under `fuzz/` (`decode_core` and `decode_container`); see [SECURITY.md](SECURITY.md) for decoder safety bounds.
+
+---
+
+## License
+
+Dual-licensed under either:
+
+- MIT License ([LICENSE-MIT](LICENSE-MIT))
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+
+at your option.

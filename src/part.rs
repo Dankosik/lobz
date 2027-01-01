@@ -1,0 +1,600 @@
+//! Versioned `LOBP` v1 part framing for Apache Arrow `RecordBatch` tables.
+
+use crate::{
+    codec::{RawInput, Scratch, take},
+    error::{Error, Result},
+};
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+    TimestampSecondArray,
+    builder::{BooleanBuilder, StringBuilder},
+};
+use arrow_ipc::{
+    MetadataVersion,
+    convert::try_schema_from_ipc_buffer,
+    writer::{DictionaryTracker, IpcDataGenerator, IpcWriteOptions, write_message},
+};
+use arrow_schema::{DataType, Schema, SchemaRef, TimeUnit};
+use arrow_select::filter::filter_record_batch;
+use std::{collections::HashMap, sync::Arc};
+
+/// Magic bytes prefixing every standalone `LOBP` part.
+pub const PART_MAGIC: &[u8; 4] = b"LOBP";
+/// Wire format version for `LOBP` parts.
+pub const PART_VERSION: u8 = 1;
+
+/// Metadata extracted from a `LOBP` v1 part header without decoding its payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PartHeader {
+    pub(crate) rows: u32,
+    pub(crate) min_ts: i64,
+    pub(crate) max_ts: i64,
+    pub(crate) schema: SchemaRef,
+}
+
+/// Summary returned by [`encode`] so container writers can build the seekable footer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PartStats {
+    pub(crate) rows: u32,
+    pub(crate) min_ts: i64,
+    pub(crate) max_ts: i64,
+}
+
+pub(crate) fn encode(
+    batch: &RecordBatch,
+    scratch: &mut Scratch,
+    out: &mut Vec<u8>,
+) -> Result<PartStats> {
+    out.clear();
+    let rows = batch.num_rows();
+    if rows == 0 || rows > i32::MAX as usize || batch.columns().iter().any(|a| a.null_count() != 0)
+    {
+        return Err(Error::invalid_input(
+            "LOBP part must have 1..=i32::MAX rows and zero nulls",
+        ));
+    }
+    let schema = batch.schema_ref();
+    let layout = Layout::parse(schema)?;
+
+    let ts = integer_values(batch.column(layout.ts))?;
+    let mut min_ts = i64::MAX;
+    let mut max_ts = i64::MIN;
+    for &t in ts {
+        min_ts = min_ts.min(t);
+        max_ts = max_ts.max(t);
+    }
+
+    let options = IpcWriteOptions::try_new(8, false, MetadataVersion::V5)?;
+    let ipc = IpcDataGenerator::default().schema_to_bytes_with_dictionary_tracker(
+        schema,
+        &mut DictionaryTracker::new(true),
+        &options,
+    );
+
+    out.extend_from_slice(PART_MAGIC);
+    out.extend_from_slice(&[PART_VERSION, 0, 0, 0]);
+    out.extend_from_slice(&(rows as u32).to_le_bytes());
+    out.extend_from_slice(&min_ts.to_le_bytes());
+    out.extend_from_slice(&max_ts.to_le_bytes());
+    let schema_len_pos = out.len();
+    out.extend_from_slice(&0u32.to_le_bytes());
+    let (length, _) = write_message(&mut *out, ipc, &options)?;
+    let schema_len = u32::try_from(length)
+        .map_err(|_| Error::LimitExceeded("Arrow schema IPC exceeds u32 length"))?;
+    out[schema_len_pos..schema_len_pos + 4].copy_from_slice(&schema_len.to_le_bytes());
+
+    // Arrow IPC can normalize distinct in-memory schemas (e.g. empty timezone to None).
+    if try_schema_from_ipc_buffer(&out[schema_len_pos + 4..])? != **schema {
+        return Err(Error::unsupported_schema(
+            "Arrow IPC roundtrip does not preserve this schema",
+        ));
+    }
+
+    for &i in &layout.constants {
+        let text = array::<StringArray>(batch.column(i))?;
+        let first = text.value(0);
+        if text.iter().any(|value| value != Some(first)) {
+            return Err(Error::invalid_input(format!(
+                "column `{}` must contain a single constant string per LOBP part",
+                schema.field(i).name()
+            )));
+        }
+        let slen = u32::try_from(first.len())
+            .map_err(|_| Error::LimitExceeded("constant string exceeds u32 length"))?;
+        out.extend_from_slice(&slen.to_le_bytes());
+        out.extend_from_slice(first.as_bytes());
+    }
+
+    let bid_owned = if batch.column(layout.side).data_type() == &DataType::Boolean {
+        array::<BooleanArray>(batch.column(layout.side))?.clone()
+    } else {
+        let sides = array::<StringArray>(batch.column(layout.side))?;
+        let mut bits = BooleanBuilder::with_capacity(rows);
+        for value in sides {
+            bits.append_value(match value {
+                Some("bid") => true,
+                Some("ask") => false,
+                _ => {
+                    return Err(Error::invalid_input(
+                        "side column must contain only \"bid\" or \"ask\"",
+                    ));
+                }
+            });
+        }
+        bits.finish()
+    };
+
+    let cts = match layout.cts {
+        Some(idx) => integer_values(batch.column(idx))?,
+        None => ts,
+    };
+    let u = layout
+        .u
+        .map(|i| integer_values(batch.column(i)))
+        .transpose()?;
+    let seq = layout
+        .seq
+        .map(|i| integer_values(batch.column(i)))
+        .transpose()?;
+    let snap_arr = layout
+        .snap
+        .map(|i| array::<BooleanArray>(batch.column(i)))
+        .transpose()?;
+    let price = array::<Float64Array>(batch.column(layout.price))?.values();
+    let qty = array::<Float64Array>(batch.column(layout.qty))?.values();
+
+    let raw = RawInput {
+        ts,
+        cts,
+        u,
+        seq,
+        snap: snap_arr.map(|a| move |i: usize| a.value(i)),
+        is_bid: |i: usize| bid_owned.value(i),
+        price,
+        qty,
+    };
+    scratch.pack_body(&raw, out)?;
+    let crc = crc32fast::hash(out);
+    out.extend_from_slice(&crc.to_le_bytes());
+
+    Ok(PartStats {
+        rows: rows as u32,
+        min_ts,
+        max_ts,
+    })
+}
+
+/// Parses and validates a `LOBP` v1 part header (including its CRC32 check)
+/// without decoding the compressed body.
+pub(crate) fn inspect_part(bytes: &[u8]) -> Result<PartHeader> {
+    let (data, crc) = bytes
+        .split_last_chunk::<4>()
+        .ok_or_else(|| Error::corrupt("truncated LOBP part checksum"))?;
+    if crc32fast::hash(data) != u32::from_le_bytes(*crc) {
+        return Err(Error::corrupt("LOBP part checksum mismatch"));
+    }
+    let mut body = data
+        .strip_prefix(PART_MAGIC)
+        .ok_or_else(|| Error::corrupt("invalid LOBP part magic"))?;
+    let [version, flags, r0, r1] = take(&mut body)?;
+    if version != PART_VERSION {
+        return Err(Error::corrupt(format!(
+            "unsupported LOBP part version {version} (expected {PART_VERSION})"
+        )));
+    }
+    if flags != 0 || r0 != 0 || r1 != 0 {
+        return Err(Error::corrupt("non-zero reserved flags in lobz header"));
+    }
+    let rows = u32::from_le_bytes(take(&mut body)?);
+    if rows == 0 || rows > i32::MAX as u32 {
+        return Err(Error::corrupt("invalid lobz row count"));
+    }
+    let min_ts = i64::from_le_bytes(take(&mut body)?);
+    let max_ts = i64::from_le_bytes(take(&mut body)?);
+    if min_ts > max_ts {
+        return Err(Error::corrupt("lobz header min_ts exceeds max_ts"));
+    }
+    let schema = Arc::new(try_schema_from_ipc_buffer(field_bytes(&mut body)?)?);
+    let _ = Layout::parse(&schema)?;
+    Ok(PartHeader {
+        rows,
+        min_ts,
+        max_ts,
+        schema,
+    })
+}
+
+pub(crate) fn decode(
+    bytes: &[u8],
+    max_rows: usize,
+    max_bytes: usize,
+    scratch: &mut Scratch,
+) -> Result<(RecordBatch, PartStats)> {
+    let (data, crc) = bytes
+        .split_last_chunk::<4>()
+        .ok_or_else(|| Error::corrupt("truncated LOBP part checksum"))?;
+    if crc32fast::hash(data) != u32::from_le_bytes(*crc) {
+        return Err(Error::corrupt("LOBP part checksum mismatch"));
+    }
+    let mut body = data
+        .strip_prefix(PART_MAGIC)
+        .ok_or_else(|| Error::corrupt("invalid LOBP part magic"))?;
+    let [version, flags, r0, r1] = take(&mut body)?;
+    if version != PART_VERSION {
+        return Err(Error::corrupt(format!(
+            "unsupported LOBP part version {version} (expected {PART_VERSION})"
+        )));
+    }
+    if flags != 0 || r0 != 0 || r1 != 0 {
+        return Err(Error::corrupt("non-zero reserved flags in lobz header"));
+    }
+    let rows_u32 = u32::from_le_bytes(take(&mut body)?);
+    let rows = rows_u32 as usize;
+    if rows == 0 || rows > i32::MAX as usize {
+        return Err(Error::corrupt("invalid lobz row count"));
+    }
+    if rows > max_rows {
+        return Err(Error::LimitExceeded(
+            "LOBP part exceeds configured row limit",
+        ));
+    }
+    let min_ts = i64::from_le_bytes(take(&mut body)?);
+    let max_ts = i64::from_le_bytes(take(&mut body)?);
+    if min_ts > max_ts {
+        return Err(Error::corrupt("lobz header min_ts exceeds max_ts"));
+    }
+    let schema = Arc::new(try_schema_from_ipc_buffer(field_bytes(&mut body)?)?);
+    let layout = Layout::parse(&schema)?;
+
+    // Account for expanded strings before allocating the output or decoding payload.
+    let mut budget = fixed_logical_bytes(&schema, rows, max_bytes)?;
+    let mut constants = Vec::with_capacity(layout.constants.len());
+    for _ in &layout.constants {
+        let raw = field_bytes(&mut body)?;
+        let value = std::str::from_utf8(raw)
+            .map_err(|_| Error::corrupt("non-UTF-8 constant string in LOBP part"))?;
+        budget = take_bytes(budget, string_column_bytes(rows, value.len())?)?;
+        constants.push(value);
+    }
+
+    let decoded = scratch.unpack_body(rows, body)?;
+
+    // Verify header min_ts/max_ts accurately reflect decoded timestamps.
+    let mut actual_min = i64::MAX;
+    let mut actual_max = i64::MIN;
+    for &t in &decoded.ts {
+        actual_min = actual_min.min(t);
+        actual_max = actual_max.max(t);
+    }
+    if actual_min != min_ts || actual_max != max_ts {
+        return Err(Error::corrupt(
+            "lobz header timestamp bounds do not match decoded timestamps",
+        ));
+    }
+
+    let mut columns: Vec<Option<ArrayRef>> = vec![None; schema.fields().len()];
+    let ty = |i: usize| schema.field(i).data_type();
+    columns[layout.ts] = Some(integer_array(ty(layout.ts), decoded.ts)?);
+    if let Some(i) = layout.cts {
+        columns[i] = Some(integer_array(ty(i), decoded.cts)?);
+    }
+    if let Some(i) = layout.u {
+        columns[i] = Some(integer_array(ty(i), decoded.u)?);
+    }
+    if let Some(i) = layout.seq {
+        columns[i] = Some(integer_array(ty(i), decoded.seq)?);
+    }
+    if let Some(i) = layout.snap {
+        columns[i] = Some(Arc::new(BooleanArray::from(decoded.is_snapshot)));
+    }
+    columns[layout.side] = Some(if ty(layout.side) == &DataType::Boolean {
+        Arc::new(BooleanArray::from(decoded.is_bid))
+    } else {
+        let mut sides = StringBuilder::with_capacity(rows, rows * 3);
+        for is_bid in decoded.is_bid {
+            sides.append_value(if is_bid { "bid" } else { "ask" });
+        }
+        Arc::new(sides.finish())
+    });
+    columns[layout.price] = Some(Arc::new(Float64Array::from(decoded.price)));
+    columns[layout.qty] = Some(Arc::new(Float64Array::from(decoded.qty)));
+    for (&i, value) in layout.constants.iter().zip(constants) {
+        let mut text = StringBuilder::with_capacity(rows, rows * value.len());
+        for _ in 0..rows {
+            text.append_value(value);
+        }
+        columns[i] = Some(Arc::new(text.finish()));
+    }
+
+    let arrays = columns
+        .into_iter()
+        .map(|col| col.ok_or_else(|| Error::corrupt("missing decoded column")))
+        .collect::<Result<Vec<_>>>()?;
+    let batch = RecordBatch::try_new(schema, arrays)?;
+    Ok((
+        batch,
+        PartStats {
+            rows: rows_u32,
+            min_ts,
+            max_ts,
+        },
+    ))
+}
+
+/// Filters `batch` to rows whose primary timestamp lies within `[min_ts, max_ts]`
+/// (inclusive on any specified bound).
+pub(crate) fn filter_time_range(
+    batch: &RecordBatch,
+    min_ts: Option<i64>,
+    max_ts: Option<i64>,
+) -> Result<RecordBatch> {
+    if min_ts.is_none() && max_ts.is_none() {
+        return Ok(batch.clone());
+    }
+    let layout = Layout::parse(batch.schema_ref())?;
+    let ts = integer_values(batch.column(layout.ts))?;
+    let lo = min_ts.unwrap_or(i64::MIN);
+    let hi = max_ts.unwrap_or(i64::MAX);
+    if ts.iter().all(|&t| t >= lo && t <= hi) {
+        return Ok(batch.clone());
+    }
+    let mut mask = BooleanBuilder::with_capacity(ts.len());
+    for &t in ts {
+        mask.append_value(t >= lo && t <= hi);
+    }
+    Ok(filter_record_batch(batch, &mask.finish())?)
+}
+
+pub(crate) fn check_size(batch: &RecordBatch, limit: usize) -> Result<usize> {
+    let rows = batch.num_rows();
+    let mut total = 0usize;
+    for col in batch.columns() {
+        let size = match col.data_type() {
+            DataType::Int64 | DataType::Timestamp(..) | DataType::Float64 => rows
+                .checked_mul(8)
+                .ok_or(Error::LimitExceeded("logical column bytes overflow"))?,
+            DataType::Boolean => rows,
+            DataType::Utf8 => {
+                let text = array::<StringArray>(col)?;
+                let offsets = text.value_offsets();
+                let chars = usize::try_from(offsets[rows] - offsets[0])
+                    .map_err(|_| Error::LimitExceeded("string length overflow"))?;
+                rows.checked_add(1)
+                    .and_then(|n| n.checked_mul(4))
+                    .and_then(|n| n.checked_add(chars))
+                    .ok_or(Error::LimitExceeded("string column size overflow"))?
+            }
+            dt => {
+                return Err(Error::unsupported_schema(format!(
+                    "unsupported lobz column type {dt:?}"
+                )));
+            }
+        };
+        total = total
+            .checked_add(size)
+            .filter(|&n| n <= limit)
+            .ok_or(Error::LimitExceeded("part exceeds logical byte limit"))?;
+    }
+    Ok(total)
+}
+
+fn take_bytes(limit: usize, size: usize) -> Result<usize> {
+    limit.checked_sub(size).ok_or(Error::LimitExceeded(
+        "decoded part exceeds logical byte limit",
+    ))
+}
+
+fn string_column_bytes(rows: usize, bytes_per_row: usize) -> Result<usize> {
+    let chars = rows
+        .checked_mul(bytes_per_row)
+        .filter(|&n| i32::try_from(n).is_ok())
+        .ok_or(Error::LimitExceeded(
+            "decoded string buffer exceeds i32::MAX",
+        ))?;
+    rows.checked_add(1)
+        .and_then(|n| n.checked_mul(4))
+        .and_then(|n| n.checked_add(chars))
+        .ok_or(Error::LimitExceeded("decoded string column size overflow"))
+}
+
+fn fixed_logical_bytes(schema: &Schema, rows: usize, limit: usize) -> Result<usize> {
+    let mut left = limit;
+    for field in schema.fields() {
+        let size = match field.data_type() {
+            DataType::Int64 | DataType::Timestamp(..) | DataType::Float64 => rows
+                .checked_mul(8)
+                .ok_or(Error::LimitExceeded("logical column size overflow"))?,
+            DataType::Boolean => rows,
+            DataType::Utf8 if field.name() == "side" => string_column_bytes(rows, 3)?,
+            DataType::Utf8 => 0,
+            dt => {
+                return Err(Error::unsupported_schema(format!(
+                    "unsupported lobz column type {dt:?}"
+                )));
+            }
+        };
+        left = take_bytes(left, size)?;
+    }
+    Ok(left)
+}
+
+pub(crate) struct Layout {
+    pub(crate) ts: usize,
+    cts: Option<usize>,
+    u: Option<usize>,
+    seq: Option<usize>,
+    snap: Option<usize>,
+    side: usize,
+    price: usize,
+    qty: usize,
+    constants: Vec<usize>,
+}
+
+impl Layout {
+    /// Recognizes normalized L2 schemas by standard column roles:
+    /// - Required: primary timestamp (`ts` | `timestamp`), side (`side` Utf8 | `side_is_bid` Boolean),
+    ///   price (`price` Float64), quantity (`qty` | `size` | `amount` Float64).
+    /// - Optional: secondary timestamp (`cts` | `local_timestamp` | `receipt_timestamp`),
+    ///   update ID (`u` | `update_id`), sequence (`seq` | `sequence_number`),
+    ///   snapshot flag (`is_snapshot` Boolean), and any constant `Utf8` metadata columns
+    ///   (such as `exchange`, `symbol`).
+    pub(crate) fn parse(schema: &Schema) -> Result<Self> {
+        let mut fields = HashMap::new();
+        for (i, field) in schema.fields().iter().enumerate() {
+            if fields.insert(field.name().as_str(), i).is_some() {
+                return Err(Error::unsupported_schema(format!(
+                    "duplicate column name `{}`",
+                    field.name()
+                )));
+            }
+        }
+
+        let pick = |fields: &mut HashMap<&str, usize>, candidates: &[&str]| -> Option<usize> {
+            for &name in candidates {
+                if let Some(idx) = fields.remove(name) {
+                    return Some(idx);
+                }
+            }
+            None
+        };
+
+        let ts = pick(&mut fields, &["ts", "timestamp"]).ok_or_else(|| {
+            Error::unsupported_schema("missing primary timestamp column (`ts` or `timestamp`)")
+        })?;
+        let cts = pick(
+            &mut fields,
+            &["cts", "local_timestamp", "receipt_timestamp"],
+        );
+        let u = pick(&mut fields, &["u", "update_id"]);
+        let seq = pick(&mut fields, &["seq", "sequence_number"]);
+        let snap = pick(&mut fields, &["is_snapshot"]);
+        let side = pick(&mut fields, &["side", "side_is_bid"]).ok_or_else(|| {
+            Error::unsupported_schema("missing side column (`side` or `side_is_bid`)")
+        })?;
+        let price = pick(&mut fields, &["price"])
+            .ok_or_else(|| Error::unsupported_schema("missing `price` column"))?;
+        let qty = pick(&mut fields, &["qty", "size", "amount"]).ok_or_else(|| {
+            Error::unsupported_schema("missing quantity column (`qty`, `size`, or `amount`)")
+        })?;
+
+        let ty = |i: usize| schema.field(i).data_type();
+        let is_int_or_ts = |dt: &DataType| matches!(dt, DataType::Int64 | DataType::Timestamp(..));
+
+        if !is_int_or_ts(ty(ts))
+            || cts.is_some_and(|i| !is_int_or_ts(ty(i)))
+            || u.is_some_and(|i| !is_int_or_ts(ty(i)))
+            || seq.is_some_and(|i| !is_int_or_ts(ty(i)))
+        {
+            return Err(Error::unsupported_schema(
+                "timestamp and counter columns must be Int64 or Timestamp",
+            ));
+        }
+        if snap.is_some_and(|i| ty(i) != &DataType::Boolean) {
+            return Err(Error::unsupported_schema("`is_snapshot` must be Boolean"));
+        }
+        let expected_side = if schema.field(side).name() == "side" {
+            DataType::Utf8
+        } else {
+            DataType::Boolean
+        };
+        if ty(side) != &expected_side {
+            return Err(Error::unsupported_schema(format!(
+                "`{}` must have type {expected_side:?}",
+                schema.field(side).name()
+            )));
+        }
+        if ty(price) != &DataType::Float64 || ty(qty) != &DataType::Float64 {
+            return Err(Error::unsupported_schema(
+                "`price` and quantity columns must be Float64",
+            ));
+        }
+
+        let mut constants: Vec<usize> = fields.into_values().collect();
+        constants.sort_unstable();
+        for &i in &constants {
+            if ty(i) != &DataType::Utf8 {
+                return Err(Error::unsupported_schema(format!(
+                    "extra column `{}` must be constant Utf8 (got {:?})",
+                    schema.field(i).name(),
+                    ty(i)
+                )));
+            }
+        }
+
+        Ok(Self {
+            ts,
+            cts,
+            u,
+            seq,
+            snap,
+            side,
+            price,
+            qty,
+            constants,
+        })
+    }
+}
+
+fn length(src: &mut &[u8]) -> Result<usize> {
+    Ok(u32::from_le_bytes(take(src)?) as usize)
+}
+
+fn field_bytes<'a>(src: &mut &'a [u8]) -> Result<&'a [u8]> {
+    let n = length(src)?;
+    let (head, tail) = src
+        .split_at_checked(n)
+        .ok_or_else(|| Error::corrupt("truncated lobz header field"))?;
+    *src = tail;
+    Ok(head)
+}
+
+fn array<T: 'static>(col: &ArrayRef) -> Result<&T> {
+    col.as_any()
+        .downcast_ref::<T>()
+        .ok_or_else(|| Error::unsupported_schema("unexpected Arrow array type"))
+}
+
+fn integer_values(col: &ArrayRef) -> Result<&[i64]> {
+    Ok(match col.data_type() {
+        DataType::Int64 => array::<Int64Array>(col)?.values(),
+        DataType::Timestamp(TimeUnit::Second, _) => array::<TimestampSecondArray>(col)?.values(),
+        DataType::Timestamp(TimeUnit::Millisecond, _) => {
+            array::<TimestampMillisecondArray>(col)?.values()
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, _) => {
+            array::<TimestampMicrosecondArray>(col)?.values()
+        }
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+            array::<TimestampNanosecondArray>(col)?.values()
+        }
+        dt => {
+            return Err(Error::unsupported_schema(format!(
+                "expected Int64 or Timestamp, got {dt:?}"
+            )));
+        }
+    })
+}
+
+fn integer_array(dt: &DataType, values: Vec<i64>) -> Result<ArrayRef> {
+    Ok(match dt {
+        DataType::Int64 => Arc::new(Int64Array::from(values)),
+        DataType::Timestamp(TimeUnit::Second, tz) => {
+            Arc::new(TimestampSecondArray::from(values).with_timezone_opt(tz.clone()))
+        }
+        DataType::Timestamp(TimeUnit::Millisecond, tz) => {
+            Arc::new(TimestampMillisecondArray::from(values).with_timezone_opt(tz.clone()))
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, tz) => {
+            Arc::new(TimestampMicrosecondArray::from(values).with_timezone_opt(tz.clone()))
+        }
+        DataType::Timestamp(TimeUnit::Nanosecond, tz) => {
+            Arc::new(TimestampNanosecondArray::from(values).with_timezone_opt(tz.clone()))
+        }
+        _ => {
+            return Err(Error::unsupported_schema(format!(
+                "expected Int64 or Timestamp, got {dt:?}"
+            )));
+        }
+    })
+}

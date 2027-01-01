@@ -1,0 +1,28 @@
+[package]
+name = "lobz-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.lobz]
+path = ".."
+
+[[bin]]
+name = "decode_core"
+path = "fuzz_targets/decode_core.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_container"
+path = "fuzz_targets/decode_container.rs"
+test = false
+doc = false
+bench = false

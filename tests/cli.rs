@@ -24,11 +24,11 @@ fn sample_ipc(path: &std::path::Path, rows: usize) -> RecordBatch {
                 (0..rows).map(|i| 1000 + (i as i64 / 2) * 10),
             )),
             Arc::new(StringArray::from_iter_values(
-                (0..rows).map(|i| if i % 2 == 0 { "bid" } else { "ask" }),
+                (0..rows).map(|i| if i.is_multiple_of(2) { "bid" } else { "ask" }),
             )),
-            Arc::new(Float64Array::from_iter_values((0..rows).map(
-                |i| if i % 2 == 0 { 99.5 } else { 100.5 } + (i % 5) as f64 * 0.1,
-            ))),
+            Arc::new(Float64Array::from_iter_values((0..rows).map(|i| {
+                (if i.is_multiple_of(2) { 99.5 } else { 100.5 }) + (i % 5) as f64 * 0.1
+            }))),
             Arc::new(Float64Array::from_iter_values(
                 (0..rows).map(|i| (i % 7) as f64 * 2.5),
             )),

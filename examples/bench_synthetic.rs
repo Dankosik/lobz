@@ -85,7 +85,7 @@ fn generate_book(target_rows: usize) -> SyntheticBook {
         let n_asks = (1 + rng.range(5)) as usize;
 
         for (side_bid, count) in [(true, n_bids), (false, n_asks)] {
-            let mut offsets: Vec<i64> = (0..count).map(|_| (rng.range(25) as i64) + 1).collect();
+            let mut offsets: Vec<i64> = Vec::from_fn(count, |_| (rng.range(25) as i64) + 1);
             offsets.sort_unstable();
             offsets.dedup();
             for off in offsets {

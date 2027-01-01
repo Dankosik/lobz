@@ -252,7 +252,7 @@ pub(crate) fn decode(
     let mut constants = Vec::with_capacity(layout.constants.len());
     for _ in &layout.constants {
         let raw = field_bytes(&mut body)?;
-        let value = std::str::from_utf8(raw)
+        let value = str::from_utf8(raw)
             .map_err(|_| Error::corrupt("non-UTF-8 constant string in LOBP part"))?;
         budget = take_bytes(budget, string_column_bytes(rows, value.len())?)?;
         constants.push(value);

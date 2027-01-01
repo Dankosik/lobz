@@ -13,7 +13,6 @@ use pco::{
     data_types::Number,
     standalone::{DecompressorItem, FileDecompressor},
 };
-use std::io::Read;
 
 /// Magic header for standalone Arrow-free core blocks produced by [`encode_book`].
 pub const CORE_MAGIC: &[u8; 4] = b"LOBC";
@@ -166,10 +165,11 @@ where
 }
 
 pub(crate) fn take<const N: usize>(data: &mut &[u8]) -> Result<[u8; N]> {
-    let mut x = [0u8; N];
-    data.read_exact(&mut x)
-        .map_err(|_| Error::corrupt("unexpected end of lobz payload"))?;
-    Ok(x)
+    let (&chunk, rest) = data
+        .split_first_chunk::<N>()
+        .ok_or_else(|| Error::corrupt("unexpected end of lobz payload"))?;
+    *data = rest;
+    Ok(chunk)
 }
 
 pub(crate) fn table<T: Number>(bytes: &[u8], max: usize) -> Result<Vec<T>> {

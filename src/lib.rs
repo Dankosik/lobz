@@ -69,7 +69,7 @@ pub use crate::part::{PART_MAGIC, PART_VERSION};
 #[cfg(feature = "arrow")]
 mod container {
     use crate::{
-        codec::Scratch,
+        codec::{Scratch, take},
         error::{Error, Result},
         part::{self, PART_MAGIC, PartStats},
         workers,
@@ -580,8 +580,9 @@ mod container {
         src.seek(SeekFrom::Start(total_bytes - FOOTER_TRAILER_LEN))?;
         let mut trailer = [0u8; 12];
         src.read_exact(&mut trailer)?;
-        let footer_len = u32::from_le_bytes(trailer[0..4].try_into().unwrap()) as usize;
-        if &trailer[4..8] != FOOTER_MAGIC {
+        let mut trailer_body = trailer.as_slice();
+        let footer_len = u32::from_le_bytes(take(&mut trailer_body)?) as usize;
+        if take::<4>(&mut trailer_body)? != *FOOTER_MAGIC {
             return Err(Error::corrupt("missing LOBX footer magic"));
         }
         if footer_len < 4 + FOOTER_ENTRY_LEN
@@ -598,23 +599,27 @@ mod container {
         src.seek(SeekFrom::Start(footer_start))?;
         let mut footer = vec![0u8; footer_len];
         src.read_exact(&mut footer)?;
-        let part_count = u32::from_le_bytes(footer[0..4].try_into().unwrap()) as usize;
+        let (&part_count_bytes, entries_bytes) = footer
+            .split_first_chunk::<4>()
+            .ok_or_else(|| Error::corrupt("invalid LOBX footer length"))?;
+        let part_count = u32::from_le_bytes(part_count_bytes) as usize;
         if part_count == 0 || 4 + part_count * FOOTER_ENTRY_LEN != footer_len {
             return Err(Error::corrupt("LOBX part count mismatches footer length"));
         }
 
         let mut parts = Vec::with_capacity(part_count);
         let mut expected_cursor = CONTAINER_HEADER_LEN;
-        let (entries, rem) = footer[4..].as_chunks::<FOOTER_ENTRY_LEN>();
+        let (entries, rem) = entries_bytes.as_chunks::<FOOTER_ENTRY_LEN>();
         if !rem.is_empty() {
             return Err(Error::corrupt("unaligned LOBX footer index"));
         }
         for chunk in entries {
-            let offset = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
-            let len = u32::from_le_bytes(chunk[8..12].try_into().unwrap());
-            let rows = u32::from_le_bytes(chunk[12..16].try_into().unwrap());
-            let min_ts = i64::from_le_bytes(chunk[16..24].try_into().unwrap());
-            let max_ts = i64::from_le_bytes(chunk[24..32].try_into().unwrap());
+            let mut entry = chunk.as_slice();
+            let offset = u64::from_le_bytes(take(&mut entry)?);
+            let len = u32::from_le_bytes(take(&mut entry)?);
+            let rows = u32::from_le_bytes(take(&mut entry)?);
+            let min_ts = i64::from_le_bytes(take(&mut entry)?);
+            let max_ts = i64::from_le_bytes(take(&mut entry)?);
             if offset != expected_cursor + 4 || len == 0 || rows == 0 || min_ts > max_ts {
                 return Err(Error::corrupt("invalid LOBX part index entry"));
             }
@@ -652,10 +657,8 @@ mod container {
         }
         let mut trailer = [0u8; 4];
         src.read_exact(&mut trailer)?;
-        if crc.finalize() != u32::from_le_bytes(trailer) {
-            return Err(Error::corrupt("LOBZ container checksum mismatch"));
-        }
-        Ok(())
+        (crc.finalize() == u32::from_le_bytes(trailer))
+            .ok_or_else(|| Error::corrupt("LOBZ container checksum mismatch"))
     }
 
     fn read_part(src: &mut impl Read, out: &mut Vec<u8>, len: u64, limit: usize) -> Result<()> {
@@ -670,10 +673,8 @@ mod container {
     }
 
     fn check_schema(schema: &mut Option<SchemaRef>, batch: &RecordBatch) -> Result<()> {
-        if schema.get_or_insert_with(|| batch.schema()).as_ref() != batch.schema_ref().as_ref() {
-            return Err(Error::corrupt("inconsistent schemas across LOBP parts"));
-        }
-        Ok(())
+        (schema.get_or_insert_with(|| batch.schema()).as_ref() == batch.schema_ref().as_ref())
+            .ok_or_else(|| Error::corrupt("inconsistent schemas across LOBP parts"))
     }
 
     struct Batches<I> {

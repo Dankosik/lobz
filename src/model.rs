@@ -571,10 +571,9 @@ impl<'a, 'b> Reader<'a, 'b> {
         let freq = table::<u16>(packed, CONTEXTS * 256)?;
         let mut rest = freq.as_slice();
         for id in 0..CONTEXTS {
-            let (&last, tail) = rest
-                .split_first()
+            let &last = rest
+                .split_off_first()
                 .ok_or_else(|| Error::corrupt("truncated context header"))?;
-            rest = tail;
             if last == 0 {
                 continue;
             }

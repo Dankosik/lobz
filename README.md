@@ -206,8 +206,8 @@ For the full bit-level wire format, see [SPEC.md](SPEC.md).
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo clippy --all-targets --no-default-features -- -D warnings
+CARGO_BUILD_WARNINGS=deny cargo clippy --all-targets --all-features
+CARGO_BUILD_WARNINGS=deny cargo clippy --all-targets --no-default-features
 cargo test --no-default-features
 cargo test --all-features
 cargo test --doc --all-features

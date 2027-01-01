@@ -43,6 +43,15 @@ Every codec below passed exact lossless roundtrip verification (schema, row orde
 
 *¹Aura 1.1.0 sizes and file-to-file 4-thread timings measured on the same machine and identical three tables.*
 
+#### Recent codec optimizations (byte-exact wire compatible)
+
+An interleaved 5-trial A/B benchmark on the same 15,796,740-row suite (verifying bit-for-bit identical output `31,143,010 B` / `29,859,306 B`) measured the following gains over the initial preview (`7e8f596`):
+
+- **`524k`, 4 threads:** pack **−15.1%** wall (**−17.1%** CPU, peak RSS `414 → 372 MiB`), unpack **−23.2%** wall (**−36.0%** CPU, peak RSS `337 → 258 MiB`), 1% time slice **−25.0%**.
+- **`524k`, 1 thread:** pack **−8.9%** wall (**−9.5%** CPU), unpack **−34.4%** wall (**−35.7%** CPU, peak RSS `133 → 112 MiB`), 1% time slice **−20.6%**.
+- **`--single`, 1 thread:** pack **−8.9%** wall (**−7.8%** CPU), unpack **−18.1%** wall (**−32.0%** CPU).
+- **Wide sparse grid (`span = 500,000` ticks, 100k rows, 4 parts):** pack **−73.3%** wall (RSS `165 → 23 MiB`, **−86%**), unpack **−62.0%** wall (RSS `126 → 16 MiB`, **−87%**).
+
 **Why `lobz` beats scaled Pcodec by ~36%:** even after scaling floats to integer ticks/lots, Pcodec spends **35.83 MB (74% of its entire file)** on `price` and `qty` alone because column-wise codecs do not track active book levels or level histories. `lobz` stores the entire 6–8-column table in **29.86–31.14 MB**.
 
 ### 2. Core 5-column L2 stream `[ts, side, price, size, u]` vs Bookpack (`bk1` / `f3`)
@@ -78,7 +87,7 @@ No market data files required:
 cargo run --release --no-default-features --example bench_synthetic
 ```
 
-On Apple M5 Pro this compresses 500,000 synthetic L2 rows (20.5 MB raw) down to ~0.75 MB (`1.50 bytes/row`, 27× ratio) with bit-exact `f64` verification.
+On Apple M5 Pro this compresses 500,000 synthetic L2 rows (20.5 MB raw) down to ~0.76 MB (`1.52 bytes/row`, 27× ratio) at ~7.9M rows/s encode and ~9.3M rows/s decode with bit-exact `f64` verification.
 
 ---
 

@@ -17,10 +17,19 @@ pub(crate) struct Ctx(pub(crate) u32, pub(crate) u32, pub(crate) u32);
 pub(crate) trait Stream {
     const WRITE: bool;
     const OPTIMIZE: bool = false;
+    const TRAIN_ONLY: bool = false;
     fn price(&self, _: Ctx, _: u64) -> u32 {
         0
     }
-    fn integer(&mut self, ctx: Ctx, input: u64) -> Result<u64>;
+    fn cmd_costs(&self, _: Ctx) -> [u16; 8] {
+        [0; 8]
+    }
+    fn min_arg_cost(&self, _: Ctx) -> u32 {
+        0
+    }
+    fn price_code(&mut self, ctx: Ctx, input: u64) -> Result<u64>;
+    fn command(&mut self, ctx: Ctx, input: u64) -> Result<u64>;
+    fn argument(&mut self, ctx: Ctx, input: u64) -> Result<u64>;
 }
 
 const PRICE: usize = 8 * 7 * 3 * 4 * 4;
@@ -29,70 +38,73 @@ const ARGUMENT: usize = 10 * 5 * 4 * 3 * 4;
 pub(crate) const CONTEXTS: usize = PRICE + COMMAND + ARGUMENT;
 const SMALL: u64 = 32;
 const MAX_VALUE: u64 = 1u64 << 61;
+const DEFAULT_COST: u16 = 8 * 64;
 
-// Collapse the sparse context lattice used by the order-book predictor.
+const _: () = assert!(CONTEXTS < u16::MAX as usize);
+
 #[inline]
-fn index(Ctx(a, b, d): Ctx) -> usize {
+fn index_price(Ctx(a, b, d): Ctx) -> usize {
     let (a, b, d) = (a as usize, b as usize, d as usize);
-    if a < 8 {
-        let depth = (d >> 8) & 3;
-        let d = d & 255;
-        let n = (b & 15).min(6);
-        let tag = match b >> 4 {
-            0 => 0,
-            1 | 2 => 1,
-            _ => 2,
-        };
-        let gap = if d >= 128 {
-            0
-        } else if d == 0 {
-            1
-        } else if d <= 3 {
-            2
-        } else {
-            3
-        };
-        (((a * 7 + n) * 3 + tag) * 4 + gap) * 4 + depth
-    } else if a < 24 {
-        let place = b & 3;
-        let prev = match b >> 2 {
-            0 => 0,
-            1 | 2 => 1,
-            3 | 5 => 2,
-            _ => 3,
-        };
-        let gap = match d & 63 {
-            0 => 0,
-            1..=3 => 1,
-            4..=7 => 2,
-            _ => 3,
-        };
-        let depth = (d >> 6) & 3;
-        let age = (d >> 8).min(2);
-        PRICE + (((((a - 8) * 4 + place) * 4 + prev) * 4 + gap) * 4 + depth) * 3 + age
-    } else {
-        let w = (b & 31).min(4);
-        let place = b >> 5;
-        let depth = (d >> 10) & 3;
-        let gap = match (d >> 4) & 63 {
-            0 => 0,
-            1..=4 => 1,
-            _ => 2,
-        };
-        PRICE + COMMAND + ((((a - 30) * 5 + w) * 4 + place) * 3 + gap) * 4 + depth
-    }
-}
-
-// Small values are single symbols. Price commands carry the occupancy selector
-// and direction in their low two bits. Delta commands carry sign in the low bit.
-// Keep those bits in the entropy-coded symbol together with the exponent.
-#[inline]
-fn protected_bits(Ctx(a, _, _): Ctx) -> u32 {
-    if a < 8 {
+    let depth = (d >> 8) & 3;
+    let d = d & 255;
+    let n = (b & 15).min(6);
+    let tag = match b >> 4 {
+        0 => 0,
+        1 | 2 => 1,
+        _ => 2,
+    };
+    let gap = if d >= 128 {
+        0
+    } else if d == 0 {
+        1
+    } else if d <= 3 {
         2
     } else {
-        u32::from(matches!(a, 32 | 33 | 36 | 37))
-    }
+        3
+    };
+    (((a * 7 + n) * 3 + tag) * 4 + gap) * 4 + depth
+}
+
+#[inline]
+fn index_command(Ctx(a, b, d): Ctx) -> usize {
+    let (a, b, d) = (a as usize, b as usize, d as usize);
+    let place = b & 3;
+    let prev = match b >> 2 {
+        0 => 0,
+        1 | 2 => 1,
+        3 | 5 => 2,
+        _ => 3,
+    };
+    let gap = match d & 63 {
+        0 => 0,
+        1..=3 => 1,
+        4..=7 => 2,
+        _ => 3,
+    };
+    let depth = (d >> 6) & 3;
+    let age = (d >> 8).min(2);
+    (((((a - 8) * 4 + place) * 4 + prev) * 4 + gap) * 4 + depth) * 3 + age
+}
+
+#[inline]
+fn index_argument(Ctx(a, b, d): Ctx) -> usize {
+    let (a, b, d) = (a as usize, b as usize, d as usize);
+    let w = (b & 31).min(4);
+    let place = b >> 5;
+    let depth = (d >> 10) & 3;
+    let gap = match (d >> 4) & 63 {
+        0 => 0,
+        1..=4 => 1,
+        _ => 2,
+    };
+    ((((a - 30) * 5 + w) * 4 + place) * 3 + gap) * 4 + depth
+}
+
+// Argument contexts with signed delta tags (4 and 6 -> a in {32, 33, 36, 37})
+// keep their sign bit in the entropy-coded symbol.
+#[inline]
+fn arg_protected_bits(Ctx(a, _, _): Ctx) -> u32 {
+    u32::from(matches!(a, 32 | 33 | 36 | 37))
 }
 
 // Fixed-point log2 approximation in 1/64-bit units (deterministic integer math
@@ -104,42 +116,12 @@ fn log2q6(x: u32) -> i32 {
     64 * bits as i32 + frac + ((frac * (64 - frac) * 22 + 2048) >> 12)
 }
 
-#[derive(Default)]
-struct Tails {
-    data: Vec<u8>,
-    bits: u64,
-    partial: u64,
-}
-
-impl Tails {
-    #[inline]
-    fn push(&mut self, value: u64, n: u32) {
-        let offset = (self.bits as u32) & 63;
-        self.partial |= value << offset;
-        self.bits += u64::from(n);
-        if offset + n >= 64 {
-            self.data.extend_from_slice(&self.partial.to_le_bytes());
-            self.partial = value >> (64 - offset);
-        }
-    }
-
-    fn finish(mut self, dst: &mut Vec<u8>) {
-        dst.extend_from_slice(&self.bits.to_le_bytes());
-        if self.bits & 63 != 0 {
-            self.data.extend_from_slice(&self.partial.to_le_bytes());
-        }
-        let byte_len = self.bits.div_ceil(8) as usize;
-        dst.extend_from_slice(&self.data[..byte_len]);
-    }
-}
-
 #[inline]
-fn token(ctx: Ctx, v: u64) -> (usize, u32) {
+fn token_with_bits(v: u64, b: u32) -> (usize, u32) {
     if v < SMALL {
         return (v as usize, 0);
     }
     let exp = v.ilog2();
-    let b = protected_bits(ctx);
     let n = exp - 2;
     let low = (v & ((1 << b) - 1)) as u32;
     let high = ((v >> (n + b)) & ((1 << (2 - b)) - 1)) as u32;
@@ -149,93 +131,317 @@ fn token(ctx: Ctx, v: u64) -> (usize, u32) {
     )
 }
 
-pub(crate) struct Trainer(Vec<[u32; 256]>);
+/// Reusable direct family-split encoder scratch buffers owned by [`crate::Scratch`].
+///
+/// Command contexts (`12,288`, 71% of the lattice) use compact 8-bin rows
+/// (`384 KiB` counts, `192 KiB` costs) instead of 256-bin rows, cutting total
+/// working memory ~6x while keeping every hot lookup a single direct array index
+/// with zero slot indirection. Touched lists ensure inter-part resets only visit
+/// active contexts.
+pub(crate) struct EncodeBuffers {
+    price_counts: Vec<[u32; 256]>,
+    price_lens: Vec<u16>,
+    price_touched: Vec<u16>,
 
-impl Trainer {
+    cmd_counts: Vec<[u32; 8]>,
+    cmd_lens: Vec<u8>,
+    cmd_totals: Vec<u32>,
+    cmd_touched: Vec<u16>,
+    cmd_costs: Vec<[u16; 8]>,
+    cmd_cost_touched: Vec<u16>,
+
+    arg_counts: Vec<[u32; 256]>,
+    arg_lens: Vec<u16>,
+    arg_totals: Vec<u32>,
+    arg_touched: Vec<u16>,
+    arg_costs: Vec<[u16; 256]>,
+    arg_cost_touched: Vec<u16>,
+    min_arg: Vec<u16>,
+
+    writer_symbols: Vec<u32>,
+    writer_tails: Vec<u8>,
+    frequencies: Vec<u16>,
+    quantized: Vec<u16>,
+    models: Vec<EncodeModel>,
+}
+
+impl EncodeBuffers {
     pub(crate) fn new() -> Self {
-        Self(vec![[0; 256]; CONTEXTS])
+        let mut models = Vec::with_capacity(CONTEXTS);
+        models.resize_with(CONTEXTS, EncodeModel::default);
+        Self {
+            price_counts: vec![[0; 256]; PRICE],
+            price_lens: vec![0; PRICE],
+            price_touched: Vec::new(),
+
+            cmd_counts: vec![[0; 8]; COMMAND],
+            cmd_lens: vec![0; COMMAND],
+            cmd_totals: vec![0; COMMAND],
+            cmd_touched: Vec::new(),
+            cmd_costs: vec![[DEFAULT_COST; 8]; COMMAND],
+            cmd_cost_touched: Vec::new(),
+
+            arg_counts: vec![[0; 256]; ARGUMENT],
+            arg_lens: vec![0; ARGUMENT],
+            arg_totals: vec![0; ARGUMENT],
+            arg_touched: Vec::new(),
+            arg_costs: vec![[DEFAULT_COST; 256]; ARGUMENT],
+            arg_cost_touched: Vec::new(),
+            min_arg: vec![DEFAULT_COST; ARGUMENT],
+
+            writer_symbols: Vec::new(),
+            writer_tails: Vec::new(),
+            frequencies: Vec::new(),
+            quantized: Vec::with_capacity(256),
+            models,
+        }
     }
 
-    pub(crate) fn costs(self) -> Vec<[u16; 256]> {
-        self.0
-            .into_iter()
-            .map(|hist| {
-                let total: u32 = hist.iter().sum();
-                if total == 0 {
-                    return [8 * 64; 256];
-                }
-                let ceiling = log2q6(total.saturating_mul(2).saturating_add(2));
-                hist.map(|f| (ceiling - log2q6(f.saturating_mul(2).saturating_add(1))) as u16)
-            })
-            .collect()
+    /// Resets all touched encoder state (including any leftover dirty entries
+    /// from an earlier errored pass) and returns a Pass-1 [`Trainer`].
+    pub(crate) fn trainer(&mut self) -> Trainer<'_> {
+        for pid in self.price_touched.drain(..) {
+            let p = usize::from(pid);
+            let len = usize::from(self.price_lens[p]);
+            self.price_counts[p][..len].fill(0);
+            self.price_lens[p] = 0;
+        }
+        for cid in self.cmd_touched.drain(..) {
+            let c = usize::from(cid);
+            self.cmd_counts[c] = [0; 8];
+            self.cmd_lens[c] = 0;
+            self.cmd_totals[c] = 0;
+        }
+        for cid in self.cmd_cost_touched.drain(..) {
+            self.cmd_costs[usize::from(cid)] = [DEFAULT_COST; 8];
+        }
+        for aid in self.arg_touched.drain(..) {
+            let a = usize::from(aid);
+            let len = usize::from(self.arg_lens[a]);
+            self.arg_counts[a][..len].fill(0);
+            self.arg_lens[a] = 0;
+            self.arg_totals[a] = 0;
+        }
+        for aid in self.arg_cost_touched.drain(..) {
+            let a = usize::from(aid);
+            self.arg_costs[a] = [DEFAULT_COST; 256];
+            self.min_arg[a] = DEFAULT_COST;
+        }
+        Trainer { buf: self }
     }
 }
 
-impl Stream for Trainer {
+pub(crate) struct Trainer<'a> {
+    buf: &'a mut EncodeBuffers,
+}
+
+impl<'a> Trainer<'a> {
+    /// Converts Pass-1 histograms into fixed-point cost tables + per-argument
+    /// lower bounds, zeros the reused histogram arrays in place, and transitions
+    /// directly into the Pass-2 [`Writer`].
+    pub(crate) fn into_writer(self, rows: usize) -> Writer<'a> {
+        let log_one = log2q6(1);
+        for cid in self.buf.cmd_touched.drain(..) {
+            let c = usize::from(cid);
+            let total = self.buf.cmd_totals[c];
+            self.buf.cmd_totals[c] = 0;
+            self.buf.cmd_lens[c] = 0;
+            let ceiling = log2q6(total.saturating_mul(2).saturating_add(2));
+            let hist = &mut self.buf.cmd_counts[c];
+            let row = &mut self.buf.cmd_costs[c];
+            for (dst_cost, count) in row.iter_mut().zip(hist.iter_mut()) {
+                *dst_cost = (ceiling - log2q6((*count).saturating_mul(2).saturating_add(1))) as u16;
+                *count = 0;
+            }
+            self.buf.cmd_cost_touched.push(cid);
+        }
+
+        for aid in self.buf.arg_touched.drain(..) {
+            let a = usize::from(aid);
+            let total = self.buf.arg_totals[a];
+            let len = usize::from(self.buf.arg_lens[a]);
+            self.buf.arg_totals[a] = 0;
+            self.buf.arg_lens[a] = 0;
+            let ceiling = log2q6(total.saturating_mul(2).saturating_add(2));
+            let unseen = (ceiling - log_one) as u16;
+            let row = &mut self.buf.arg_costs[a];
+            let hist = &mut self.buf.arg_counts[a];
+            let mut min_cost = unseen;
+            for (dst_cost, count) in row[..len].iter_mut().zip(&mut hist[..len]) {
+                let cost = (ceiling - log2q6((*count).saturating_mul(2).saturating_add(1))) as u16;
+                *dst_cost = cost;
+                min_cost = min_cost.min(cost);
+                *count = 0;
+            }
+            row[len..].fill(unseen);
+            self.buf.min_arg[a] = min_cost;
+            self.buf.arg_cost_touched.push(aid);
+        }
+
+        self.buf.writer_symbols.clear();
+        self.buf.writer_symbols.reserve(rows.saturating_mul(3));
+        self.buf.writer_tails.clear();
+        Writer {
+            buf: self.buf,
+            tails_bits: 0,
+            tails_partial: 0,
+        }
+    }
+}
+
+impl Stream for Trainer<'_> {
     const WRITE: bool = true;
+    const TRAIN_ONLY: bool = true;
 
     #[inline]
-    fn integer(&mut self, ctx: Ctx, val: u64) -> Result<u64> {
+    fn price_code(&mut self, _ctx: Ctx, val: u64) -> Result<u64> {
         if val >= MAX_VALUE {
             return Err(Error::invalid_input("value exceeds lobz symbol domain"));
         }
-        if ctx.0 >= 8 {
-            self.0[index(ctx)][token(ctx, val).0] += 1;
+        Ok(val)
+    }
+
+    #[inline]
+    fn command(&mut self, ctx: Ctx, val: u64) -> Result<u64> {
+        if val > 7 {
+            return Err(Error::invalid_input("invalid quantity command tag"));
         }
+        let cid = index_command(ctx);
+        let sym = val as usize;
+        if self.buf.cmd_totals[cid] == 0 {
+            self.buf.cmd_touched.push(cid as u16);
+        }
+        self.buf.cmd_counts[cid][sym] += 1;
+        self.buf.cmd_totals[cid] += 1;
+        Ok(val)
+    }
+
+    #[inline]
+    fn argument(&mut self, ctx: Ctx, val: u64) -> Result<u64> {
+        if val >= MAX_VALUE {
+            return Err(Error::invalid_input("value exceeds lobz symbol domain"));
+        }
+        let aid = index_argument(ctx);
+        let sym = token_with_bits(val, arg_protected_bits(ctx)).0;
+        if self.buf.arg_totals[aid] == 0 {
+            self.buf.arg_touched.push(aid as u16);
+        }
+        self.buf.arg_counts[aid][sym] += 1;
+        self.buf.arg_totals[aid] += 1;
+        self.buf.arg_lens[aid] = self.buf.arg_lens[aid].max(sym as u16 + 1);
         Ok(val)
     }
 }
 
-pub(crate) struct Writer {
-    counts: Vec<[u32; 256]>,
-    symbols: Vec<u32>,
-    tails: Tails,
-    costs: Vec<[u16; 256]>,
+pub(crate) struct Writer<'a> {
+    buf: &'a mut EncodeBuffers,
+    tails_bits: u64,
+    tails_partial: u64,
 }
 
-impl Writer {
-    pub(crate) fn new(rows: usize, costs: Vec<[u16; 256]>) -> Self {
-        Self {
-            counts: vec![[0; 256]; CONTEXTS],
-            symbols: Vec::with_capacity(rows.saturating_mul(3)),
-            tails: Tails::default(),
-            costs,
+impl Writer<'_> {
+    #[inline]
+    fn push_tail(&mut self, value: u64, n: u32) {
+        let offset = (self.tails_bits as u32) & 63;
+        self.tails_partial |= value << offset;
+        self.tails_bits += u64::from(n);
+        if offset + n >= 64 {
+            self.buf
+                .writer_tails
+                .extend_from_slice(&self.tails_partial.to_le_bytes());
+            self.tails_partial = value >> (64 - offset);
         }
     }
 
     pub(crate) fn finish(self, dst: &mut Vec<u8>) -> Result<()> {
-        let mut models: Vec<Option<EncodeModel>> = Vec::with_capacity(CONTEXTS);
-        let mut frequencies = Vec::<u16>::new();
-        for hist in &self.counts {
-            let Some(max) = hist.iter().rposition(|&n| n > 0) else {
-                frequencies.push(0);
-                models.push(None);
+        self.buf.frequencies.clear();
+
+        // 1. Price contexts (0..PRICE)
+        for pid in 0..PRICE {
+            let len = usize::from(self.buf.price_lens[pid]);
+            if len == 0 {
+                self.buf.frequencies.push(0);
                 continue;
-            };
-            let last = max.max(1);
-            let quantized = rans::quantize(&hist[..=last])?;
-            frequencies.push(last as u16);
-            frequencies.extend_from_slice(&quantized[..last]);
-            models.push(Some(EncodeModel::from_frequencies(&quantized)?));
+            }
+            let last = (len - 1).max(1);
+            rans::quantize_into(
+                &self.buf.price_counts[pid][..=last],
+                &mut self.buf.quantized,
+            )?;
+            self.buf.frequencies.push(last as u16);
+            self.buf
+                .frequencies
+                .extend_from_slice(&self.buf.quantized[..last]);
+            self.buf.models[pid].set_frequencies(&self.buf.quantized)?;
+            self.buf.price_counts[pid][..len].fill(0);
+            self.buf.price_lens[pid] = 0;
         }
-        let packed = pco::standalone::simple_compress(&frequencies, &pco::ChunkConfig::default())?;
+        self.buf.price_touched.clear();
+
+        // 2. Command contexts (PRICE..PRICE+COMMAND)
+        for cid in 0..COMMAND {
+            let len_u8 = self.buf.cmd_lens[cid];
+            if len_u8 == 0 {
+                self.buf.frequencies.push(0);
+                continue;
+            }
+            let id = PRICE + cid;
+            let last = (usize::from(len_u8) - 1).max(1);
+            rans::quantize_into(&self.buf.cmd_counts[cid][..=last], &mut self.buf.quantized)?;
+            self.buf.frequencies.push(last as u16);
+            self.buf
+                .frequencies
+                .extend_from_slice(&self.buf.quantized[..last]);
+            self.buf.models[id].set_frequencies(&self.buf.quantized)?;
+            self.buf.cmd_counts[cid] = [0; 8];
+            self.buf.cmd_lens[cid] = 0;
+        }
+        self.buf.cmd_touched.clear();
+
+        // 3. Argument contexts (PRICE+COMMAND..CONTEXTS)
+        for aid in 0..ARGUMENT {
+            let len = usize::from(self.buf.arg_lens[aid]);
+            if len == 0 {
+                self.buf.frequencies.push(0);
+                continue;
+            }
+            let id = PRICE + COMMAND + aid;
+            let last = (len - 1).max(1);
+            rans::quantize_into(&self.buf.arg_counts[aid][..=last], &mut self.buf.quantized)?;
+            self.buf.frequencies.push(last as u16);
+            self.buf
+                .frequencies
+                .extend_from_slice(&self.buf.quantized[..last]);
+            self.buf.models[id].set_frequencies(&self.buf.quantized)?;
+            self.buf.arg_counts[aid][..len].fill(0);
+            self.buf.arg_lens[aid] = 0;
+        }
+        self.buf.arg_touched.clear();
+
+        let packed =
+            pco::standalone::simple_compress(&self.buf.frequencies, &pco::ChunkConfig::default())?;
         let packed_len = u32::try_from(packed.len())
             .map_err(|_| Error::LimitExceeded("frequency table exceeds u32 length"))?;
         dst.extend_from_slice(&packed_len.to_le_bytes());
         dst.extend_from_slice(&packed);
 
-        self.tails.finish(dst);
-
-        let mut ans = rans::Encoder::new(self.symbols.len());
-        for sym_entry in self.symbols.into_iter().rev() {
-            let model = models[(sym_entry >> 8) as usize]
-                .as_ref()
-                .ok_or_else(|| Error::corrupt("missing encoder context"))?;
-            ans.encode(model, (sym_entry & 255) as u8)?;
+        dst.extend_from_slice(&self.tails_bits.to_le_bytes());
+        if self.tails_bits & 63 != 0 {
+            self.buf
+                .writer_tails
+                .extend_from_slice(&self.tails_partial.to_le_bytes());
         }
+        let byte_len = self.tails_bits.div_ceil(8) as usize;
+        dst.extend_from_slice(&self.buf.writer_tails[..byte_len]);
+
         let len_pos = dst.len();
         dst.extend_from_slice(&0u32.to_le_bytes());
-        let ans_bytes = ans.finish(dst);
+        let mut ans = rans::Encoder::new(dst, self.buf.writer_symbols.len());
+        for &sym_entry in self.buf.writer_symbols.iter().rev() {
+            let model = &self.buf.models[(sym_entry >> 8) as usize];
+            ans.encode(model, (sym_entry & 255) as u8)?;
+        }
+        let ans_bytes = ans.finish();
         let ans_len = u32::try_from(ans_bytes)
             .map_err(|_| Error::LimitExceeded("rANS payload exceeds u32 length"))?;
         dst[len_pos..len_pos + 4].copy_from_slice(&ans_len.to_le_bytes());
@@ -243,7 +449,7 @@ impl Writer {
     }
 }
 
-impl Stream for Writer {
+impl Stream for Writer<'_> {
     const WRITE: bool = true;
     const OPTIMIZE: bool = true;
 
@@ -252,51 +458,124 @@ impl Stream for Writer {
         if v >= MAX_VALUE {
             return u32::MAX / 4;
         }
-        let (s, n) = token(ctx, v);
-        u32::from(self.costs[index(ctx)][s]) + n * 64
+        let (sym, n) = token_with_bits(v, arg_protected_bits(ctx));
+        u32::from(self.buf.arg_costs[index_argument(ctx)][sym]) + n * 64
     }
 
     #[inline]
-    fn integer(&mut self, ctx: Ctx, v: u64) -> Result<u64> {
+    fn cmd_costs(&self, ctx: Ctx) -> [u16; 8] {
+        self.buf.cmd_costs[index_command(ctx)]
+    }
+
+    #[inline]
+    fn min_arg_cost(&self, ctx: Ctx) -> u32 {
+        u32::from(self.buf.min_arg[index_argument(ctx)])
+    }
+
+    #[inline]
+    fn price_code(&mut self, ctx: Ctx, v: u64) -> Result<u64> {
         if v >= MAX_VALUE {
             return Err(Error::invalid_input("value exceeds lobz symbol domain"));
         }
-        let id = index(ctx);
-        let (symbol, n) = token(ctx, v);
+        let pid = index_price(ctx);
+        let (symbol, n) = token_with_bits(v, 2);
         if n > 0 {
-            let b = protected_bits(ctx);
-            self.tails.push((v >> b) & ((1 << n) - 1), n);
+            self.push_tail((v >> 2) & ((1 << n) - 1), n);
         }
-        self.symbols.push((id * 256 + symbol) as u32);
-        self.counts[id][symbol] += 1;
+        if self.buf.price_lens[pid] == 0 {
+            self.buf.price_touched.push(pid as u16);
+        }
+        self.buf.price_counts[pid][symbol] += 1;
+        self.buf.price_lens[pid] = self.buf.price_lens[pid].max(symbol as u16 + 1);
+        self.buf
+            .writer_symbols
+            .push(((pid as u32) << 8) | symbol as u32);
+        Ok(v)
+    }
+
+    #[inline]
+    fn command(&mut self, ctx: Ctx, v: u64) -> Result<u64> {
+        if v > 7 {
+            return Err(Error::invalid_input("invalid quantity command tag"));
+        }
+        let cid = index_command(ctx);
+        let symbol = v as usize;
+        if self.buf.cmd_lens[cid] == 0 {
+            self.buf.cmd_touched.push(cid as u16);
+        }
+        self.buf.cmd_counts[cid][symbol] += 1;
+        self.buf.cmd_lens[cid] = self.buf.cmd_lens[cid].max(symbol as u8 + 1);
+        self.buf
+            .writer_symbols
+            .push((((PRICE + cid) as u32) << 8) | symbol as u32);
+        Ok(v)
+    }
+
+    #[inline]
+    fn argument(&mut self, ctx: Ctx, v: u64) -> Result<u64> {
+        if v >= MAX_VALUE {
+            return Err(Error::invalid_input("value exceeds lobz symbol domain"));
+        }
+        let aid = index_argument(ctx);
+        let b = arg_protected_bits(ctx);
+        let (symbol, n) = token_with_bits(v, b);
+        if n > 0 {
+            self.push_tail((v >> b) & ((1 << n) - 1), n);
+        }
+        if self.buf.arg_lens[aid] == 0 {
+            self.buf.arg_touched.push(aid as u16);
+        }
+        self.buf.arg_counts[aid][symbol] += 1;
+        self.buf.arg_lens[aid] = self.buf.arg_lens[aid].max(symbol as u16 + 1);
+        self.buf
+            .writer_symbols
+            .push((((PRICE + COMMAND + aid) as u32) << 8) | symbol as u32);
         Ok(v)
     }
 }
 
-pub(crate) struct Reader<'a> {
-    models: Vec<Option<Box<DecodeModel>>>,
+/// Reusable decoder context table owned by [`crate::Scratch`].
+pub(crate) struct DecodeBuffers {
+    models: Vec<Option<DecodeModel>>,
+    active: Vec<u16>,
+}
+
+impl DecodeBuffers {
+    pub(crate) fn new() -> Self {
+        let mut models = Vec::with_capacity(CONTEXTS);
+        models.resize_with(CONTEXTS, || None);
+        Self {
+            models,
+            active: Vec::new(),
+        }
+    }
+}
+
+pub(crate) struct Reader<'a, 'b> {
+    models: &'b mut [Option<DecodeModel>],
     ans: rans::Decoder<'a>,
     tails: &'a [u8],
     offset: usize,
     bits: usize,
 }
 
-impl<'a> Reader<'a> {
-    pub(crate) fn new(mut bytes: &'a [u8]) -> Result<Self> {
-        let mut models: Vec<Option<Box<DecodeModel>>> = Vec::with_capacity(CONTEXTS);
+impl<'a, 'b> Reader<'a, 'b> {
+    pub(crate) fn new_with(buf: &'b mut DecodeBuffers, mut bytes: &'a [u8]) -> Result<Self> {
+        for id in buf.active.drain(..) {
+            buf.models[usize::from(id)] = None;
+        }
         let n = u32::from_le_bytes(take(&mut bytes)?) as usize;
         let (packed, mut bytes) = bytes
             .split_at_checked(n)
             .ok_or_else(|| Error::corrupt("truncated frequency table"))?;
         let freq = table::<u16>(packed, CONTEXTS * 256)?;
         let mut rest = freq.as_slice();
-        for _ in 0..CONTEXTS {
+        for id in 0..CONTEXTS {
             let (&last, tail) = rest
                 .split_first()
                 .ok_or_else(|| Error::corrupt("truncated context header"))?;
             rest = tail;
             if last == 0 {
-                models.push(None);
                 continue;
             }
             if last >= 256 {
@@ -306,7 +585,8 @@ impl<'a> Reader<'a> {
                 .split_at_checked(usize::from(last))
                 .ok_or_else(|| Error::corrupt("truncated context frequencies"))?;
             rest = next;
-            models.push(Some(Box::new(DecodeModel::from_prefix_frequencies(freqs)?)));
+            buf.models[id] = Some(DecodeModel::from_prefix_frequencies(freqs)?);
+            buf.active.push(id as u16);
         }
         if !rest.is_empty() {
             return Err(Error::corrupt("extra frequency entries"));
@@ -332,7 +612,7 @@ impl<'a> Reader<'a> {
         }
         let ans = rans::Decoder::new(payload)?;
         Ok(Self {
-            models,
+            models: &mut buf.models,
             ans,
             tails,
             offset: 0,
@@ -368,27 +648,15 @@ impl<'a> Reader<'a> {
         Ok(value & ((1u64 << n) - 1))
     }
 
-    pub(crate) fn finish(self) -> Result<()> {
-        if self.offset != self.bits {
-            return Err(Error::corrupt("unconsumed literal bits"));
-        }
-        self.ans.finish()
-    }
-}
-
-impl Stream for Reader<'_> {
-    const WRITE: bool = false;
-
     #[inline]
-    fn integer(&mut self, ctx: Ctx, _: u64) -> Result<u64> {
-        let model = self.models[index(ctx)]
-            .as_ref()
+    fn decode_value(&mut self, id: usize, b: u32) -> Result<u64> {
+        let model = self.models[id]
+            .as_mut()
             .ok_or_else(|| Error::corrupt("missing rANS context"))?;
         let symbol = u64::from(self.ans.decode(model)?);
         if symbol < SMALL {
             return Ok(symbol);
         }
-        let b = protected_bits(ctx);
         let literal = symbol - SMALL;
         let n = (literal >> 2) as u32 + 3;
         if n > 58 {
@@ -399,24 +667,73 @@ impl Stream for Reader<'_> {
         let high = (4 | (literal & 3)) >> b;
         Ok((high << (n + b)) | (mid << b) | low)
     }
+
+    pub(crate) fn finish(self) -> Result<()> {
+        if self.offset != self.bits {
+            return Err(Error::corrupt("unconsumed literal bits"));
+        }
+        self.ans.finish()
+    }
+}
+
+impl Stream for Reader<'_, '_> {
+    const WRITE: bool = false;
+
+    #[inline]
+    fn price_code(&mut self, ctx: Ctx, _: u64) -> Result<u64> {
+        self.decode_value(index_price(ctx), 2)
+    }
+
+    #[inline]
+    fn command(&mut self, ctx: Ctx, _: u64) -> Result<u64> {
+        let model = self.models[PRICE + index_command(ctx)]
+            .as_mut()
+            .ok_or_else(|| Error::corrupt("missing rANS context"))?;
+        let symbol = u64::from(self.ans.decode(model)?);
+        if symbol > 7 {
+            return Err(Error::corrupt("invalid quantity command tag"));
+        }
+        Ok(symbol)
+    }
+
+    #[inline]
+    fn argument(&mut self, ctx: Ctx, _: u64) -> Result<u64> {
+        self.decode_value(
+            PRICE + COMMAND + index_argument(ctx),
+            arg_protected_bits(ctx),
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn emit(stream: &mut impl Stream, ctx: Ctx, v: u64) -> Result<u64> {
+        if ctx.0 < 8 {
+            stream.price_code(ctx, v)
+        } else if ctx.0 < 24 {
+            stream.command(ctx, v)
+        } else {
+            stream.argument(ctx, v)
+        }
+    }
+
     #[test]
     fn transitions_preserve_signs_and_bit_boundaries() -> Result<()> {
-        let contexts = [
-            Ctx(0, 0, 0),
-            Ctx(3, 117, 6),
-            Ctx(18, 19, 133),
-            Ctx(32, 32, 1),
-            Ctx(39, 66, 2),
+        let value_contexts = [
+            Ctx(0, 0, 0),   // price (b = 2)
+            Ctx(3, 117, 6), // price (b = 2)
+            Ctx(32, 32, 1), // delta argument (b = 1)
+            Ctx(39, 66, 2), // plain argument (b = 0)
         ];
+        let cmd_ctx = Ctx(18, 19, 133);
         // Include an initial 7-bit literal so subsequent 58-bit literals span 9 bytes.
-        let mut items = vec![(contexts[0], 512), (contexts[0], MAX_VALUE - 1)];
-        for &c in &contexts {
+        let mut items = vec![(value_contexts[0], 512), (value_contexts[0], MAX_VALUE - 1)];
+        for tag in 0..=7u64 {
+            items.push((cmd_ctx, tag));
+        }
+        for &c in &value_contexts {
             for j in 0..61 {
                 for v in [(1u64 << j) - 1, 1u64 << j, (1u64 << j) + 1] {
                     if v < MAX_VALUE {
@@ -425,28 +742,57 @@ mod tests {
                 }
             }
         }
-        let mut trainer = Trainer::new();
+        let mut enc_buf = EncodeBuffers::new();
+        let mut trainer = enc_buf.trainer();
         for &(c, v) in &items {
-            trainer.integer(c, v)?;
+            emit(&mut trainer, c, v)?;
         }
-        let mut writer = Writer::new(items.len(), trainer.costs());
+        let mut writer = trainer.into_writer(items.len());
         for &(c, v) in &items {
-            writer.integer(c, v)?;
+            emit(&mut writer, c, v)?;
         }
         let mut data = Vec::new();
         writer.finish(&mut data)?;
 
-        let mut reader = Reader::new(&data)?;
+        let mut dec_buf = DecodeBuffers::new();
+        let mut reader = Reader::new_with(&mut dec_buf, &data)?;
         for &(c, expected) in &items {
-            assert_eq!(reader.integer(c, 0)?, expected);
+            assert_eq!(emit(&mut reader, c, 0)?, expected);
         }
         reader.finish()?;
 
-        // Reject values >= 2^61 and corrupted padding bits.
-        assert!(Trainer::new().integer(contexts[0], MAX_VALUE).is_err());
+        // Reject values >= 2^61 and command tags > 7, and verify clean recovery on reused EncodeBuffers.
+        let mut failing_trainer = enc_buf.trainer();
+        failing_trainer.command(cmd_ctx, 7)?;
+        assert!(failing_trainer.command(cmd_ctx, 8).is_err());
+        assert!(
+            failing_trainer
+                .price_code(value_contexts[0], MAX_VALUE)
+                .is_err()
+        );
+
+        let mut trainer2 = enc_buf.trainer();
+        for &(c, v) in &items {
+            emit(&mut trainer2, c, v)?;
+        }
+        let mut writer2 = trainer2.into_writer(items.len());
+        for &(c, v) in &items {
+            emit(&mut writer2, c, v)?;
+        }
+        let mut data2 = Vec::new();
+        writer2.finish(&mut data2)?;
+        assert_eq!(data, data2);
+
         let mut bad = data.clone();
         bad.push(0);
-        assert!(Reader::new(&bad).is_err());
+        assert!(Reader::new_with(&mut dec_buf, &bad).is_err());
+
+        // Reused DecodeBuffers must still decode cleanly after a prior error.
+        let mut reader2 = Reader::new_with(&mut dec_buf, &data)?;
+        for &(c, expected) in &items {
+            assert_eq!(emit(&mut reader2, c, 0)?, expected);
+        }
+        reader2.finish()?;
         Ok(())
     }
 }

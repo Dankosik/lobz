@@ -85,6 +85,9 @@ pub struct DecodedBook {
 pub struct Scratch {
     prices: Vec<u32>,
     quantities: Vec<u64>,
+    levels: levels::State,
+    encode_model: Option<Box<model::EncodeBuffers>>,
+    decode_model: Option<Box<model::DecodeBuffers>>,
 }
 
 pub(crate) struct RawInput<'a, B, S> {
@@ -232,16 +235,17 @@ impl Scratch {
         let qf = f64::from(10u32.pow(u32::from(q_scale)));
         let price_int = |val: f64| (val * pf).round() as u64;
 
-        let mut lo = u64::MAX;
-        let mut hi = 0u64;
-        let mut step = 0u64;
         let anchor = price_int(price[0]);
-        for &val in price {
+        let (mut lo, mut hi, mut step) = (anchor, anchor, 0u64);
+        for &val in &price[1..] {
             let scaled = price_int(val);
             lo = lo.min(scaled);
             hi = hi.max(scaled);
             if step != 1 {
-                step = gcd(step, scaled.abs_diff(anchor));
+                let d = scaled.abs_diff(anchor);
+                if d != 0 {
+                    step = if step == 0 { d } else { gcd(d, step) };
+                }
             }
         }
         let step = step.max(1);
@@ -254,18 +258,40 @@ impl Scratch {
         }
 
         self.prices.clear();
-        self.prices.extend(
-            price
-                .iter()
-                .map(|&val| ((price_int(val) - lo) / step) as u32),
-        );
+        if step == 1 {
+            self.prices
+                .extend(price.iter().map(|&val| (price_int(val) - lo) as u32));
+        } else {
+            // Every (price_int(val) - lo) is an exact multiple of `step` and its
+            // quotient is < MAX_PRICE_SPAN = 2^20 < 2^32, so multiplying by the
+            // 32-bit 2-adic inverse of the odd factor recovers the exact index
+            // without hardware division.
+            let tz = step.trailing_zeros();
+            let odd = (step >> tz) as u32;
+            let mut inv = odd;
+            for _ in 0..4 {
+                inv = inv.wrapping_mul(2u32.wrapping_sub(odd.wrapping_mul(inv)));
+            }
+            debug_assert_eq!(odd.wrapping_mul(inv), 1);
+            self.prices.extend(
+                price
+                    .iter()
+                    .map(|&val| (((price_int(val) - lo) >> tz) as u32).wrapping_mul(inv)),
+            );
+        }
         self.quantities.clear();
         self.quantities
             .extend(qty.iter().map(|&val| (val * qf).round() as u64));
 
         let frames = build_frames(input);
         let timing = meta::pack(&frames)?;
-        let dict = levels::Dictionary::new(&frames, &self.prices, &self.quantities, span);
+        let dict = levels::Dictionary::build(
+            &mut self.levels,
+            &frames,
+            &self.prices,
+            &self.quantities,
+            span,
+        );
 
         out.extend_from_slice(&[p_scale, q_scale]);
         out.extend_from_slice(&lo.to_le_bytes());
@@ -283,18 +309,23 @@ impl Scratch {
         out.extend_from_slice(&vocab_len.to_le_bytes());
         out.extend_from_slice(&vocabulary);
 
-        let mut training = model::Trainer::new();
+        let enc_buf = self
+            .encode_model
+            .get_or_insert_with(|| Box::new(model::EncodeBuffers::new()));
+        let mut training = enc_buf.trainer();
         levels::transfer(
             &mut training,
+            &mut self.levels,
             &frames,
             &mut self.prices,
             &mut self.quantities,
             span,
             &dict,
         )?;
-        let mut writer = model::Writer::new(rows, training.costs());
+        let mut writer = training.into_writer(rows);
         levels::transfer(
             &mut writer,
+            &mut self.levels,
             &frames,
             &mut self.prices,
             &mut self.quantities,
@@ -347,11 +378,15 @@ impl Scratch {
             .ok_or_else(|| Error::corrupt("truncated dictionary section"))?;
         let dict = levels::Dictionary::decode(symbols, rows)?;
 
-        let mut reader = model::Reader::new(bytes)?;
+        let dec_buf = self
+            .decode_model
+            .get_or_insert_with(|| Box::new(model::DecodeBuffers::new()));
+        let mut reader = model::Reader::new_with(dec_buf, bytes)?;
         self.prices.resize(rows, 0);
         self.quantities.resize(rows, 0);
         levels::transfer(
             &mut reader,
+            &mut self.levels,
             &frames,
             &mut self.prices,
             &mut self.quantities,
@@ -543,5 +578,92 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn wide_sparse_grid_and_non_unit_steps_roundtrip_with_reused_scratch() -> Result<()> {
+        let mut encoder = Scratch::default();
+        let mut decoder = Scratch::default();
+
+        // Exercise step = 1, 3 (odd), 6 (even*odd), 25 (decimal 0.25), and wide span = 200_001.
+        let steps = [1.0, 3.0, 6.0, 0.25];
+        for &tick in &steps {
+            let mut ts = Vec::new();
+            let mut is_bid = Vec::new();
+            let mut price = Vec::new();
+            let mut qty = Vec::new();
+            let offsets = [0usize, 1, 63, 64, 513, 4097, 65_537, 199_999, 200_000];
+            for frame_idx in 0..40usize {
+                let t = 1_700_000_000_000 + frame_idx as i64 * 100;
+                for &off in &offsets {
+                    ts.push(t);
+                    is_bid.push(true);
+                    price.push(1000.0 + (off as f64) * tick);
+                    qty.push(if frame_idx % 5 == 4 && off == 4097 {
+                        0.0
+                    } else {
+                        ((frame_idx + off) % 7 + 1) as f64 * 0.5
+                    });
+                }
+                for &off in &offsets {
+                    ts.push(t);
+                    is_bid.push(false);
+                    price.push(1000.0 + ((200_000 - off) as f64) * tick);
+                    qty.push(((frame_idx + off) % 5 + 1) as f64 * 1.25);
+                }
+            }
+            let slice = BookSlice {
+                ts: &ts,
+                cts: None,
+                u: None,
+                seq: None,
+                is_snapshot: None,
+                is_bid: &is_bid,
+                price: &price,
+                qty: &qty,
+            };
+            let encoded_reused = encode_book_with(&slice, &mut encoder)?;
+            let encoded_fresh = encode_book(&slice)?;
+            assert_eq!(encoded_reused, encoded_fresh);
+
+            let decoded = decode_book_with(&encoded_reused, ts.len(), &mut decoder)?;
+            assert_eq!(decoded.price, price);
+            assert_eq!(decoded.qty, qty);
+            assert_eq!(decoded.is_bid, is_bid);
+            assert_eq!(decoded.ts, ts);
+        }
+
+        // Transition from wide grid back to narrow grid on the same Scratch,
+        // after an intentionally rejected call.
+        let _ = encode_book_with(
+            &BookSlice {
+                ts: &[1],
+                cts: None,
+                u: None,
+                seq: None,
+                is_snapshot: None,
+                is_bid: &[true],
+                price: &[f64::NAN],
+                qty: &[1.0],
+            },
+            &mut encoder,
+        );
+        let narrow = BookSlice {
+            ts: &[1, 1, 2, 2],
+            cts: None,
+            u: None,
+            seq: None,
+            is_snapshot: None,
+            is_bid: &[true, false, true, false],
+            price: &[100.0, 100.5, 100.0, 101.0],
+            qty: &[2.0, 3.0, 0.0, 4.0],
+        };
+        let a = encode_book_with(&narrow, &mut encoder)?;
+        let b = encode_book(&narrow)?;
+        assert_eq!(a, b);
+        let decoded = decode_book_with(&a, 16, &mut decoder)?;
+        assert_eq!(decoded.price, narrow.price);
+        assert_eq!(decoded.qty, narrow.qty);
+        Ok(())
     }
 }

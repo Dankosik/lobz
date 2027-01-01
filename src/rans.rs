@@ -13,6 +13,7 @@
 //!   remaining words at end-of-stream.
 
 use crate::error::{Error, Result};
+use std::num::NonZeroU8;
 
 /// Precision of quantized symbol probabilities in bits (`1 << 12 = 4096`).
 pub(crate) const SCALE_BITS: u32 = 12;
@@ -21,11 +22,17 @@ pub(crate) const SCALE: u32 = 1 << SCALE_BITS;
 const SCALE_MASK: u32 = SCALE - 1;
 /// Normalization lower bound and required initial/final sentinel state.
 pub(crate) const RANS_L: u32 = 1 << 16;
+/// Alphabets up to this size decode inline via a branchless CDF scan without
+/// allocating a 4 KiB lookup table.
+pub(crate) const SMALL_ALPHABET: usize = 16;
+/// Number of hits before a larger `Binary` context promotes lazily to an O(1)
+/// 4 KiB lookup table, keeping cold contexts out of cache and heap.
+pub(crate) const LUT_PROMOTE_HITS: u8 = 32;
 
 /// Quantizes raw symbol counts (`2..=256` entries, non-zero sum) into strictly
 /// positive 12-bit frequencies summing to [`SCALE`] using exact integer
 /// cumulative rounding (platform-independent, zero floating-point drift).
-pub(crate) fn quantize(counts: &[u32]) -> Result<Vec<u16>> {
+pub(crate) fn quantize_into(counts: &[u32], out: &mut Vec<u16>) -> Result<()> {
     let n = counts.len();
     if !(2..=256).contains(&n) {
         return Err(Error::invalid_input(
@@ -37,72 +44,88 @@ pub(crate) fn quantize(counts: &[u32]) -> Result<Vec<u16>> {
         return Err(Error::invalid_input("rANS histogram cannot be empty"));
     }
     let free = u64::from(SCALE) - n as u64;
-    let mut freqs = Vec::with_capacity(n);
+    out.clear();
+    out.reserve(n);
     let mut cumulative = 0u64;
     let mut previous = 0u64;
     for &c in counts {
         cumulative += u64::from(c);
         let rounded = (free * cumulative + total / 2) / total;
-        freqs.push((1 + rounded - previous) as u16);
+        out.push((1 + rounded - previous) as u16);
         previous = rounded;
     }
-    debug_assert_eq!(freqs.iter().map(|&f| u32::from(f)).sum::<u32>(), SCALE);
-    Ok(freqs)
+    debug_assert_eq!(out.iter().map(|&f| u32::from(f)).sum::<u32>(), SCALE);
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
 struct EncEntry {
+    /// Exact 64-bit reciprocal `ceil(2^63 / freq)` for every `freq in 1..=4095`.
+    /// For every `state < freq << 20`, `((state as u128 * rcp as u128) >> 63) as u32 == state / freq`.
+    rcp: u64,
     cdf: u16,
     freq: u16,
-    /// Exact 64-bit reciprocal `ceil(2^64 / freq)` for `freq >= 2` (`0` when `freq == 1`).
-    /// For every `freq in 2..=4095` and every `x: u32`, `((x as u128 * rcp as u128) >> 64) as u32 == x / freq`.
-    rcp: u64,
 }
 
 /// Static encoder lookup table for one active context.
+#[derive(Default)]
 pub(crate) struct EncodeModel {
     entries: Vec<EncEntry>,
 }
 
 impl EncodeModel {
-    pub(crate) fn from_frequencies(freqs: &[u16]) -> Result<Self> {
+    pub(crate) fn set_frequencies(&mut self, freqs: &[u16]) -> Result<()> {
         let n = freqs.len();
         if !(2..=256).contains(&n) {
             return Err(Error::corrupt("invalid rANS alphabet size"));
         }
-        let mut entries = Vec::with_capacity(n);
+        self.entries.clear();
+        self.entries.reserve(n);
         let mut cdf = 0u32;
         for &freq in freqs {
             if freq == 0 {
                 return Err(Error::corrupt("zero rANS symbol frequency"));
             }
-            let rcp = if freq == 1 {
-                0
-            } else {
-                (1u128 << 64).div_ceil(u128::from(freq)) as u64
-            };
-            entries.push(EncEntry {
+            let rcp = (1u64 << 63).div_ceil(u64::from(freq));
+            self.entries.push(EncEntry {
+                rcp,
                 cdf: cdf as u16,
                 freq,
-                rcp,
             });
             cdf += u32::from(freq);
         }
         if cdf != SCALE {
             return Err(Error::corrupt("rANS frequencies do not sum to 4096"));
         }
-        Ok(Self { entries })
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_frequencies(freqs: &[u16]) -> Result<Self> {
+        let mut model = Self::default();
+        model.set_frequencies(freqs)?;
+        Ok(model)
     }
 }
 
-/// Static decoder lookup table for one active context.
+/// Hybrid decoder distribution for one active context.
 ///
-/// Uses a single zero-copy-allocated 4 KiB `slot_to_sym` array plus a fixed
-/// 256-entry `(cdf, freq)` array so the inner decode loop performs zero bounds
-/// checks and stays cache-friendly.
-pub(crate) struct DecodeModel {
-    slot_to_sym: Box<[u8; SCALE as usize]>,
-    sym_table: [(u16, u16); 256],
+/// - `Small` (`alphabet <= 16`): zero heap allocation, branchless CDF scan.
+/// - `Binary` (`alphabet > 16`, cold): compact CDF slice with binary search.
+/// - `Lookup` (`alphabet > 16`, hot): lazily promoted O(1) 4 KiB lookup table.
+pub(crate) enum DecodeModel {
+    Small {
+        cdf: [u16; SMALL_ALPHABET + 1],
+        len: NonZeroU8,
+    },
+    Binary {
+        cdf: Box<[u16]>,
+        hits: u8,
+    },
+    Lookup {
+        cdf: Box<[u16]>,
+        lut: Box<[u8; SCALE as usize]>,
+    },
 }
 
 impl DecodeModel {
@@ -113,44 +136,109 @@ impl DecodeModel {
         if !(1..=255).contains(&last) {
             return Err(Error::corrupt("invalid rANS prefix length"));
         }
-        let mut slots = vec![0u8; SCALE as usize];
-        let mut sym_table = [(0u16, 0u16); 256];
+        let alphabet = last + 1;
+        if alphabet <= SMALL_ALPHABET {
+            let mut small = [SCALE as u16; SMALL_ALPHABET + 1];
+            small[0] = 0;
+            let mut cdf = 0u32;
+            for (idx, &freq) in prefix.iter().enumerate() {
+                if freq == 0 || cdf + u32::from(freq) >= SCALE {
+                    return Err(Error::corrupt("invalid rANS symbol frequency"));
+                }
+                cdf += u32::from(freq);
+                small[idx + 1] = cdf as u16;
+            }
+            let len = NonZeroU8::new(alphabet as u8)
+                .ok_or_else(|| Error::corrupt("invalid rANS alphabet size"))?;
+            return Ok(Self::Small { cdf: small, len });
+        }
+
+        let mut cdfs = Vec::with_capacity(alphabet + 1);
+        cdfs.push(0u16);
         let mut cdf = 0u32;
-        for (sym, &freq) in prefix.iter().enumerate() {
+        for &freq in prefix {
             if freq == 0 || cdf + u32::from(freq) >= SCALE {
                 return Err(Error::corrupt("invalid rANS symbol frequency"));
             }
-            let start = cdf as usize;
-            let end = start + usize::from(freq);
-            slots[start..end].fill(sym as u8);
-            sym_table[sym] = (cdf as u16, freq);
             cdf += u32::from(freq);
+            cdfs.push(cdf as u16);
         }
-        let tail_freq = SCALE - cdf;
-        slots[cdf as usize..SCALE as usize].fill(last as u8);
-        sym_table[last] = (cdf as u16, tail_freq as u16);
-        let slot_to_sym: Box<[u8; SCALE as usize]> = slots
-            .into_boxed_slice()
-            .try_into()
-            .map_err(|_| Error::corrupt("rANS table allocation"))?;
-        Ok(Self {
-            slot_to_sym,
-            sym_table,
+        cdfs.push(SCALE as u16);
+        Ok(Self::Binary {
+            cdf: cdfs.into_boxed_slice(),
+            hits: 0,
         })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn promote_to_lookup(&mut self) {
+        let Self::Binary { cdf, .. } = self else {
+            return;
+        };
+        let cdf = std::mem::take(cdf);
+        let mut slots = vec![0u8; SCALE as usize];
+        let alphabet = cdf.len().saturating_sub(1);
+        let mut pos = 0usize;
+        for sym in 0..alphabet {
+            let end = usize::from(cdf[sym + 1]);
+            slots[pos..end].fill(sym as u8);
+            pos = end;
+        }
+        if let Ok(lut) = slots.into_boxed_slice().try_into() {
+            *self = Self::Lookup { cdf, lut };
+        } else {
+            *self = Self::Binary { cdf, hits: u8::MAX };
+        }
+    }
+
+    #[inline]
+    fn lookup(&mut self, slot: u16) -> (u8, u16, u16) {
+        match self {
+            Self::Small { cdf, len } => {
+                let mut sym = 0usize;
+                for &edge in &cdf[1..usize::from(len.get())] {
+                    sym += usize::from(edge <= slot);
+                }
+                let left = cdf[sym];
+                (sym as u8, left, cdf[sym + 1] - left)
+            }
+            Self::Lookup { cdf, lut } => {
+                let sym = lut[usize::from(slot)];
+                let idx = usize::from(sym);
+                let left = cdf[idx];
+                (sym, left, cdf[idx + 1] - left)
+            }
+            Self::Binary { cdf, hits } => {
+                let sym = cdf[..cdf.len() - 1].partition_point(|&edge| edge <= slot) - 1;
+                let left = cdf[sym];
+                let freq = cdf[sym + 1] - left;
+                *hits = hits.saturating_add(1);
+                if *hits == LUT_PROMOTE_HITS {
+                    self.promote_to_lookup();
+                }
+                (sym as u8, left, freq)
+            }
+        }
     }
 }
 
-/// 12-bit rANS encoder emitting little-endian 16-bit words and a 32-bit final state.
-pub(crate) struct Encoder {
+/// 12-bit rANS encoder streaming little-endian 16-bit words and a 32-bit final
+/// state directly into a caller-owned byte buffer.
+pub(crate) struct Encoder<'a> {
     state: u32,
-    words: Vec<u16>,
+    dst: &'a mut Vec<u8>,
+    start_len: usize,
 }
 
-impl Encoder {
-    pub(crate) fn new(expected_symbols: usize) -> Self {
+impl<'a> Encoder<'a> {
+    pub(crate) fn new(dst: &'a mut Vec<u8>, expected_symbols: usize) -> Self {
+        let start_len = dst.len();
+        dst.reserve((expected_symbols * 3 / 4).max(64));
         Self {
             state: RANS_L,
-            words: Vec::with_capacity(expected_symbols / 4 + 8),
+            dst,
+            start_len,
         }
     }
 
@@ -164,30 +252,21 @@ impl Encoder {
         // x_max = ((RANS_L >> SCALE_BITS) << 16) * freq = freq << 20.
         // Since freq <= 4095, x_max <= 4095 << 20 < u32::MAX, and at most one
         // 16-bit renormalization is ever required.
-        let x_max = freq << 20;
-        if self.state >= x_max {
-            self.words.push(self.state as u16);
+        if (self.state >> 20) >= freq {
+            self.dst
+                .extend_from_slice(&(self.state as u16).to_le_bytes());
             self.state >>= 16;
         }
-        let (q, r) = if entry.rcp == 0 {
-            (self.state, 0)
-        } else {
-            let q = ((u128::from(self.state) * u128::from(entry.rcp)) >> 64) as u32;
-            (q, self.state - q * freq)
-        };
+        let q = ((u128::from(self.state) * u128::from(entry.rcp)) >> 63) as u32;
+        let r = self.state - q * freq;
         self.state = (q << SCALE_BITS) + u32::from(entry.cdf) + r;
         Ok(())
     }
 
-    /// Appends the encoded rANS byte payload to `dst` and returns the byte count written.
-    pub(crate) fn finish(self, dst: &mut Vec<u8>) -> usize {
-        let bytes = self.words.len() * 2 + 4;
-        dst.reserve(bytes);
-        for word in self.words {
-            dst.extend_from_slice(&word.to_le_bytes());
-        }
-        dst.extend_from_slice(&self.state.to_le_bytes());
-        bytes
+    /// Appends the final 32-bit state and returns the total rANS byte length written.
+    pub(crate) fn finish(self) -> usize {
+        self.dst.extend_from_slice(&self.state.to_le_bytes());
+        self.dst.len() - self.start_len
     }
 }
 
@@ -217,11 +296,10 @@ impl<'a> Decoder<'a> {
     }
 
     #[inline]
-    pub(crate) fn decode(&mut self, model: &DecodeModel) -> Result<u8> {
-        let slot = (self.state & SCALE_MASK) as usize;
-        let sym = model.slot_to_sym[slot];
-        let (cdf, freq) = model.sym_table[usize::from(sym)];
-        self.state = u32::from(freq) * (self.state >> SCALE_BITS) + (slot as u32 - u32::from(cdf));
+    pub(crate) fn decode(&mut self, model: &mut DecodeModel) -> Result<u8> {
+        let slot = (self.state & SCALE_MASK) as u16;
+        let (sym, cdf, freq) = model.lookup(slot);
+        self.state = u32::from(freq) * (self.state >> SCALE_BITS) + u32::from(slot - cdf);
         if self.state < RANS_L {
             let (&word, rest) = self
                 .words
@@ -252,27 +330,67 @@ impl<'a> Decoder<'a> {
 mod tests {
     use super::*;
 
+    fn quantize(counts: &[u32]) -> Result<Vec<u16>> {
+        let mut out = Vec::new();
+        quantize_into(counts, &mut out)?;
+        Ok(out)
+    }
+
     #[test]
     fn reciprocal_division_is_exact_for_all_12bit_frequencies() {
-        for freq in 2u32..=4095 {
-            let rcp = (1u128 << 64).div_ceil(u128::from(freq)) as u64;
+        for freq in 1u32..=4095 {
+            let rcp = (1u64 << 63).div_ceil(u64::from(freq));
             let x_max = freq << 20;
             for x in [
                 0u32,
                 1,
-                freq - 1,
+                freq.saturating_sub(1),
                 freq,
                 freq + 1,
                 RANS_L,
+                x_max.saturating_sub(freq),
                 x_max - 1,
-                u32::MAX - freq,
-                u32::MAX - 1,
-                u32::MAX,
             ] {
-                let q = ((u128::from(x) * u128::from(rcp)) >> 64) as u32;
+                let q = ((u128::from(x) * u128::from(rcp)) >> 63) as u32;
                 assert_eq!(q, x / freq, "mismatch for x={x}, freq={freq}");
             }
         }
+    }
+
+    #[test]
+    fn decode_model_variants_match_cdf_for_every_quantile() -> Result<()> {
+        for alphabet in [2usize, 8, SMALL_ALPHABET, SMALL_ALPHABET + 1, 64, 256] {
+            let counts: Vec<u32> = (0..alphabet).map(|i| ((i * 37) % 19 + 1) as u32).collect();
+            let freqs = quantize(&counts)?;
+            let mut model = DecodeModel::from_prefix_frequencies(&freqs[..freqs.len() - 1])?;
+            if alphabet <= SMALL_ALPHABET {
+                assert!(matches!(model, DecodeModel::Small { .. }));
+            } else {
+                assert!(matches!(model, DecodeModel::Binary { .. }));
+            }
+
+            let mut expected = Vec::with_capacity(SCALE as usize);
+            let mut cdf = 0u16;
+            for (sym, &freq) in freqs.iter().enumerate() {
+                for _ in 0..freq {
+                    expected.push((sym as u8, cdf, freq));
+                }
+                cdf += freq;
+            }
+            assert_eq!(expected.len(), SCALE as usize);
+
+            // Check before and after lazy promotion to Lookup.
+            for q in 0..SCALE as u16 {
+                assert_eq!(model.lookup(q), expected[usize::from(q)]);
+            }
+            if alphabet > SMALL_ALPHABET {
+                assert!(matches!(model, DecodeModel::Lookup { .. }));
+                for q in 0..SCALE as u16 {
+                    assert_eq!(model.lookup(q), expected[usize::from(q)]);
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -284,22 +402,23 @@ mod tests {
         let freqs = quantize(&[1, 0])?;
         assert_eq!(freqs, vec![4095, 1]);
         let enc_model = EncodeModel::from_frequencies(&freqs)?;
-        let dec_model = DecodeModel::from_prefix_frequencies(&freqs[..1])?;
+        let mut dec_model = DecodeModel::from_prefix_frequencies(&freqs[..1])?;
 
-        let mut enc = Encoder::new(1);
-        enc.encode(&enc_model, 0)?;
         let mut payload = Vec::new();
-        enc.finish(&mut payload);
+        let mut enc = Encoder::new(&mut payload, 1);
+        enc.encode(&enc_model, 0)?;
+        let written = enc.finish();
+        assert_eq!(written, 4);
         assert_eq!(payload, [16, 0, 1, 0]);
 
         let mut dec = Decoder::new(&payload)?;
-        assert_eq!(dec.decode(&dec_model)?, 0);
+        assert_eq!(dec.decode(&mut dec_model)?, 0);
         dec.finish()?;
 
         // Trying to decode a second symbol must fail (either underflow or non-sentinel finish).
         let mut dec_extra = Decoder::new(&payload)?;
-        assert_eq!(dec_extra.decode(&dec_model)?, 0);
-        assert!(dec_extra.decode(&dec_model).is_err());
+        assert_eq!(dec_extra.decode(&mut dec_model)?, 0);
+        assert!(dec_extra.decode(&mut dec_model).is_err());
 
         // Not decoding the single symbol must fail finish().
         let dec_unused = Decoder::new(&payload)?;
@@ -307,7 +426,7 @@ mod tests {
 
         // Empty stream encodes as exact sentinel RANS_L = [0, 0, 1, 0].
         let mut empty = Vec::new();
-        Encoder::new(0).finish(&mut empty);
+        Encoder::new(&mut empty, 0).finish();
         assert_eq!(empty, [0, 0, 1, 0]);
         Decoder::new(&empty)?.finish()?;
         Ok(())
@@ -319,8 +438,8 @@ mod tests {
         let f1 = quantize(&[1; 256])?;
         let e0 = EncodeModel::from_frequencies(&f0)?;
         let e1 = EncodeModel::from_frequencies(&f1)?;
-        let d0 = DecodeModel::from_prefix_frequencies(&f0[..f0.len() - 1])?;
-        let d1 = DecodeModel::from_prefix_frequencies(&f1[..f1.len() - 1])?;
+        let mut d0 = DecodeModel::from_prefix_frequencies(&f0[..f0.len() - 1])?;
+        let mut d1 = DecodeModel::from_prefix_frequencies(&f1[..f1.len() - 1])?;
 
         let mut seq = Vec::new();
         let mut x = 0x1234_5678_9abc_def0_u64;
@@ -333,16 +452,16 @@ mod tests {
             }
         }
 
-        let mut enc = Encoder::new(seq.len());
+        let mut bytes = Vec::new();
+        let mut enc = Encoder::new(&mut bytes, seq.len());
         for &(ctx, sym) in seq.iter().rev() {
             enc.encode(if ctx == 0 { &e0 } else { &e1 }, sym)?;
         }
-        let mut bytes = Vec::new();
-        enc.finish(&mut bytes);
+        enc.finish();
 
         let mut dec = Decoder::new(&bytes)?;
         for &(ctx, expected) in &seq {
-            let got = dec.decode(if ctx == 0 { &d0 } else { &d1 })?;
+            let got = dec.decode(if ctx == 0 { &mut d0 } else { &mut d1 })?;
             assert_eq!(got, expected);
         }
         dec.finish()?;
@@ -354,7 +473,7 @@ mod tests {
         padded.extend_from_slice(&bytes);
         let mut dec_pad = Decoder::new(&padded)?;
         for &(ctx, _) in &seq {
-            let _ = dec_pad.decode(if ctx == 0 { &d0 } else { &d1 })?;
+            let _ = dec_pad.decode(if ctx == 0 { &mut d0 } else { &mut d1 })?;
         }
         assert!(dec_pad.finish().is_err());
         Ok(())

@@ -6,7 +6,7 @@
 
 use lobz::{
     Result,
-    core::{BookSlice, decode_book, encode_book},
+    core::{BookSlice, decode_book, decode_events, decode_meta, encode_book},
 };
 use std::{fs, path::Path};
 
@@ -127,6 +127,24 @@ fn golden_lobc_v1_conformance() -> Result<()> {
     for (a, b) in decoded.qty.iter().zip(&data.qty) {
         assert_eq!(a.to_bits(), b.to_bits());
     }
+
+    let mut ev_count = 0usize;
+    let hdr = decode_events(&fixture, 128, |ev| {
+        assert_eq!(ev.ts, data.ts[ev_count]);
+        assert_eq!(ev.cts, data.cts[ev_count]);
+        assert_eq!(ev.u, data.u[ev_count]);
+        assert_eq!(ev.seq, data.seq[ev_count]);
+        assert_eq!(ev.is_snapshot, data.snap[ev_count]);
+        assert_eq!(ev.is_bid, data.is_bid[ev_count]);
+        assert_eq!(ev.price_f64().to_bits(), data.price[ev_count].to_bits());
+        assert_eq!(ev.qty_f64().to_bits(), data.qty[ev_count].to_bits());
+        ev_count += 1;
+        Ok(())
+    })?;
+    assert_eq!(ev_count, data.ts.len());
+    let meta = decode_meta(&fixture, 128)?;
+    assert_eq!(meta.header(), hdr);
+    assert_eq!(meta.frames.len(), 16);
     Ok(())
 }
 
@@ -221,5 +239,28 @@ fn golden_lobz_and_lobz_v1_conformance() -> Result<()> {
     )?;
     assert_eq!(ranged.len(), 1);
     assert_eq!(ranged[0], batch.slice(32, 32));
+
+    // Verify decode_events and decode_meta against golden LOBP and LOBZ fixtures.
+    for (fixture, read_opts) in [
+        (&single_fixture, Options::default()),
+        (&blocked_fixture, opts),
+    ] {
+        let mut ev_i = 0usize;
+        read_opts.decode_events(Cursor::new(fixture), |ev| {
+            assert_eq!(ev.ts, data.ts[ev_i]);
+            assert_eq!(ev.price_f64().to_bits(), data.price[ev_i].to_bits());
+            assert_eq!(ev.qty_f64().to_bits(), data.qty[ev_i].to_bits());
+            ev_i += 1;
+            Ok(())
+        })?;
+        assert_eq!(ev_i, data.ts.len());
+
+        let mut total_frames = 0usize;
+        read_opts.decode_meta(Cursor::new(fixture), |pf| {
+            total_frames += pf.frames.len();
+            Ok(())
+        })?;
+        assert_eq!(total_frames, 16);
+    }
     Ok(())
 }

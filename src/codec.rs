@@ -21,6 +21,41 @@ pub const CORE_VERSION: u8 = 1;
 /// Maximum number of distinct tick slots allowed in one price grid (`2^20`).
 pub const MAX_PRICE_SPAN: usize = 1 << 20;
 
+const POW10_F64: [f64; 10] = [
+    1.0,
+    10.0,
+    100.0,
+    1_000.0,
+    10_000.0,
+    100_000.0,
+    1_000_000.0,
+    10_000_000.0,
+    100_000_000.0,
+    1_000_000_000.0,
+];
+
+#[inline]
+fn pow10_f64(scale: u8) -> f64 {
+    POW10_F64
+        .get(usize::from(scale))
+        .copied()
+        .unwrap_or_else(|| 10f64.powi(i32::from(scale)))
+}
+
+/// Encoding speed/compression trade-off for `LOBC`, `LOBP`, and `LOBZ` v1.
+///
+/// Both modes emit 100% wire-compatible v1 bitstreams decodable by any standard
+/// v1 decoder.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EncodeMode {
+    /// Default 2-pass cost-minimizing encoder (maximum compression ratio).
+    #[default]
+    Optimal,
+    /// Single-pass heuristic encoder skipping Pass-1 training and Pass-2
+    /// candidate cost search for higher write throughput.
+    Fast,
+}
+
 /// Metadata for one grouped L2 update frame (consecutive rows sharing the same
 /// timestamps, counters, and snapshot flag, ordered bids then asks).
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +74,158 @@ pub struct Frame {
     pub bids: u32,
     /// Number of ask level updates in this frame.
     pub asks: u32,
+}
+
+/// Validated block header and fixed-point price-grid metadata of one `LOBC` /
+/// `LOBP` block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BookHeader {
+    /// Number of L2 update rows stored in the block.
+    pub rows: usize,
+    /// Base-10 decimal places for prices (`0..=9`).
+    pub p_scale: u8,
+    /// Base-10 decimal places for quantities (`0..=9`).
+    pub q_scale: u8,
+    /// Lowest scaled integer price (`price * 10^p_scale`).
+    pub price_lo: u64,
+    /// Price tick step in scaled integer units (`>= 1`).
+    pub price_step: u64,
+    /// Number of tick slots in the price grid (`1..=MAX_PRICE_SPAN`).
+    pub price_span: usize,
+}
+
+impl BookHeader {
+    /// Converts a scaled integer price (`price_ticks`) to the bit-exact `f64` value.
+    #[inline]
+    #[must_use]
+    pub fn price_f64(self, price_ticks: u64) -> f64 {
+        price_ticks as f64 / pow10_f64(self.p_scale)
+    }
+
+    /// Converts a scaled integer quantity (`qty_lots`) to the bit-exact `f64` value.
+    #[inline]
+    #[must_use]
+    pub fn qty_f64(self, qty_lots: u64) -> f64 {
+        qty_lots as f64 / pow10_f64(self.q_scale)
+    }
+}
+
+/// One decoded L2 order-book update streamed directly from the predictor without
+/// allocating output arrays or performing per-row `f64` divisions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BookEvent {
+    /// Primary timestamp in caller units.
+    pub ts: i64,
+    /// Secondary timestamp (matching-engine or receipt time) in caller units.
+    pub cts: i64,
+    /// Exchange update identifier (`0` when unused).
+    pub u: i64,
+    /// Exchange sequence number (`0` when unused).
+    pub seq: i64,
+    /// Snapshot flag (`true` for snapshot rows, `false` for deltas).
+    pub is_snapshot: bool,
+    /// Side indicator (`true` for bid, `false` for ask).
+    pub is_bid: bool,
+    /// Base-10 decimal places for [`Self::price_ticks`] (`0..=9`).
+    pub p_scale: u8,
+    /// Base-10 decimal places for [`Self::qty_lots`] (`0..=9`).
+    pub q_scale: u8,
+    /// Exact integer price in `10^-p_scale` units.
+    pub price_ticks: u64,
+    /// Exact integer quantity in `10^-q_scale` units (`0` removes the level).
+    pub qty_lots: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<BookEvent>() == 56);
+
+impl BookEvent {
+    /// Converts [`Self::price_ticks`] back to the bit-exact IEEE-754 `f64` price.
+    #[inline]
+    #[must_use]
+    pub fn price_f64(self) -> f64 {
+        self.price_ticks as f64 / pow10_f64(self.p_scale)
+    }
+
+    /// Converts [`Self::qty_lots`] back to the bit-exact IEEE-754 `f64` quantity.
+    #[inline]
+    #[must_use]
+    pub fn qty_f64(self) -> f64 {
+        self.qty_lots as f64 / pow10_f64(self.q_scale)
+    }
+}
+
+/// Live best bid and best ask tracked by the codec's block-local active-level
+/// grid immediately after applying a [`BookEvent`].
+///
+/// Reflects active (`qty_lots > 0`) levels observed since the start of the
+/// current `LOBC` block; levels not seen in the block are not included.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BookBbo {
+    /// Highest active bid price in `10^-p_scale` integer ticks, or `None` if no bid is active.
+    pub best_bid_ticks: Option<u64>,
+    /// Lowest active ask price in `10^-p_scale` integer ticks, or `None` if no ask is active.
+    pub best_ask_ticks: Option<u64>,
+}
+
+impl BookBbo {
+    /// Best bid converted to `f64` using `p_scale` (`0..=9`).
+    #[inline]
+    #[must_use]
+    pub fn best_bid_f64(self, p_scale: u8) -> Option<f64> {
+        self.best_bid_ticks.map(|t| t as f64 / pow10_f64(p_scale))
+    }
+
+    /// Best ask converted to `f64` using `p_scale` (`0..=9`).
+    #[inline]
+    #[must_use]
+    pub fn best_ask_f64(self, p_scale: u8) -> Option<f64> {
+        self.best_ask_ticks.map(|t| t as f64 / pow10_f64(p_scale))
+    }
+
+    /// Signed top-of-book spread in integer ticks (`best_ask_ticks - best_bid_ticks`),
+    /// or `None` when either side is empty.
+    #[inline]
+    #[must_use]
+    pub fn spread_ticks(self) -> Option<i64> {
+        let bid = self.best_bid_ticks?;
+        let ask = self.best_ask_ticks?;
+        i64::try_from(i128::from(ask) - i128::from(bid)).ok()
+    }
+}
+
+/// Metadata-only decode result returned by [`decode_meta`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedMeta {
+    /// Number of L2 update rows stored in the block.
+    pub rows: usize,
+    /// Base-10 decimal places for prices (`0..=9`).
+    pub p_scale: u8,
+    /// Base-10 decimal places for quantities (`0..=9`).
+    pub q_scale: u8,
+    /// Lowest scaled integer price (`price * 10^p_scale`).
+    pub price_lo: u64,
+    /// Price tick step in scaled integer units (`>= 1`).
+    pub price_step: u64,
+    /// Number of tick slots in the price grid (`1..=MAX_PRICE_SPAN`).
+    pub price_span: usize,
+    /// Decoded L2 frame headers (`ts`, `cts`, `u`, `seq`, `snap`, `bids`, `asks`).
+    pub frames: Vec<Frame>,
+}
+
+impl DecodedMeta {
+    /// Returns the block header and price-grid bounds as a [`BookHeader`].
+    #[inline]
+    #[must_use]
+    pub fn header(&self) -> BookHeader {
+        BookHeader {
+            rows: self.rows,
+            p_scale: self.p_scale,
+            q_scale: self.q_scale,
+            price_lo: self.price_lo,
+            price_step: self.price_step,
+            price_span: self.price_span,
+        }
+    }
 }
 
 /// Borrowed columnar view of an ordered L2 book slice for [`encode_book`].
@@ -211,11 +398,195 @@ pub(crate) fn read_pco<T: Number>(
     }
 }
 
+pub(crate) fn parse_body_meta(
+    rows: usize,
+    mut data: &[u8],
+) -> Result<(BookHeader, Vec<Frame>, &[u8])> {
+    let [p_scale, q_scale] = take(&mut data)?;
+    if p_scale > 9 || q_scale > 9 {
+        return Err(Error::corrupt("invalid decimal scale"));
+    }
+    let price_lo = u64::from_le_bytes(take(&mut data)?);
+    let price_step = u64::from_le_bytes(take(&mut data)?);
+    let price_span = u32::from_le_bytes(take(&mut data)?) as usize;
+    if price_span == 0
+        || price_span > MAX_PRICE_SPAN
+        || price_step == 0
+        || price_step
+            .checked_mul(price_span as u64 - 1)
+            .and_then(|val| price_lo.checked_add(val))
+            .is_none_or(|value| value >= MAX_QTY)
+    {
+        return Err(Error::corrupt("invalid price grid bounds"));
+    }
+
+    let meta_len = u32::from_le_bytes(take(&mut data)?) as usize;
+    let (metadata, rest) = data
+        .split_at_checked(meta_len)
+        .ok_or_else(|| Error::corrupt("truncated metadata section"))?;
+    let frames = meta::unpack(metadata, rows)?;
+    let entries = frames.iter().try_fold(0usize, |acc, frame| {
+        acc.checked_add(frame.asks as usize)?
+            .checked_add(frame.bids as usize)
+    });
+    if entries != Some(rows) {
+        return Err(Error::corrupt(
+            "frame row total does not match block row count",
+        ));
+    }
+
+    let header = BookHeader {
+        rows,
+        p_scale,
+        q_scale,
+        price_lo,
+        price_step,
+        price_span,
+    };
+    Ok((header, frames, rest))
+}
+
+pub(crate) fn validate_body_meta(rows: usize, data: &[u8]) -> Result<(BookHeader, Vec<Frame>)> {
+    let (header, frames, mut rest) = parse_body_meta(rows, data)?;
+    let vocab_len = u32::from_le_bytes(take(&mut rest)?) as usize;
+    let (_, model_bytes) = rest
+        .split_at_checked(vocab_len)
+        .ok_or_else(|| Error::corrupt("truncated dictionary section"))?;
+    model::validate_stream_envelope(model_bytes)?;
+    Ok((header, frames))
+}
+
+#[cfg(feature = "arrow")]
+pub(crate) fn frames_ts_bounds(frames: &[Frame]) -> (i64, i64) {
+    let mut min_ts = i64::MAX;
+    let mut max_ts = i64::MIN;
+    for frame in frames {
+        let t = frame.ts as i64;
+        min_ts = min_ts.min(t);
+        max_ts = max_ts.max(t);
+    }
+    (min_ts, max_ts)
+}
+
+struct EventSink<F> {
+    header: BookHeader,
+    consume: F,
+}
+
+impl<F: FnMut(BookEvent) -> Result<()>> levels::RowSink for EventSink<F> {
+    #[inline]
+    fn emit(
+        &mut self,
+        _pos: usize,
+        frame: &Frame,
+        is_bid: bool,
+        price_idx: usize,
+        qty_lots: u64,
+        _best_bid_idx: Option<usize>,
+        _best_ask_idx: Option<usize>,
+    ) -> Result<()> {
+        (self.consume)(BookEvent {
+            ts: frame.ts as i64,
+            cts: frame.cts as i64,
+            u: frame.u as i64,
+            seq: frame.seq as i64,
+            is_snapshot: frame.snap != 0,
+            is_bid,
+            p_scale: self.header.p_scale,
+            q_scale: self.header.q_scale,
+            price_ticks: self.header.price_lo + self.header.price_step * price_idx as u64,
+            qty_lots,
+        })
+    }
+}
+
+#[cfg(feature = "arrow")]
+struct RangeEventSink<F> {
+    header: BookHeader,
+    lo: i64,
+    hi: i64,
+    consume: F,
+}
+
+#[cfg(feature = "arrow")]
+impl<F: FnMut(BookEvent) -> Result<()>> levels::RowSink for RangeEventSink<F> {
+    #[inline]
+    fn emit(
+        &mut self,
+        _pos: usize,
+        frame: &Frame,
+        is_bid: bool,
+        price_idx: usize,
+        qty_lots: u64,
+        _best_bid_idx: Option<usize>,
+        _best_ask_idx: Option<usize>,
+    ) -> Result<()> {
+        let ts = frame.ts as i64;
+        if ts < self.lo || ts > self.hi {
+            return Ok(());
+        }
+        (self.consume)(BookEvent {
+            ts,
+            cts: frame.cts as i64,
+            u: frame.u as i64,
+            seq: frame.seq as i64,
+            is_snapshot: frame.snap != 0,
+            is_bid,
+            p_scale: self.header.p_scale,
+            q_scale: self.header.q_scale,
+            price_ticks: self.header.price_lo + self.header.price_step * price_idx as u64,
+            qty_lots,
+        })
+    }
+}
+
+struct BboEventSink<F> {
+    header: BookHeader,
+    consume: F,
+}
+
+impl<F: FnMut(BookEvent, BookBbo) -> Result<()>> levels::RowSink for BboEventSink<F> {
+    const TRACK_BBO: bool = true;
+
+    #[inline]
+    fn emit(
+        &mut self,
+        _pos: usize,
+        frame: &Frame,
+        is_bid: bool,
+        price_idx: usize,
+        qty_lots: u64,
+        best_bid_idx: Option<usize>,
+        best_ask_idx: Option<usize>,
+    ) -> Result<()> {
+        let event = BookEvent {
+            ts: frame.ts as i64,
+            cts: frame.cts as i64,
+            u: frame.u as i64,
+            seq: frame.seq as i64,
+            is_snapshot: frame.snap != 0,
+            is_bid,
+            p_scale: self.header.p_scale,
+            q_scale: self.header.q_scale,
+            price_ticks: self.header.price_lo + self.header.price_step * price_idx as u64,
+            qty_lots,
+        };
+        let bbo = BookBbo {
+            best_bid_ticks: best_bid_idx
+                .map(|idx| self.header.price_lo + self.header.price_step * idx as u64),
+            best_ask_ticks: best_ask_idx
+                .map(|idx| self.header.price_lo + self.header.price_step * idx as u64),
+        };
+        (self.consume)(event, bbo)
+    }
+}
+
 impl Scratch {
     /// Encodes one validated L2 block body into `out` (without outer container framing).
     pub(crate) fn pack_body<B, S>(
         &mut self,
         input: &RawInput<'_, B, S>,
+        mode: EncodeMode,
         out: &mut Vec<u8>,
     ) -> Result<()>
     where
@@ -312,68 +683,58 @@ impl Scratch {
         let enc_buf = self
             .encode_model
             .get_or_insert_with(|| Box::new(model::EncodeBuffers::new()));
-        let mut training = enc_buf.trainer();
-        levels::transfer(
-            &mut training,
-            &mut self.levels,
-            &frames,
-            &mut self.prices,
-            &mut self.quantities,
-            span,
-            &dict,
-        )?;
-        let mut writer = training.into_writer(rows);
-        levels::transfer(
-            &mut writer,
-            &mut self.levels,
-            &frames,
-            &mut self.prices,
-            &mut self.quantities,
-            span,
-            &dict,
-        )?;
-        writer.finish(out)
+        let mut sink = levels::NoopSink;
+        match mode {
+            EncodeMode::Optimal => {
+                let mut training = enc_buf.trainer();
+                levels::transfer(
+                    &mut training,
+                    &mut self.levels,
+                    &frames,
+                    rows,
+                    &self.prices,
+                    &self.quantities,
+                    span,
+                    &dict,
+                    &mut sink,
+                )?;
+                let mut writer = training.into_writer(rows);
+                levels::transfer(
+                    &mut writer,
+                    &mut self.levels,
+                    &frames,
+                    rows,
+                    &self.prices,
+                    &self.quantities,
+                    span,
+                    &dict,
+                    &mut sink,
+                )?;
+                writer.finish(out)
+            }
+            EncodeMode::Fast => {
+                let mut writer = enc_buf.fast_writer(rows);
+                levels::transfer(
+                    &mut writer,
+                    &mut self.levels,
+                    &frames,
+                    rows,
+                    &self.prices,
+                    &self.quantities,
+                    span,
+                    &dict,
+                    &mut sink,
+                )?;
+                writer.finish(out)
+            }
+        }
     }
 
     /// Decodes one validated L2 block body expecting exactly `rows` rows.
-    pub(crate) fn unpack_body(&mut self, rows: usize, mut data: &[u8]) -> Result<DecodedBook> {
-        let [p_scale, q_scale] = take(&mut data)?;
-        if p_scale > 9 || q_scale > 9 {
-            return Err(Error::corrupt("invalid decimal scale"));
-        }
-        let pf = f64::from(10u32.pow(u32::from(p_scale)));
-        let qf = f64::from(10u32.pow(u32::from(q_scale)));
-        let lo = u64::from_le_bytes(take(&mut data)?);
-        let step = u64::from_le_bytes(take(&mut data)?);
-        let span = u32::from_le_bytes(take(&mut data)?) as usize;
-        if span == 0
-            || span > MAX_PRICE_SPAN
-            || step == 0
-            || step
-                .checked_mul(span as u64 - 1)
-                .and_then(|val| lo.checked_add(val))
-                .is_none_or(|value| value >= MAX_QTY)
-        {
-            return Err(Error::corrupt("invalid price grid bounds"));
-        }
-
-        let meta_len = u32::from_le_bytes(take(&mut data)?) as usize;
-        let (metadata, mut data) = data
-            .split_at_checked(meta_len)
-            .ok_or_else(|| Error::corrupt("truncated metadata section"))?;
-        let frames = meta::unpack(metadata, rows)?;
-        let entries = frames.iter().try_fold(0usize, |acc, frame| {
-            acc.checked_add(frame.asks as usize)?
-                .checked_add(frame.bids as usize)
-        });
-        if entries != Some(rows) {
-            return Err(Error::corrupt(
-                "frame row total does not match block row count",
-            ));
-        }
-
-        let len = u32::from_le_bytes(take(&mut data)?) as usize;
-        let (symbols, bytes) = data
+    pub(crate) fn unpack_body(&mut self, rows: usize, data: &[u8]) -> Result<DecodedBook> {
+        let (header, frames, mut rest) = parse_body_meta(rows, data)?;
+        let len = u32::from_le_bytes(take(&mut rest)?) as usize;
+        let (symbols, bytes) = rest
             .split_at_checked(len)
             .ok_or_else(|| Error::corrupt("truncated dictionary section"))?;
         let dict = levels::Dictionary::decode(symbols, rows)?;
@@ -384,17 +745,25 @@ impl Scratch {
         let mut reader = model::Reader::new_with(dec_buf, bytes)?;
         self.prices.resize(rows, 0);
         self.quantities.resize(rows, 0);
+        let mut sink = levels::SliceSink {
+            ps: &mut self.prices,
+            qs: &mut self.quantities,
+        };
         levels::transfer(
             &mut reader,
             &mut self.levels,
             &frames,
-            &mut self.prices,
-            &mut self.quantities,
-            span,
+            rows,
+            &[],
+            &[],
+            header.price_span,
             &dict,
+            &mut sink,
         )?;
         reader.finish()?;
 
+        let pf = pow10_f64(header.p_scale);
+        let qf = pow10_f64(header.q_scale);
         let mut ts = Vec::with_capacity(rows);
         let mut cts = Vec::with_capacity(rows);
         let mut update_ids = Vec::with_capacity(rows);
@@ -423,11 +792,95 @@ impl Scratch {
             price: self
                 .prices
                 .iter()
-                .map(|&idx| (lo + step * u64::from(idx)) as f64 / pf)
+                .map(|&idx| (header.price_lo + header.price_step * u64::from(idx)) as f64 / pf)
                 .collect(),
             qty: self.quantities.iter().map(|&qty| qty as f64 / qf).collect(),
         })
     }
+
+    pub(crate) fn unpack_events_from_meta<S: levels::RowSink>(
+        &mut self,
+        header: BookHeader,
+        frames: &[Frame],
+        mut rest: &[u8],
+        sink: &mut S,
+    ) -> Result<()> {
+        let len = u32::from_le_bytes(take(&mut rest)?) as usize;
+        let (symbols, bytes) = rest
+            .split_at_checked(len)
+            .ok_or_else(|| Error::corrupt("truncated dictionary section"))?;
+        let dict = levels::Dictionary::decode(symbols, header.rows)?;
+
+        let dec_buf = self
+            .decode_model
+            .get_or_insert_with(|| Box::new(model::DecodeBuffers::new()));
+        let mut reader = model::Reader::new_with(dec_buf, bytes)?;
+        levels::transfer(
+            &mut reader,
+            &mut self.levels,
+            frames,
+            header.rows,
+            &[],
+            &[],
+            header.price_span,
+            &dict,
+            sink,
+        )?;
+        reader.finish()
+    }
+
+    #[cfg(feature = "arrow")]
+    pub(crate) fn unpack_events_range(
+        &mut self,
+        header: BookHeader,
+        frames: &[Frame],
+        rest: &[u8],
+        min_ts: Option<i64>,
+        max_ts: Option<i64>,
+        consume: impl FnMut(BookEvent) -> Result<()>,
+    ) -> Result<()> {
+        if min_ts.is_none() && max_ts.is_none() {
+            let mut sink = EventSink { header, consume };
+            self.unpack_events_from_meta(header, frames, rest, &mut sink)
+        } else {
+            let mut sink = RangeEventSink {
+                header,
+                lo: min_ts.unwrap_or(i64::MIN),
+                hi: max_ts.unwrap_or(i64::MAX),
+                consume,
+            };
+            self.unpack_events_from_meta(header, frames, rest, &mut sink)
+        }
+    }
+}
+
+fn parse_core_header(bytes: &[u8], max_rows: usize) -> Result<(usize, &[u8])> {
+    let (data, crc_bytes) = bytes
+        .split_last_chunk::<4>()
+        .ok_or_else(|| Error::corrupt("truncated LOBC checksum"))?;
+    if crc32fast::hash(data) != u32::from_le_bytes(*crc_bytes) {
+        return Err(Error::corrupt("LOBC checksum mismatch"));
+    }
+    let mut body = data
+        .strip_prefix(CORE_MAGIC)
+        .ok_or_else(|| Error::corrupt("invalid LOBC magic"))?;
+    let [version, flags, r0, r1] = take(&mut body)?;
+    if version != CORE_VERSION {
+        return Err(Error::corrupt(format!(
+            "unsupported LOBC version {version} (expected {CORE_VERSION})"
+        )));
+    }
+    if flags != 0 || r0 != 0 || r1 != 0 {
+        return Err(Error::corrupt("non-zero reserved flags in LOBC header"));
+    }
+    let rows = u32::from_le_bytes(take(&mut body)?) as usize;
+    if rows == 0 || rows > i32::MAX as usize {
+        return Err(Error::corrupt("invalid LOBC row count"));
+    }
+    if rows > max_rows {
+        return Err(Error::LimitExceeded("LOBC row count exceeds max_rows"));
+    }
+    Ok((rows, body))
 }
 
 /// Compresses one ordered L2 book slice into a self-contained checksummed `LOBC`
@@ -439,6 +892,16 @@ pub fn encode_book(input: &BookSlice<'_>) -> Result<Vec<u8>> {
 
 /// Same as [`encode_book`], reusing caller-owned working buffers across calls.
 pub fn encode_book_with(input: &BookSlice<'_>, scratch: &mut Scratch) -> Result<Vec<u8>> {
+    encode_book_with_mode(input, EncodeMode::Optimal, scratch)
+}
+
+/// Same as [`encode_book_with`], selecting [`EncodeMode::Optimal`] (2-pass) or
+/// [`EncodeMode::Fast`] (single-pass).
+pub fn encode_book_with_mode(
+    input: &BookSlice<'_>,
+    mode: EncodeMode,
+    scratch: &mut Scratch,
+) -> Result<Vec<u8>> {
     let n = input.ts.len();
     if n == 0 || n > i32::MAX as usize {
         return Err(Error::invalid_input(
@@ -474,7 +937,7 @@ pub fn encode_book_with(input: &BookSlice<'_>, scratch: &mut Scratch) -> Result<
         price: input.price,
         qty: input.qty,
     };
-    scratch.pack_body(&raw, &mut out)?;
+    scratch.pack_body(&raw, mode, &mut out)?;
     let crc = crc32fast::hash(&out);
     out.extend_from_slice(&crc.to_le_bytes());
     Ok(out)
@@ -493,32 +956,71 @@ pub fn decode_book_with(
     max_rows: usize,
     scratch: &mut Scratch,
 ) -> Result<DecodedBook> {
-    let (data, crc_bytes) = bytes
-        .split_last_chunk::<4>()
-        .ok_or_else(|| Error::corrupt("truncated LOBC checksum"))?;
-    if crc32fast::hash(data) != u32::from_le_bytes(*crc_bytes) {
-        return Err(Error::corrupt("LOBC checksum mismatch"));
-    }
-    let mut body = data
-        .strip_prefix(CORE_MAGIC)
-        .ok_or_else(|| Error::corrupt("invalid LOBC magic"))?;
-    let [version, flags, r0, r1] = take(&mut body)?;
-    if version != CORE_VERSION {
-        return Err(Error::corrupt(format!(
-            "unsupported LOBC version {version} (expected {CORE_VERSION})"
-        )));
-    }
-    if flags != 0 || r0 != 0 || r1 != 0 {
-        return Err(Error::corrupt("non-zero reserved flags in LOBC header"));
-    }
-    let rows = u32::from_le_bytes(take(&mut body)?) as usize;
-    if rows == 0 || rows > i32::MAX as usize {
-        return Err(Error::corrupt("invalid LOBC row count"));
-    }
-    if rows > max_rows {
-        return Err(Error::LimitExceeded("LOBC row count exceeds max_rows"));
-    }
+    let (rows, body) = parse_core_header(bytes, max_rows)?;
     scratch.unpack_body(rows, body)
+}
+
+/// Streams decoded L2 updates from a `LOBC` v1 core block directly into
+/// `consume` without allocating output column vectors or performing per-row
+/// `f64` divisions.
+///
+/// CRC32, header bounds, frame metadata, dictionary, and `rANS` table headers
+/// are validated before emitting the first event; literal and `rANS` EOF
+/// invariants are verified after the last event, so callers must check the
+/// returned [`Result`].
+pub fn decode_events(
+    bytes: &[u8],
+    max_rows: usize,
+    consume: impl FnMut(BookEvent) -> Result<()>,
+) -> Result<BookHeader> {
+    let mut scratch = Scratch::default();
+    decode_events_with(bytes, max_rows, &mut scratch, consume)
+}
+
+/// Same as [`decode_events`], reusing caller-owned working buffers across calls.
+pub fn decode_events_with(
+    bytes: &[u8],
+    max_rows: usize,
+    scratch: &mut Scratch,
+    consume: impl FnMut(BookEvent) -> Result<()>,
+) -> Result<BookHeader> {
+    let (rows, body) = parse_core_header(bytes, max_rows)?;
+    let (header, frames, rest) = parse_body_meta(rows, body)?;
+    let mut sink = EventSink { header, consume };
+    scratch.unpack_events_from_meta(header, &frames, rest, &mut sink)?;
+    Ok(header)
+}
+
+/// Same as [`decode_events_with`], also exposing the block-local [`BookBbo`]
+/// directly from the codec's active price-level grid after each update.
+pub fn decode_events_with_bbo(
+    bytes: &[u8],
+    max_rows: usize,
+    scratch: &mut Scratch,
+    consume: impl FnMut(BookEvent, BookBbo) -> Result<()>,
+) -> Result<BookHeader> {
+    let (rows, body) = parse_core_header(bytes, max_rows)?;
+    let (header, frames, rest) = parse_body_meta(rows, body)?;
+    let mut sink = BboEventSink { header, consume };
+    scratch.unpack_events_from_meta(header, &frames, rest, &mut sink)?;
+    Ok(header)
+}
+
+/// Decodes and validates only the header, price-grid bounds, and `Pcodec` frame
+/// metadata of a `LOBC` v1 block, skipping vocabulary decompression, `rANS`
+/// decoding, and the L2 book predictor.
+pub fn decode_meta(bytes: &[u8], max_rows: usize) -> Result<DecodedMeta> {
+    let (rows, body) = parse_core_header(bytes, max_rows)?;
+    let (header, frames) = validate_body_meta(rows, body)?;
+    Ok(DecodedMeta {
+        rows: header.rows,
+        p_scale: header.p_scale,
+        q_scale: header.q_scale,
+        price_lo: header.price_lo,
+        price_step: header.price_step,
+        price_span: header.price_span,
+        frames,
+    })
 }
 
 #[cfg(test)]

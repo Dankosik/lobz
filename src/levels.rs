@@ -799,16 +799,77 @@ impl State {
     }
 }
 
-pub(crate) fn transfer<C: Stream>(
+pub(crate) trait RowSink {
+    const TRACK_BBO: bool = false;
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit(
+        &mut self,
+        pos: usize,
+        frame: &Frame,
+        is_bid: bool,
+        price_idx: usize,
+        qty_lots: u64,
+        best_bid_idx: Option<usize>,
+        best_ask_idx: Option<usize>,
+    ) -> Result<()>;
+}
+
+pub(crate) struct NoopSink;
+
+impl RowSink for NoopSink {
+    #[inline]
+    fn emit(
+        &mut self,
+        _pos: usize,
+        _frame: &Frame,
+        _is_bid: bool,
+        _price_idx: usize,
+        _qty_lots: u64,
+        _best_bid_idx: Option<usize>,
+        _best_ask_idx: Option<usize>,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) struct SliceSink<'a> {
+    pub(crate) ps: &'a mut [u32],
+    pub(crate) qs: &'a mut [u64],
+}
+
+impl RowSink for SliceSink<'_> {
+    #[inline]
+    fn emit(
+        &mut self,
+        pos: usize,
+        _frame: &Frame,
+        _is_bid: bool,
+        price_idx: usize,
+        qty_lots: u64,
+        _best_bid_idx: Option<usize>,
+        _best_ask_idx: Option<usize>,
+    ) -> Result<()> {
+        self.ps[pos] = price_idx as u32;
+        self.qs[pos] = qty_lots;
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn transfer<C: Stream, S: RowSink>(
     io: &mut C,
     state: &mut State,
     frames: &[Frame],
-    ps: &mut [u32],
-    qs: &mut [u64],
+    rows: usize,
+    in_ps: &[u32],
+    in_qs: &[u64],
     span: usize,
     dict: &Dictionary,
+    sink: &mut S,
 ) -> Result<()> {
-    let dense = use_dense(span, ps.len());
+    debug_assert!(!C::WRITE || (in_ps.len() == rows && in_qs.len() == rows));
+    let dense = use_dense(span, rows);
     state.reset(span, dense, C::WRITE);
     if dense {
         let mut levels = DenseLevels(&mut state.dense);
@@ -819,10 +880,11 @@ pub(crate) fn transfer<C: Stream>(
             &mut levels,
             &mut state.lots,
             frames,
-            ps,
-            qs,
+            in_ps,
+            in_qs,
             span,
             dict,
+            sink,
         )
     } else {
         let mut levels = SparseLevels {
@@ -837,10 +899,11 @@ pub(crate) fn transfer<C: Stream>(
             &mut levels,
             &mut state.lots,
             frames,
-            ps,
-            qs,
+            in_ps,
+            in_qs,
             span,
             dict,
+            sink,
         )
     }
 }
@@ -849,17 +912,18 @@ pub(crate) fn transfer<C: Stream>(
     clippy::too_many_arguments,
     reason = "hot inner loop avoids bundling disjoint mutable borrows into a wrapper struct"
 )]
-fn transfer_with<C: Stream, L: LevelAccess>(
+fn transfer_with<C: Stream, L: LevelAccess, S: RowSink>(
     io: &mut C,
     grids: &mut [Grid; 2],
     history: &mut [History; 2],
     levels: &mut L,
     lots: &mut Lots,
     frames: &[Frame],
-    ps: &mut [u32],
-    qs: &mut [u64],
+    in_ps: &[u32],
+    in_qs: &[u64],
     span: usize,
     dict: &Dictionary,
+    sink: &mut S,
 ) -> Result<()> {
     let mut pos = 0usize;
     for frame in frames {
@@ -867,11 +931,11 @@ fn transfer_with<C: Stream, L: LevelAccess>(
             if count == 0 {
                 continue;
             }
-            let grid = &mut grids[side];
             let hist = &mut history[side];
             let mut last = 0;
             let density = if C::TRAIN_ONLY { 0 } else { count.ilog2() };
             for step_idx in 0..count {
+                let grid = &mut grids[side];
                 let first = step_idx == 0;
                 let place = if count == 1 {
                     0
@@ -894,9 +958,9 @@ fn transfer_with<C: Stream, L: LevelAccess>(
                 let slot_in = if !C::WRITE {
                     0
                 } else if side == 0 {
-                    span - 1 - ps[pos] as usize
+                    span - 1 - in_ps[pos] as usize
                 } else {
-                    ps[pos] as usize
+                    in_ps[pos] as usize
                 };
                 let (code, idx) = if C::TRAIN_ONLY {
                     let code = if slot_in > start + 16 && grid.max.abs_diff(slot_in) <= 3 {
@@ -986,7 +1050,7 @@ fn transfer_with<C: Stream, L: LevelAccess>(
                     )
                 };
                 let (tag, value) = if C::OPTIMIZE {
-                    let qty_in = qs[pos];
+                    let qty_in = in_qs[pos];
                     if qty_in == 0 {
                         (0, 0)
                     } else if qty_in == level.older {
@@ -1047,7 +1111,7 @@ fn transfer_with<C: Stream, L: LevelAccess>(
                         (best.1, best.2)
                     }
                 } else if C::WRITE {
-                    choice(level, dict, lots, qs[pos])
+                    choice(level, dict, lots, in_qs[pos])
                 } else {
                     (0, 0)
                 };
@@ -1059,7 +1123,7 @@ fn transfer_with<C: Stream, L: LevelAccess>(
                     0
                 };
                 let qty_out = if C::WRITE {
-                    qs[pos]
+                    in_qs[pos]
                 } else {
                     match tag {
                         0 => 0,
@@ -1110,8 +1174,22 @@ fn transfer_with<C: Stream, L: LevelAccess>(
                 hist.gap = gap;
                 hist.tag = tag as u32;
                 if !C::WRITE {
-                    ps[pos] = price as u32;
-                    qs[pos] = qty_out;
+                    let (best_bid_idx, best_ask_idx) = if S::TRACK_BBO {
+                        let bid = (grids[0].min < span).then(|| span - 1 - grids[0].min);
+                        let ask = (grids[1].min < span).then_some(grids[1].min);
+                        (bid, ask)
+                    } else {
+                        (None, None)
+                    };
+                    sink.emit(
+                        pos,
+                        frame,
+                        side == 0,
+                        price,
+                        qty_out,
+                        best_bid_idx,
+                        best_ask_idx,
+                    )?;
                 }
                 pos += 1;
             }

@@ -1,0 +1,45 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "lobz"
+version = "0.1.0"
+description = "Zero-copy Python Arrow C Data Interface bindings for the lobz L2 order-book codec and archive format"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT OR Apache-2.0" }
+keywords = ["compression", "orderbook", "lob", "market-data", "arrow", "polars"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Financial and Insurance Industry",
+    "License :: OSI Approved :: MIT License",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Programming Language :: Rust",
+    "Topic :: System :: Archiving :: Compression",
+]
+
+[project.urls]
+Homepage = "https://github.com/Dankosik/lobz"
+Repository = "https://github.com/Dankosik/lobz"
+
+[project.optional-dependencies]
+dev = [
+    "polars>=1.0",
+    "pyarrow>=16.0",
+    "duckdb>=1.1",
+    "pytest>=8.0",
+]
+
+[tool.maturin]
+python-source = "."
+module-name = "lobz._lobz"
+features = ["extension-module"]
+exclude = ["target/**", "tests/**"]

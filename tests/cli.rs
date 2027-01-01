@@ -150,4 +150,145 @@ fn cli_pack_info_verify_unpack_and_range_slice() {
         .status()
         .unwrap();
     assert!(ver_s.success());
+
+    // pack --fast (blocked + single) + verify + bit-exact unpack
+    let fast_lobz = dir.path().join("fast.lobz");
+    let fast_restored = dir.path().join("fast_restored.ipc");
+    let fast_single = dir.path().join("fast.lobp");
+    let st = Command::new(bin)
+        .args(["pack", "--fast", "--workers", "2", "--rows", "100"])
+        .arg(&src)
+        .arg(&fast_lobz)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert!(
+        Command::new(bin)
+            .args(["verify", "--workers", "2"])
+            .arg(&fast_lobz)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new(bin)
+            .args(["unpack", "--workers", "2"])
+            .arg(&fast_lobz)
+            .arg(&fast_restored)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let fast_batches = read_ipc_all(&fast_restored);
+    let fast_combined =
+        arrow_select::concat::concat_batches(fast_batches[0].schema_ref(), &fast_batches).unwrap();
+    assert_eq!(fast_combined, expected);
+
+    assert!(
+        Command::new(bin)
+            .args(["pack", "--fast", "--single"])
+            .arg(&src)
+            .arg(&fast_single)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new(bin)
+            .arg("verify")
+            .arg(&fast_single)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // meta summary (full LOBZ, ranged LOBZ, empty range, and --output Arrow IPC)
+    let meta = Command::new(bin)
+        .args(["meta", "--workers", "2"])
+        .arg(&lobz)
+        .output()
+        .unwrap();
+    assert!(meta.status.success());
+    let meta_out = String::from_utf8(meta.stdout).unwrap();
+    assert!(
+        meta_out.contains("parts:      4"),
+        "unexpected meta: {meta_out}"
+    );
+    assert!(
+        meta_out.contains("frames:     200"),
+        "unexpected meta: {meta_out}"
+    );
+    assert!(
+        meta_out.contains("snapshots:  1"),
+        "unexpected meta: {meta_out}"
+    );
+    assert!(
+        meta_out.contains("rows:       400"),
+        "unexpected meta: {meta_out}"
+    );
+    assert!(
+        meta_out.contains("bids:       200"),
+        "unexpected meta: {meta_out}"
+    );
+    assert!(
+        meta_out.contains("asks:       200"),
+        "unexpected meta: {meta_out}"
+    );
+    assert!(
+        meta_out.contains("ts_range:   1000..=2990"),
+        "unexpected meta: {meta_out}"
+    );
+
+    let meta_range = Command::new(bin)
+        .args(["meta", "--from-ts", "1500", "--to-ts", "1990"])
+        .arg(&lobz)
+        .output()
+        .unwrap();
+    assert!(meta_range.status.success());
+    let meta_range_out = String::from_utf8(meta_range.stdout).unwrap();
+    assert!(
+        meta_range_out.contains("frames:     50"),
+        "unexpected ranged meta: {meta_range_out}"
+    );
+    assert!(
+        meta_range_out.contains("rows:       100"),
+        "unexpected ranged meta: {meta_range_out}"
+    );
+
+    let meta_empty = Command::new(bin)
+        .args(["meta", "--from-ts", "99999", "--to-ts", "100000"])
+        .arg(&lobz)
+        .output()
+        .unwrap();
+    assert!(meta_empty.status.success());
+    let meta_empty_out = String::from_utf8(meta_empty.stdout).unwrap();
+    assert!(
+        meta_empty_out.contains("ts_range:   none"),
+        "unexpected empty meta: {meta_empty_out}"
+    );
+
+    let meta_ipc = dir.path().join("meta.ipc");
+    assert!(
+        Command::new(bin)
+            .args(["meta", "--workers", "2", "--output"])
+            .arg(&meta_ipc)
+            .arg(&lobz)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mb = read_ipc_all(&meta_ipc);
+    let meta_rows: usize = mb.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(meta_rows, 200);
+    // noclobber on existing meta output path
+    assert!(
+        !Command::new(bin)
+            .args(["meta", "--output"])
+            .arg(&meta_ipc)
+            .arg(&lobz)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
 }

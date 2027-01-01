@@ -2,9 +2,14 @@
 
 use lobz::{
     Error, Result,
-    core::{BookSlice, CORE_MAGIC, CORE_VERSION, decode_book, encode_book},
+    core::{
+        BookBbo, BookEvent, BookSlice, CORE_MAGIC, CORE_VERSION, EncodeMode, Frame, Scratch,
+        decode_book, decode_events, decode_events_with, decode_events_with_bbo, decode_meta,
+        encode_book, encode_book_with_mode,
+    },
 };
 use proptest::prelude::*;
+use std::collections::BTreeMap;
 
 fn assert_f64_bits_eq(left: &[f64], right: &[f64]) {
     assert_eq!(left.len(), right.len());
@@ -100,6 +105,353 @@ fn core_roundtrip_exercises_all_quantity_commands_and_ring_wrap() -> Result<()> 
 
     // Enforcing max_rows strictly fails closed with LimitExceeded.
     std::assert_matches!(decode_book(&encoded, n - 1), Err(Error::LimitExceeded(_)));
+    std::assert_matches!(
+        decode_events(&encoded, n - 1, |_| Ok(())),
+        Err(Error::LimitExceeded(_))
+    );
+    std::assert_matches!(decode_meta(&encoded, n - 1), Err(Error::LimitExceeded(_)));
+
+    // Streaming `decode_events` must match `decode_book` bit-for-bit on both Optimal and Fast.
+    let mut scratch = Scratch::default();
+    let encoded_fast = encode_book_with_mode(
+        &BookSlice {
+            ts: &ts,
+            cts: Some(&cts),
+            u: Some(&u),
+            seq: Some(&seq),
+            is_snapshot: Some(&snap),
+            is_bid: &is_bid,
+            price: &price,
+            qty: &qty,
+        },
+        EncodeMode::Fast,
+        &mut scratch,
+    )?;
+
+    for block in [&encoded, &encoded_fast] {
+        let decoded_fast_or_opt = decode_book(block, n)?;
+        assert_eq!(decoded_fast_or_opt.ts, ts);
+        assert_eq!(decoded_fast_or_opt.cts, cts);
+        assert_eq!(decoded_fast_or_opt.u, u);
+        assert_eq!(decoded_fast_or_opt.seq, seq);
+        assert_eq!(decoded_fast_or_opt.is_snapshot, snap);
+        assert_eq!(decoded_fast_or_opt.is_bid, is_bid);
+        assert_f64_bits_eq(&decoded_fast_or_opt.price, &price);
+        assert_f64_bits_eq(&decoded_fast_or_opt.qty, &qty);
+
+        let mut events = Vec::with_capacity(n);
+        let header = decode_events_with(block, n, &mut scratch, |ev| {
+            events.push(ev);
+            Ok(())
+        })?;
+        assert_eq!(header.rows, n);
+        assert_eq!(events.len(), n);
+        for (i, ev) in events.iter().enumerate() {
+            assert_eq!(ev.ts, decoded_fast_or_opt.ts[i]);
+            assert_eq!(ev.cts, decoded_fast_or_opt.cts[i]);
+            assert_eq!(ev.u, decoded_fast_or_opt.u[i]);
+            assert_eq!(ev.seq, decoded_fast_or_opt.seq[i]);
+            assert_eq!(ev.is_snapshot, decoded_fast_or_opt.is_snapshot[i]);
+            assert_eq!(ev.is_bid, decoded_fast_or_opt.is_bid[i]);
+            assert_eq!(ev.p_scale, header.p_scale);
+            assert_eq!(ev.q_scale, header.q_scale);
+            assert_eq!(
+                ev.price_f64().to_bits(),
+                decoded_fast_or_opt.price[i].to_bits()
+            );
+            assert_eq!(ev.qty_f64().to_bits(), decoded_fast_or_opt.qty[i].to_bits());
+            assert_eq!(
+                header.price_f64(ev.price_ticks).to_bits(),
+                decoded_fast_or_opt.price[i].to_bits()
+            );
+            assert_eq!(
+                header.qty_f64(ev.qty_lots).to_bits(),
+                decoded_fast_or_opt.qty[i].to_bits()
+            );
+        }
+
+        // `decode_meta` frames must expand to the exact same per-row metadata.
+        let meta = decode_meta(block, n)?;
+        assert_eq!(meta.header(), header);
+        let mut row = 0usize;
+        for f in &meta.frames {
+            for b_idx in 0..(f.bids as usize + f.asks as usize) {
+                assert_eq!(ts[row], f.ts as i64);
+                assert_eq!(cts[row], f.cts as i64);
+                assert_eq!(u[row], f.u as i64);
+                assert_eq!(seq[row], f.seq as i64);
+                assert_eq!(snap[row], f.snap != 0);
+                assert_eq!(is_bid[row], b_idx < f.bids as usize);
+                row += 1;
+            }
+        }
+        assert_eq!(row, n);
+    }
+
+    // Early callback termination stops cleanly and propagates caller error.
+    let mut seen = 0usize;
+    let err = decode_events(&encoded, n, |_| {
+        seen += 1;
+        if seen == 7 {
+            return Err(Error::InvalidOptions("stop"));
+        }
+        Ok(())
+    });
+    assert!(matches!(err, Err(Error::InvalidOptions("stop"))));
+    assert_eq!(seen, 7);
+    Ok(())
+}
+
+#[test]
+fn decode_events_with_bbo_matches_independent_book_dense_and_sparse() -> Result<()> {
+    // Exercise both a dense grid (span <= 512) and a wide sparse grid (span = 200_001).
+    for offsets in [
+        vec![0usize, 1, 2, 5, 10],
+        vec![0usize, 1, 64, 4097, 65_537, 200_000],
+    ] {
+        let mut ts = Vec::new();
+        let mut is_bid = Vec::new();
+        let mut price = Vec::new();
+        let mut qty = Vec::new();
+
+        let base = 10_000u64;
+        // Sequence: insert bids & asks, shift best bid/ask, remove best, empty bid side,
+        // redundant zero removal, re-insert, update nonzero->nonzero.
+        let ops: Vec<(i64, bool, usize, f64)> = vec![
+            (100, true, offsets[2], 10.0),
+            (100, true, offsets[0], 5.0),
+            (100, false, offsets[3], 8.0),
+            (100, false, offsets[4], 12.0),
+            (200, true, offsets[2], 0.0), // removes best bid -> falls back to offsets[0]
+            (200, false, offsets[3], 3.5), // nonzero -> nonzero update at best ask
+            (300, true, offsets[0], 0.0), // empties bid side -> None
+            (300, true, offsets[0], 0.0), // redundant removal -> still None
+            (400, true, offsets[1], 7.25), // re-insert bid
+            (400, false, offsets[3], 0.0), // removes best ask -> falls back to offsets[4]
+            (500, false, offsets[4], 0.0), // empties ask side -> None
+        ];
+        for (t, bid, off, q) in ops {
+            ts.push(t);
+            is_bid.push(bid);
+            price.push((base + off as u64) as f64 / 100.0);
+            qty.push(q);
+        }
+
+        let encoded = encode_book(&BookSlice {
+            ts: &ts,
+            cts: None,
+            u: None,
+            seq: None,
+            is_snapshot: None,
+            is_bid: &is_bid,
+            price: &price,
+            qty: &qty,
+        })?;
+
+        let mut scratch = Scratch::default();
+        let mut bids_book: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut asks_book: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut observed: Vec<(BookEvent, BookBbo)> = Vec::new();
+        let hdr = decode_events_with_bbo(&encoded, ts.len(), &mut scratch, |ev, bbo| {
+            observed.push((ev, bbo));
+            Ok(())
+        })?;
+        assert_eq!(observed.len(), ts.len());
+
+        for (ev, bbo) in observed {
+            let side_map = if ev.is_bid {
+                &mut bids_book
+            } else {
+                &mut asks_book
+            };
+            if ev.qty_lots == 0 {
+                side_map.remove(&ev.price_ticks);
+            } else {
+                side_map.insert(ev.price_ticks, ev.qty_lots);
+            }
+            let exp_bid = bids_book.keys().next_back().copied();
+            let exp_ask = asks_book.keys().next().copied();
+            assert_eq!(bbo.best_bid_ticks, exp_bid);
+            assert_eq!(bbo.best_ask_ticks, exp_ask);
+            assert_eq!(
+                bbo.best_bid_f64(ev.p_scale).map(f64::to_bits),
+                exp_bid.map(|t| hdr.price_f64(t).to_bits())
+            );
+            assert_eq!(
+                bbo.best_ask_f64(ev.p_scale).map(f64::to_bits),
+                exp_ask.map(|t| hdr.price_f64(t).to_bits())
+            );
+            let exp_spread = match (exp_bid, exp_ask) {
+                (Some(b), Some(a)) => Some(a as i64 - b as i64),
+                _ => None,
+            };
+            assert_eq!(bbo.spread_ticks(), exp_spread);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn decode_meta_validates_bounds_and_skips_rans_payload() -> Result<()> {
+    let ts = [100i64, 100, 200, 200, 300, 300];
+    let cts = [98i64, 98, 197, 197, 295, 295];
+    let u = [1i64, 1, 2, 2, 3, 3];
+    let seq = [10i64, 10, 20, 20, 30, 30];
+    let snap = [true, true, false, false, false, false];
+    let is_bid = [true, false, true, false, true, false];
+    let price = [50.0, 50.5, 49.5, 51.0, 50.0, 50.5];
+    let qty = [1.25, 2.5, 0.0, 3.75, 4.0, 1.0];
+    let encoded = encode_book(&BookSlice {
+        ts: &ts,
+        cts: Some(&cts),
+        u: Some(&u),
+        seq: Some(&seq),
+        is_snapshot: Some(&snap),
+        is_bid: &is_bid,
+        price: &price,
+        qty: &qty,
+    })?;
+
+    let meta = decode_meta(&encoded, 16)?;
+    assert_eq!(meta.rows, 6);
+    assert_eq!(meta.p_scale, 1);
+    assert_eq!(meta.q_scale, 2);
+    assert_eq!(meta.price_lo, 495);
+    assert_eq!(meta.price_step, 5);
+    assert_eq!(meta.price_span, 4);
+    assert_eq!(
+        meta.frames,
+        vec![
+            Frame {
+                ts: 100,
+                cts: 98,
+                u: 1,
+                seq: 10,
+                snap: 1,
+                bids: 1,
+                asks: 1,
+            },
+            Frame {
+                ts: 200,
+                cts: 197,
+                u: 2,
+                seq: 20,
+                snap: 0,
+                bids: 1,
+                asks: 1,
+            },
+            Frame {
+                ts: 300,
+                cts: 295,
+                u: 3,
+                seq: 30,
+                snap: 0,
+                bids: 1,
+                asks: 1,
+            },
+        ]
+    );
+
+    // Mutate header `rows` (bytes 8..12) to mismatch frame total and recompute valid CRC -> must fail.
+    let mut bad_rows = encoded[..encoded.len() - 4].to_vec();
+    bad_rows[8..12].copy_from_slice(&7u32.to_le_bytes());
+    let crc = crc32fast::hash(&bad_rows);
+    bad_rows.extend_from_slice(&crc.to_le_bytes());
+    assert!(matches!(
+        decode_meta(&bad_rows, 16),
+        Err(Error::CorruptData(_))
+    ));
+
+    // Truncate after the meta section and recompute valid CRC -> must fail envelope check.
+    let meta_len_pos = 12 + 2 + 8 + 8 + 4;
+    let meta_len =
+        u32::from_le_bytes(encoded[meta_len_pos..meta_len_pos + 4].try_into().unwrap()) as usize;
+    let after_meta = meta_len_pos + 4 + meta_len;
+    let mut trunc_after_meta = encoded[..after_meta].to_vec();
+    let crc = crc32fast::hash(&trunc_after_meta);
+    trunc_after_meta.extend_from_slice(&crc.to_le_bytes());
+    assert!(matches!(
+        decode_meta(&trunc_after_meta, 16),
+        Err(Error::CorruptData(_))
+    ));
+
+    // Corrupt a byte inside the frequency-table payload (preserving framing + recomputed CRC):
+    // full `decode_book` must reject it, while `decode_meta` still succeeds (proving it skips rANS).
+    let vocab_len =
+        u32::from_le_bytes(encoded[after_meta..after_meta + 4].try_into().unwrap()) as usize;
+    let freq_len_pos = after_meta + 4 + vocab_len;
+    let freq_len =
+        u32::from_le_bytes(encoded[freq_len_pos..freq_len_pos + 4].try_into().unwrap()) as usize;
+    assert!(freq_len > 2);
+    let mut corrupt_freq = encoded[..encoded.len() - 4].to_vec();
+    corrupt_freq[freq_len_pos + 4 + freq_len / 2] ^= 0xFF;
+    let crc = crc32fast::hash(&corrupt_freq);
+    corrupt_freq.extend_from_slice(&crc.to_le_bytes());
+
+    assert!(matches!(
+        decode_book(&corrupt_freq, 16),
+        Err(Error::CorruptData(_))
+    ));
+    let meta_still_ok = decode_meta(&corrupt_freq, 16)?;
+    assert_eq!(meta_still_ok, meta);
+    Ok(())
+}
+
+#[test]
+fn reused_scratch_switches_between_optimal_fast_and_errors_cleanly() -> Result<()> {
+    let ts = [10i64, 10, 20, 20, 30, 30];
+    let is_bid = [true, false, true, false, true, false];
+    let price = [100.0, 100.5, 99.5, 101.0, 100.0, 100.5];
+    let qty = [5.0, 6.0, 0.0, 7.5, 8.0, 2.0];
+    let slice = BookSlice {
+        ts: &ts,
+        cts: None,
+        u: None,
+        seq: None,
+        is_snapshot: None,
+        is_bid: &is_bid,
+        price: &price,
+        qty: &qty,
+    };
+
+    let fresh_opt = encode_book(&slice)?;
+    let fresh_fast = encode_book_with_mode(&slice, EncodeMode::Fast, &mut Scratch::default())?;
+
+    let mut scratch = Scratch::default();
+    assert_eq!(
+        encode_book_with_mode(&slice, EncodeMode::Fast, &mut scratch)?,
+        fresh_fast
+    );
+    assert_eq!(
+        encode_book_with_mode(&slice, EncodeMode::Optimal, &mut scratch)?,
+        fresh_opt
+    );
+    // Intentionally fail on invalid input, then verify both Fast and Optimal still match fresh bytes.
+    assert!(
+        encode_book_with_mode(
+            &BookSlice {
+                ts: &[1],
+                cts: None,
+                u: None,
+                seq: None,
+                is_snapshot: None,
+                is_bid: &[true],
+                price: &[f64::NAN],
+                qty: &[1.0],
+            },
+            EncodeMode::Fast,
+            &mut scratch,
+        )
+        .is_err()
+    );
+    assert_eq!(
+        encode_book_with_mode(&slice, EncodeMode::Fast, &mut scratch)?,
+        fresh_fast
+    );
+    assert_eq!(
+        encode_book_with_mode(&slice, EncodeMode::Optimal, &mut scratch)?,
+        fresh_opt
+    );
     Ok(())
 }
 
@@ -126,11 +478,24 @@ fn core_rejects_header_mutations_truncation_and_trailing_bytes() -> Result<()> {
             decode_book(&encoded[..cut], 16).is_err(),
             "accepted prefix {cut}"
         );
+        assert!(
+            decode_events(&encoded[..cut], 16, |_| Ok(())).is_err(),
+            "decode_events accepted prefix {cut}"
+        );
+        assert!(
+            decode_meta(&encoded[..cut], 16).is_err(),
+            "decode_meta accepted prefix {cut}"
+        );
     }
     // Appended trailing byte must fail CRC.
     let mut with_tail = encoded.clone();
     with_tail.push(0);
     std::assert_matches!(decode_book(&with_tail, 16), Err(Error::CorruptData(_)));
+    std::assert_matches!(
+        decode_events(&with_tail, 16, |_| Ok(())),
+        Err(Error::CorruptData(_))
+    );
+    std::assert_matches!(decode_meta(&with_tail, 16), Err(Error::CorruptData(_)));
 
     // Flipping any byte must fail CRC.
     for pos in 0..encoded.len() {
@@ -139,6 +504,10 @@ fn core_rejects_header_mutations_truncation_and_trailing_bytes() -> Result<()> {
         assert!(
             decode_book(&flipped, 16).is_err(),
             "accepted bit flip at {pos}"
+        );
+        assert!(
+            decode_meta(&flipped, 16).is_err(),
+            "decode_meta accepted bit flip at {pos}"
         );
     }
 
@@ -184,7 +553,7 @@ proptest! {
             price.push(p as f64 / 100.0);
             qty.push(q as f64 / 100.0);
         }
-        let encoded = encode_book(&BookSlice {
+        let slice = BookSlice {
             ts: &ts,
             cts: Some(&cts),
             u: None,
@@ -193,21 +562,48 @@ proptest! {
             is_bid: &is_bid,
             price: &price,
             qty: &qty,
-        }).unwrap();
-        let decoded = decode_book(&encoded, n).unwrap();
-        prop_assert_eq!(decoded.ts, ts);
-        prop_assert_eq!(decoded.cts, cts);
-        prop_assert_eq!(decoded.is_bid, is_bid);
-        for (a, b) in decoded.price.iter().zip(&price) {
-            prop_assert_eq!(a.to_bits(), b.to_bits());
-        }
-        for (a, b) in decoded.qty.iter().zip(&qty) {
-            prop_assert_eq!(a.to_bits(), b.to_bits());
+        };
+        let mut scratch = Scratch::default();
+        for mode in [EncodeMode::Optimal, EncodeMode::Fast] {
+            let encoded = encode_book_with_mode(&slice, mode, &mut scratch).unwrap();
+            let decoded = decode_book(&encoded, n).unwrap();
+            prop_assert_eq!(&decoded.ts, &ts);
+            prop_assert_eq!(&decoded.cts, &cts);
+            prop_assert_eq!(&decoded.is_bid, &is_bid);
+            for (a, b) in decoded.price.iter().zip(&price) {
+                prop_assert_eq!(a.to_bits(), b.to_bits());
+            }
+            for (a, b) in decoded.qty.iter().zip(&qty) {
+                prop_assert_eq!(a.to_bits(), b.to_bits());
+            }
+
+            let mut ev_idx = 0usize;
+            let hdr = decode_events_with(&encoded, n, &mut scratch, |ev| {
+                assert_eq!(ev.ts, ts[ev_idx]);
+                assert_eq!(ev.cts, cts[ev_idx]);
+                assert_eq!(ev.is_bid, is_bid[ev_idx]);
+                assert_eq!(ev.price_f64().to_bits(), price[ev_idx].to_bits());
+                assert_eq!(ev.qty_f64().to_bits(), qty[ev_idx].to_bits());
+                ev_idx += 1;
+                Ok(())
+            }).unwrap();
+            prop_assert_eq!(ev_idx, n);
+            let meta = decode_meta(&encoded, n).unwrap();
+            prop_assert_eq!(meta.header(), hdr);
+            let total_from_frames: usize = meta
+                .frames
+                .iter()
+                .map(|f| f.bids as usize + f.asks as usize)
+                .sum();
+            prop_assert_eq!(total_from_frames, n);
         }
     }
 
     #[test]
     fn prop_arbitrary_bytes_never_panic_core_decoder(data in prop::collection::vec(any::<u8>(), 0..512)) {
         let _ = decode_book(&data, 4096);
+        let _ = decode_events(&data, 4096, |_| Ok(()));
+        let _ = decode_events_with_bbo(&data, 4096, &mut Scratch::default(), |_, _| Ok(()));
+        let _ = decode_meta(&data, 4096);
     }
 }

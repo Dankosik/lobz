@@ -5,7 +5,10 @@
 //! cargo run --release --example bench_synthetic
 //! ```
 
-use lobz::core::{BookSlice, decode_book, encode_book};
+use lobz::core::{
+    BookSlice, EncodeMode, Scratch, decode_book, decode_events, decode_meta, encode_book,
+    encode_book_with_mode,
+};
 use std::time::Instant;
 
 struct Rng(u64);
@@ -176,27 +179,70 @@ fn main() -> lobz::Result<()> {
     let encoded = encode_book(&slice)?;
     let pack_s = t0.elapsed().as_secs_f64();
 
+    let mut scratch = Scratch::default();
+    let t_fast = Instant::now();
+    let encoded_fast = encode_book_with_mode(&slice, EncodeMode::Fast, &mut scratch)?;
+    let pack_fast_s = t_fast.elapsed().as_secs_f64();
+
     let t1 = Instant::now();
     let decoded = decode_book(&encoded, rows)?;
     let unpack_s = t1.elapsed().as_secs_f64();
     assert_eq!(decoded.ts.len(), rows);
+
+    let mut ev_rows = 0usize;
+    let mut ev_checksum = 0u64;
+    let t_ev = Instant::now();
+    let _hdr = decode_events(&encoded, rows, |ev| {
+        ev_rows += 1;
+        ev_checksum = ev_checksum
+            .wrapping_add(ev.price_ticks)
+            .wrapping_add(ev.qty_lots);
+        Ok(())
+    })?;
+    let ev_s = t_ev.elapsed().as_secs_f64();
+    assert_eq!(ev_rows, rows);
+    std::hint::black_box(ev_checksum);
+
+    let t_meta = Instant::now();
+    let meta = decode_meta(&encoded, rows)?;
+    let meta_s = t_meta.elapsed().as_secs_f64();
+    assert_eq!(meta.rows, rows);
 
     println!(
         "Synthetic L2 book: {rows} rows ({:.2} MB raw)",
         raw_bytes as f64 / 1e6
     );
     println!(
-        "lobz compressed:   {} bytes ({:.3} B/row, {:.2}x ratio)",
+        "lobz optimal:      {} bytes ({:.3} B/row, {:.2}x ratio) | {:.3}s ({:.2}M rows/s)",
         encoded.len(),
         encoded.len() as f64 / rows as f64,
-        raw_bytes as f64 / encoded.len() as f64
-    );
-    println!(
-        "Encode: {:.3}s ({:.2}M rows/s) | Decode: {:.3}s ({:.2}M rows/s)",
+        raw_bytes as f64 / encoded.len() as f64,
         pack_s,
         rows as f64 / pack_s / 1e6,
+    );
+    println!(
+        "lobz fast:         {} bytes ({:.3} B/row, {:.2}x ratio) | {:.3}s ({:.2}M rows/s)",
+        encoded_fast.len(),
+        encoded_fast.len() as f64 / rows as f64,
+        raw_bytes as f64 / encoded_fast.len() as f64,
+        pack_fast_s,
+        rows as f64 / pack_fast_s / 1e6,
+    );
+    println!(
+        "Decode book:       {:.3}s ({:.2}M rows/s)",
         unpack_s,
         rows as f64 / unpack_s / 1e6,
+    );
+    println!(
+        "Decode events:     {:.3}s ({:.2}M rows/s, zero-alloc replay)",
+        ev_s,
+        rows as f64 / ev_s / 1e6,
+    );
+    println!(
+        "Decode meta:       {:.4}s ({} frames, {:.1}x vs decode_book)",
+        meta_s,
+        meta.frames.len(),
+        unpack_s / meta_s,
     );
     Ok(())
 }

@@ -178,16 +178,16 @@ impl EncodeBuffers {
             cmd_lens: vec![0; COMMAND],
             cmd_totals: vec![0; COMMAND],
             cmd_touched: Vec::new(),
-            cmd_costs: vec![[DEFAULT_COST; 8]; COMMAND],
+            cmd_costs: Vec::new(),
             cmd_cost_touched: Vec::new(),
 
             arg_counts: vec![[0; 256]; ARGUMENT],
             arg_lens: vec![0; ARGUMENT],
             arg_totals: vec![0; ARGUMENT],
             arg_touched: Vec::new(),
-            arg_costs: vec![[DEFAULT_COST; 256]; ARGUMENT],
+            arg_costs: Vec::new(),
             arg_cost_touched: Vec::new(),
-            min_arg: vec![DEFAULT_COST; ARGUMENT],
+            min_arg: Vec::new(),
 
             writer_symbols: Vec::new(),
             writer_tails: Vec::new(),
@@ -197,9 +197,7 @@ impl EncodeBuffers {
         }
     }
 
-    /// Resets all touched encoder state (including any leftover dirty entries
-    /// from an earlier errored pass) and returns a Pass-1 [`Trainer`].
-    pub(crate) fn trainer(&mut self) -> Trainer<'_> {
+    fn clear_touched_counts(&mut self) {
         for pid in self.price_touched.drain(..) {
             let p = usize::from(pid);
             let len = usize::from(self.price_lens[p]);
@@ -212,9 +210,6 @@ impl EncodeBuffers {
             self.cmd_lens[c] = 0;
             self.cmd_totals[c] = 0;
         }
-        for cid in self.cmd_cost_touched.drain(..) {
-            self.cmd_costs[usize::from(cid)] = [DEFAULT_COST; 8];
-        }
         for aid in self.arg_touched.drain(..) {
             let a = usize::from(aid);
             let len = usize::from(self.arg_lens[a]);
@@ -222,12 +217,42 @@ impl EncodeBuffers {
             self.arg_lens[a] = 0;
             self.arg_totals[a] = 0;
         }
-        for aid in self.arg_cost_touched.drain(..) {
-            let a = usize::from(aid);
-            self.arg_costs[a] = [DEFAULT_COST; 256];
-            self.min_arg[a] = DEFAULT_COST;
+    }
+
+    /// Resets all touched encoder state (including any leftover dirty entries
+    /// from an earlier errored pass) and returns a Pass-1 [`Trainer`].
+    pub(crate) fn trainer(&mut self) -> Trainer<'_> {
+        self.clear_touched_counts();
+        if self.cmd_costs.is_empty() {
+            self.cmd_costs = vec![[DEFAULT_COST; 8]; COMMAND];
+            self.arg_costs = vec![[DEFAULT_COST; 256]; ARGUMENT];
+            self.min_arg = vec![DEFAULT_COST; ARGUMENT];
+        } else {
+            for cid in self.cmd_cost_touched.drain(..) {
+                self.cmd_costs[usize::from(cid)] = [DEFAULT_COST; 8];
+            }
+            for aid in self.arg_cost_touched.drain(..) {
+                let a = usize::from(aid);
+                self.arg_costs[a] = [DEFAULT_COST; 256];
+                self.min_arg[a] = DEFAULT_COST;
+            }
         }
         Trainer { buf: self }
+    }
+
+    /// Resets any leftover dirty count state and returns a single-pass fast
+    /// [`Writer`] (`OPTIMIZE = false`) that skips Pass-1 training and Pass-2
+    /// candidate cost search.
+    pub(crate) fn fast_writer(&mut self, rows: usize) -> Writer<'_, false> {
+        self.clear_touched_counts();
+        self.writer_symbols.clear();
+        self.writer_symbols.reserve(rows.saturating_mul(3));
+        self.writer_tails.clear();
+        Writer {
+            buf: self,
+            tails_bits: 0,
+            tails_partial: 0,
+        }
     }
 }
 
@@ -239,7 +264,7 @@ impl<'a> Trainer<'a> {
     /// Converts Pass-1 histograms into fixed-point cost tables + per-argument
     /// lower bounds, zeros the reused histogram arrays in place, and transitions
     /// directly into the Pass-2 [`Writer`].
-    pub(crate) fn into_writer(self, rows: usize) -> Writer<'a> {
+    pub(crate) fn into_writer(self, rows: usize) -> Writer<'a, true> {
         let log_one = log2q6(1);
         for cid in self.buf.cmd_touched.drain(..) {
             let c = usize::from(cid);
@@ -333,13 +358,13 @@ impl Stream for Trainer<'_> {
     }
 }
 
-pub(crate) struct Writer<'a> {
+pub(crate) struct Writer<'a, const OPTIMIZE: bool> {
     buf: &'a mut EncodeBuffers,
     tails_bits: u64,
     tails_partial: u64,
 }
 
-impl Writer<'_> {
+impl<const OPTIMIZE: bool> Writer<'_, OPTIMIZE> {
     #[inline]
     fn push_tail(&mut self, value: u64, n: u32) {
         let offset = (self.tails_bits as u32) & 63;
@@ -449,12 +474,13 @@ impl Writer<'_> {
     }
 }
 
-impl Stream for Writer<'_> {
+impl<const OPTIMIZE: bool> Stream for Writer<'_, OPTIMIZE> {
     const WRITE: bool = true;
-    const OPTIMIZE: bool = true;
+    const OPTIMIZE: bool = OPTIMIZE;
 
     #[inline]
     fn price(&self, ctx: Ctx, v: u64) -> u32 {
+        debug_assert!(OPTIMIZE);
         if v >= MAX_VALUE {
             return u32::MAX / 4;
         }
@@ -464,11 +490,13 @@ impl Stream for Writer<'_> {
 
     #[inline]
     fn cmd_costs(&self, ctx: Ctx) -> [u16; 8] {
+        debug_assert!(OPTIMIZE);
         self.buf.cmd_costs[index_command(ctx)]
     }
 
     #[inline]
     fn min_arg_cost(&self, ctx: Ctx) -> u32 {
+        debug_assert!(OPTIMIZE);
         u32::from(self.buf.min_arg[index_argument(ctx)])
     }
 
@@ -532,6 +560,35 @@ impl Stream for Writer<'_> {
             .push((((PRICE + COMMAND + aid) as u32) << 8) | symbol as u32);
         Ok(v)
     }
+}
+
+/// Validates the structural framing of an encoded model section (`freq_len`,
+/// `tails_bits`, literal padding bits, `ans_len`, initial rANS state, and exact
+/// EOF) in O(1) without decompressing frequency tables or decoding symbols.
+pub(crate) fn validate_stream_envelope(mut bytes: &[u8]) -> Result<()> {
+    let n = u32::from_le_bytes(take(&mut bytes)?) as usize;
+    let (_, mut bytes) = bytes
+        .split_at_checked(n)
+        .ok_or_else(|| Error::corrupt("truncated frequency table"))?;
+    let bits_u64 = u64::from_le_bytes(take(&mut bytes)?);
+    let bits =
+        usize::try_from(bits_u64).map_err(|_| Error::corrupt("literal bit length overflow"))?;
+    let tail_bytes = bits.div_ceil(8);
+    let (tails, mut bytes) = bytes
+        .split_at_checked(tail_bytes)
+        .ok_or_else(|| Error::corrupt("truncated literal stream"))?;
+    if bits % 8 != 0 && tails[tail_bytes - 1] >> (bits % 8) != 0 {
+        return Err(Error::corrupt("non-zero literal padding bits"));
+    }
+    let ans_len = u32::from_le_bytes(take(&mut bytes)?) as usize;
+    let (payload, trailing) = bytes
+        .split_at_checked(ans_len)
+        .ok_or_else(|| Error::corrupt("truncated rANS stream"))?;
+    if !trailing.is_empty() {
+        return Err(Error::corrupt("trailing bytes after rANS stream"));
+    }
+    let _ = rans::Decoder::new(payload)?;
+    Ok(())
 }
 
 /// Reusable decoder context table owned by [`crate::Scratch`].
@@ -792,6 +849,38 @@ mod tests {
             assert_eq!(emit(&mut reader2, c, 0)?, expected);
         }
         reader2.finish()?;
+
+        // Single-pass fast_writer after an errored trainer must recover cleanly and roundtrip.
+        let mut err_trainer = enc_buf.trainer();
+        err_trainer.command(cmd_ctx, 3)?;
+        assert!(err_trainer.command(cmd_ctx, 9).is_err());
+
+        let mut fast = enc_buf.fast_writer(items.len());
+        for &(c, v) in &items {
+            emit(&mut fast, c, v)?;
+        }
+        let mut fast_data = Vec::new();
+        fast.finish(&mut fast_data)?;
+        validate_stream_envelope(&fast_data)?;
+        assert!(validate_stream_envelope(&fast_data[..fast_data.len() - 1]).is_err());
+        let mut reader3 = Reader::new_with(&mut dec_buf, &fast_data)?;
+        for &(c, expected) in &items {
+            assert_eq!(emit(&mut reader3, c, 0)?, expected);
+        }
+        reader3.finish()?;
+
+        // Switching back to two-pass trainer after fast_writer must still match exact bytes.
+        let mut trainer3 = enc_buf.trainer();
+        for &(c, v) in &items {
+            emit(&mut trainer3, c, v)?;
+        }
+        let mut writer3 = trainer3.into_writer(items.len());
+        for &(c, v) in &items {
+            emit(&mut writer3, c, v)?;
+        }
+        let mut data3 = Vec::new();
+        writer3.finish(&mut data3)?;
+        assert_eq!(data, data3);
         Ok(())
     }
 }

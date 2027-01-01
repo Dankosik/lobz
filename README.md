@@ -52,6 +52,15 @@ An interleaved 5-trial A/B benchmark on the same 15,796,740-row suite (verifying
 - **`--single`, 1 thread:** pack **−8.9%** wall (**−7.8%** CPU), unpack **−18.1%** wall (**−32.0%** CPU).
 - **Wide sparse grid (`span = 500,000` ticks, 100k rows, 4 parts):** pack **−73.3%** wall (RSS `165 → 23 MiB`, **−86%**), unpack **−62.0%** wall (RSS `126 → 16 MiB`, **−87%**).
 
+#### Fast 1-pass mode, metadata-only decode, streaming replay, and Python zero-copy scan
+
+Measured on the same Apple M5 Pro and 15,796,740-row suite (`t03` Bybit `LTCUSDT` 5.85M, `t12` Binance `AVAX` 3.94M, `t19` Bybit `BTCUSDT` 6.00M; 524k parts; bit-exact `f64` verified):
+
+- **`--fast` (`EncodeMode::Fast`, wire-compatible v1):** `31.46 MB` (`1.992 B/row`, **+1.03%** vs `31.14 MB` default), packing **1.41× faster** at 1t (`2.83 s → 2.01 s`, `7.86M rows/s`) and **1.33× faster** at 4t (`0.79 s → 0.59 s`, `26.7M rows/s`). Every `--fast` archive also decodes bit-identically with the initial preview decoder (`7e8f596`).
+- **Metadata-only decode (`decode_meta` / `lobz meta`, skips vocabulary & rANS):** CLI on 15.8M rows (`3,105,005` frames) runs in **`0.131 s`** vs `2.166 s` unpack (**16.6×** at 1t) and **`0.059 s`** vs `0.657 s` (**11.2×** at 4t); in-process `LOBZ` on 5.85M `LTCUSDT` runs **27.3×** faster at 1t (`20.7 ms` vs `564.6 ms`) and **20.2×** at 4t (`7.2 ms` vs `146.3 ms`); core `LOBC` runs **29×–40×** faster (`1.68 ms` on a real 524k slice).
+- **Streaming integer-tick replay (`decode_events`):** zero output-column allocation and no per-row `f64` division — **`11.86M rows/s`** (**1.10×** vs `decode_book` `10.79M rows/s`; `11.60M rows/s` with live `BookBbo`) on a real 524k `LOBC` slice, **`12.32M rows/s`** (**1.17×**) on 500k synthetic rows, and **`11.17M rows/s`** (**1.08×** at 1t) on the full 5.85M-row container.
+- **Python Arrow C Data Interface (`python/`, Polars 2.2 on 5.85M `LTCUSDT`):** `pl.DataFrame(lobz.scan(..., workers=4))` loads all 5.85M rows in **`0.149 s`** (`39.3M rows/s`, **1.82×** faster than CLI `unpack` + `pl.read_ipc` `0.270 s`; `0.463 s` vs `0.631 s` at 1t, **1.36×**); 1% time-range slices (`40,365` rows) run in **`39.2 ms`** (`1.52×`, 1t) / **`40.3 ms`** (`1.69×`, 4t); `lobz.pack` writes 5.85M rows from Polars at `0.243 s` (optimal) / **`0.186 s`** (`fast=True`, `31.5M rows/s`, 4t).
+
 **Why `lobz` beats scaled Pcodec by ~36%:** even after scaling floats to integer ticks/lots, Pcodec spends **35.83 MB (74% of its entire file)** on `price` and `qty` alone because column-wise codecs do not track active book levels or level histories. `lobz` stores the entire 6–8-column table in **29.86–31.14 MB**.
 
 ### 2. Core 5-column L2 stream `[ts, side, price, size, u]` vs Bookpack (`bk1` / `f3`)
@@ -103,11 +112,18 @@ cargo build --release --bin lobz
 # Compress an Arrow IPC table into a seekable LOBZ container (524k rows/part, 4 workers)
 lobz pack --workers 4 --rows 524288 book.ipc book.lobz
 
+# Fast single-pass packing (higher write throughput, 100% wire-compatible LOBZ v1)
+lobz pack --fast --workers 4 --rows 524288 book.ipc book.lobz
+
 # Or pack as a single standalone LOBP part for maximum compression
 lobz pack --single --rows 10000000 --max-bytes 536870912 book.ipc book.lobp
 
 # Inspect schema, row counts, timestamp bounds, and part index in O(1)
 lobz info book.lobz
+
+# Decode only frame metadata (timestamps, snapshots, bid/ask counts) without rANS decoding
+lobz meta --workers 4 book.lobz
+lobz meta --workers 4 --from-ts 1748750000000 --to-ts 1748750600000 -o frames.ipc book.lobz
 
 # Verify container CRC32, LOBX footer index, per-part CRC32, and lossless decoding
 lobz verify --workers 4 book.lobz
@@ -128,14 +144,16 @@ lobz unpack --workers 4 --from-ts 1748750000000 --to-ts 1748750600000 book.lobz 
 Use `default-features = false` in `Cargo.toml` (via a local `path` or `git` dependency):
 
 ```rust
-use lobz::core::{BookSlice, decode_book, encode_book};
+use lobz::core::{
+    BookSlice, EncodeMode, Scratch, decode_book, decode_events, decode_meta, encode_book,
+    encode_book_with_mode,
+};
 
 let ts = [1_748_736_000_000i64; 3];
 let is_bid = [true, true, false];
 let price = [100.0, 99.5, 100.5];
 let qty = [12.5, 4.0, 8.25];
-
-let bytes = encode_book(&BookSlice {
+let slice = BookSlice {
     ts: &ts,
     cts: None,
     u: None,
@@ -144,17 +162,32 @@ let bytes = encode_book(&BookSlice {
     is_bid: &is_bid,
     price: &price,
     qty: &qty,
-})?;
+};
+
+let bytes = encode_book(&slice)?;
+// Or fast 1-pass mode (wire-compatible LOBC v1):
+let fast_bytes = encode_book_with_mode(&slice, EncodeMode::Fast, &mut Scratch::default())?;
 
 let restored = decode_book(&bytes, 1024)?;
 assert_eq!(restored.price, price);
 assert_eq!(restored.qty, qty);
+
+// Zero-allocation streaming replay directly in integer ticks/lots:
+let header = decode_events(&fast_bytes, 1024, |ev| {
+    let _px = ev.price_f64();
+    Ok(())
+})?;
+assert_eq!(header.rows, 3);
+
+// Metadata-only fast decode (skips vocabulary and rANS decoding):
+let meta = decode_meta(&bytes, 1024)?;
+assert_eq!(meta.frames.len(), 1);
 ```
 
 ### Arrow Table & Seekable Container API (`feature = "arrow"`, default)
 
 ```rust
-use lobz::{Format, Options};
+use lobz::{EncodeMode, Format, Options};
 use std::io::Cursor;
 
 let options = Options {
@@ -165,6 +198,8 @@ let options = Options {
 
 let mut archive = Vec::new();
 let parts = options.encode(batches.into_iter().map(Ok), &mut archive, Format::Blocked)?;
+// Or fast 1-pass mode:
+// options.encode_with_mode(batches.into_iter().map(Ok), &mut archive, Format::Blocked, EncodeMode::Fast)?;
 
 // O(1) footer inspection without decoding any part payloads
 let info = options.inspect(Cursor::new(&archive))?;
@@ -175,7 +210,46 @@ options.decode_range(Cursor::new(&archive), Some(t0), Some(t1), |batch| {
     // process matching rows
     Ok(())
 })?;
+
+// Streaming L2 event replay or metadata-only frame scan (both also support `*_range`)
+options.decode_events_range(Cursor::new(&archive), Some(t0), Some(t1), |ev| {
+    let _ticks = ev.price_ticks;
+    Ok(())
+})?;
+options.decode_meta_range(Cursor::new(&archive), Some(t0), Some(t1), |part| {
+    let _frames = part.frames.len();
+    Ok(())
+})?;
 ```
+
+---
+
+## Python Usage (Polars / PyArrow / DuckDB)
+
+Zero-copy Python bindings live in [`python/`](python/README.md) and implement the standard **Arrow PyCapsule Interface** (`__arrow_c_schema__` and `__arrow_c_stream__`) so Polars, PyArrow, and DuckDB can read and write `.lobz` / `.lobp` archives directly without intermediate Arrow IPC files:
+
+```python
+import duckdb
+import lobz
+import polars as pl
+import pyarrow as pa
+
+# Pack any __arrow_c_stream__ object (Polars, PyArrow, DuckDB); pass fast=True for 1-pass mode
+parts = lobz.pack(pl.read_ipc("book.ipc"), "book.lobz", rows=524_288, workers=4, fast=False)
+
+# O(1) metadata inspection and full checksum/decode verification
+meta = lobz.info("book.lobz")
+lobz.verify("book.lobz", workers=4)
+
+# Zero-copy streaming directly into Polars, PyArrow, or DuckDB (with optional LOBX time slice)
+df = pl.DataFrame(lobz.scan("book.lobz", workers=4))
+slice_df = pl.DataFrame(lobz.scan("book.lobz", from_ts=meta["min_ts"], to_ts=meta["min_ts"] + 60_000))
+table = pa.RecordBatchReader.from_stream(lobz.scan("book.lobz")).read_all()
+stream = lobz.scan("book.lobz")
+counts = duckdb.sql("SELECT side, count(*) FROM stream GROUP BY side").fetchall()
+```
+
+See [`python/README.md`](python/README.md) for build instructions (`maturin` or standalone `cargo build --release`), full API reference, and Polars 2.x `from_arrow` notes.
 
 ---
 

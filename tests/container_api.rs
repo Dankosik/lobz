@@ -8,7 +8,7 @@ use arrow_array::{
     TimestampMillisecondArray,
 };
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
-use lobz::{Error, Format, Options, Result};
+use lobz::{EncodeMode, Error, Format, Options, PartFrames, Result, core::BookEvent};
 use proptest::prelude::*;
 use std::{io::Cursor, sync::Arc};
 
@@ -153,16 +153,309 @@ fn flexible_schemas_roundtrip_exact() -> Result<()> {
     let opts = Options::default();
     for batch in [min_batch, tardis_batch, binance_batch] {
         for fmt in [Format::Single, Format::Blocked] {
-            let mut buf = Vec::new();
-            opts.encode([Ok(batch.clone())], &mut buf, fmt)?;
-            let mut out = Vec::new();
-            opts.decode(Cursor::new(&buf), |b| {
-                out.push(b);
-                Ok(())
-            })?;
-            assert_eq!(out.len(), 1);
-            assert_eq!(out[0], batch);
+            for mode in [EncodeMode::Optimal, EncodeMode::Fast] {
+                let mut buf = Vec::new();
+                opts.encode_with_mode([Ok(batch.clone())], &mut buf, fmt, mode)?;
+                let mut out = Vec::new();
+                opts.decode(Cursor::new(&buf), |b| {
+                    out.push(b);
+                    Ok(())
+                })?;
+                assert_eq!(out.len(), 1);
+                assert_eq!(out[0], batch);
+                let _ = opts.verify(Cursor::new(&buf))?;
+            }
         }
+    }
+    Ok(())
+}
+
+fn assert_events_match_bybit_batch(events: &[BookEvent], batch: &RecordBatch) {
+    assert_eq!(events.len(), batch.num_rows());
+    let ts = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<TimestampMillisecondArray>()
+        .unwrap();
+    let cts = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<TimestampMillisecondArray>()
+        .unwrap();
+    let u = batch
+        .column(2)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    let seq = batch
+        .column(3)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    let snap = batch
+        .column(4)
+        .as_any()
+        .downcast_ref::<BooleanArray>()
+        .unwrap();
+    let side = batch
+        .column(5)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let price = batch
+        .column(6)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    let qty = batch
+        .column(7)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+
+    for (i, ev) in events.iter().enumerate() {
+        assert_eq!(ev.ts, ts.value(i));
+        assert_eq!(ev.cts, cts.value(i));
+        assert_eq!(ev.u, u.value(i));
+        assert_eq!(ev.seq, seq.value(i));
+        assert_eq!(ev.is_snapshot, snap.value(i));
+        assert_eq!(ev.is_bid, side.value(i) == "bid");
+        assert_eq!(ev.price_f64().to_bits(), price.value(i).to_bits());
+        assert_eq!(ev.qty_f64().to_bits(), qty.value(i).to_bits());
+    }
+}
+
+#[test]
+fn container_decode_events_and_decode_meta_full_range_workers_and_skip() -> Result<()> {
+    let full = make_bybit_batch(10_000, 1_000);
+    let lo = 13_000i64;
+    let hi = 17_500i64;
+    let ts_arr = full
+        .column(0)
+        .as_any()
+        .downcast_ref::<TimestampMillisecondArray>()
+        .unwrap();
+    let mask = BooleanArray::from_iter((0..full.num_rows()).map(|i| {
+        let t = ts_arr.value(i);
+        Some(t >= lo && t <= hi)
+    }));
+    let expected_range = arrow_select::filter::filter_record_batch(&full, &mask)?;
+
+    for mode in [EncodeMode::Optimal, EncodeMode::Fast] {
+        for fmt in [Format::Single, Format::Blocked] {
+            let write_opts = Options {
+                workers: 2,
+                rows: if fmt == Format::Single { 1_000 } else { 200 },
+                max_bytes: 16 << 20,
+            };
+            let mut archive = Vec::new();
+            let written_parts =
+                write_opts.encode_with_mode([Ok(full.clone())], &mut archive, fmt, mode)?;
+
+            for workers in [1usize, 4] {
+                let opts = Options {
+                    workers,
+                    rows: 1_000,
+                    max_bytes: 16 << 20,
+                };
+
+                // Full decode_events matches full batch bit-for-bit.
+                let mut events = Vec::new();
+                opts.decode_events(Cursor::new(&archive), |ev| {
+                    events.push(ev);
+                    Ok(())
+                })?;
+                assert_events_match_bybit_batch(&events, &full);
+
+                // Range decode_events matches filtered batch bit-for-bit.
+                let mut ranged_events = Vec::new();
+                opts.decode_events_range(Cursor::new(&archive), Some(lo), Some(hi), |ev| {
+                    ranged_events.push(ev);
+                    Ok(())
+                })?;
+                assert_events_match_bybit_batch(&ranged_events, &expected_range);
+
+                // Out-of-range yields 0 events; inverted range yields InvalidOptions.
+                let mut empty = 0usize;
+                opts.decode_events_range(
+                    Cursor::new(&archive),
+                    Some(99_000),
+                    Some(100_000),
+                    |_| {
+                        empty += 1;
+                        Ok(())
+                    },
+                )?;
+                assert_eq!(empty, 0);
+                assert!(matches!(
+                    opts.decode_events_range(Cursor::new(&archive), Some(hi), Some(lo), |_| Ok(())),
+                    Err(Error::InvalidOptions(_))
+                ));
+
+                // Early stop propagates caller error cleanly.
+                let mut seen = 0usize;
+                let stop = opts.decode_events(Cursor::new(&archive), |_| {
+                    seen += 1;
+                    if seen == 25 {
+                        return Err(Error::InvalidOptions("stop"));
+                    }
+                    Ok(())
+                });
+                assert!(matches!(stop, Err(Error::InvalidOptions("stop"))));
+                assert_eq!(seen, 25);
+
+                // Full decode_meta matches exact parts, frame row counts, and timestamps.
+                let mut meta_parts: Vec<PartFrames> = Vec::new();
+                opts.decode_meta(Cursor::new(&archive), |pf| {
+                    meta_parts.push(pf);
+                    Ok(())
+                })?;
+                assert_eq!(meta_parts.len(), written_parts.len());
+                let mut row_cursor = 0usize;
+                for (pf, expected_part) in meta_parts.iter().zip(&written_parts) {
+                    assert_eq!(&pf.part, expected_part);
+                    let mut part_rows = 0usize;
+                    for f in &pf.frames {
+                        let count = f.bids as usize + f.asks as usize;
+                        for j in 0..count {
+                            assert_eq!(f.ts as i64, ts_arr.value(row_cursor + j));
+                        }
+                        row_cursor += count;
+                        part_rows += count;
+                    }
+                    assert_eq!(part_rows as u32, expected_part.rows);
+                }
+                assert_eq!(row_cursor, full.num_rows());
+
+                // Range decode_meta matches exact filtered rows and timestamps.
+                let mut ranged_meta: Vec<PartFrames> = Vec::new();
+                opts.decode_meta_range(Cursor::new(&archive), Some(lo), Some(hi), |pf| {
+                    ranged_meta.push(pf);
+                    Ok(())
+                })?;
+                let ranged_meta_rows: usize = ranged_meta
+                    .iter()
+                    .flat_map(|pf| &pf.frames)
+                    .map(|f| {
+                        assert!((f.ts as i64) >= lo && (f.ts as i64) <= hi);
+                        f.bids as usize + f.asks as usize
+                    })
+                    .sum();
+                assert_eq!(ranged_meta_rows, expected_range.num_rows());
+
+                // Inverted range on decode_meta_range fails closed.
+                assert!(matches!(
+                    opts.decode_meta_range(Cursor::new(&archive), Some(hi), Some(lo), |_| Ok(())),
+                    Err(Error::InvalidOptions(_))
+                ));
+            }
+
+            if fmt == Format::Blocked {
+                // Corrupt part 4 (outside [lo, hi]): range queries must skip it and succeed,
+                // while full queries must reject with CorruptData.
+                let mut corrupted = archive.clone();
+                let p4 = written_parts[4];
+                corrupted[(p4.offset + u64::from(p4.len) / 2) as usize] ^= 0xFF;
+
+                let opts = Options {
+                    workers: 2,
+                    rows: 1_000,
+                    max_bytes: 16 << 20,
+                };
+                let mut ev_skip = Vec::new();
+                opts.decode_events_range(Cursor::new(&corrupted), Some(lo), Some(hi), |ev| {
+                    ev_skip.push(ev);
+                    Ok(())
+                })?;
+                assert_events_match_bybit_batch(&ev_skip, &expected_range);
+
+                let mut meta_skip = Vec::new();
+                opts.decode_meta_range(Cursor::new(&corrupted), Some(lo), Some(hi), |pf| {
+                    meta_skip.push(pf);
+                    Ok(())
+                })?;
+                let meta_skip_rows: usize = meta_skip
+                    .iter()
+                    .flat_map(|pf| &pf.frames)
+                    .map(|f| f.bids as usize + f.asks as usize)
+                    .sum();
+                assert_eq!(meta_skip_rows, expected_range.num_rows());
+
+                assert!(matches!(
+                    opts.decode_events(Cursor::new(&corrupted), |_| Ok(())),
+                    Err(Error::CorruptData(_))
+                ));
+                assert!(matches!(
+                    opts.decode_meta(Cursor::new(&corrupted), |_| Ok(())),
+                    Err(Error::CorruptData(_))
+                ));
+
+                // Corrupt selected part 2: both range queries MUST reject with CorruptData!
+                let mut corrupted_hit = archive.clone();
+                let p2 = written_parts[2];
+                corrupted_hit[(p2.offset + u64::from(p2.len) / 2) as usize] ^= 0xFF;
+                assert!(matches!(
+                    opts.decode_events_range(
+                        Cursor::new(&corrupted_hit),
+                        Some(lo),
+                        Some(hi),
+                        |_| { Ok(()) }
+                    ),
+                    Err(Error::CorruptData(_))
+                ));
+                assert!(matches!(
+                    opts.decode_meta_range(Cursor::new(&corrupted_hit), Some(lo), Some(hi), |_| {
+                        Ok(())
+                    }),
+                    Err(Error::CorruptData(_))
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn decode_events_preserves_exact_f64_across_parts_with_different_scales() -> Result<()> {
+    // Part 0 needs p_scale = 2, q_scale = 3; Part 1 needs p_scale = 1, q_scale = 0.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ts", DataType::Int64, false),
+        Field::new("side", DataType::Utf8, false),
+        Field::new("price", DataType::Float64, false),
+        Field::new("qty", DataType::Float64, false),
+    ]));
+    let prices = [100.05, 100.15, 101.5, 102.0];
+    let qtys = [1.125, 2.375, 5.0, 9.0];
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(vec![10, 10, 20, 20])),
+            Arc::new(StringArray::from(vec!["bid", "ask", "bid", "ask"])),
+            Arc::new(Float64Array::from(prices.to_vec())),
+            Arc::new(Float64Array::from(qtys.to_vec())),
+        ],
+    )?;
+
+    let opts = Options {
+        workers: 1,
+        rows: 2,
+        max_bytes: 1 << 20,
+    };
+    let mut archive = Vec::new();
+    let parts = opts.encode([Ok(batch)], &mut archive, Format::Blocked)?;
+    assert_eq!(parts.len(), 2);
+
+    let mut events = Vec::new();
+    opts.decode_events(Cursor::new(&archive), |ev| {
+        events.push(ev);
+        Ok(())
+    })?;
+    assert_eq!(events.len(), 4);
+    assert_eq!((events[0].p_scale, events[0].q_scale), (2, 3));
+    assert_eq!((events[2].p_scale, events[2].q_scale), (1, 0));
+    for (i, ev) in events.iter().enumerate() {
+        assert_eq!(ev.price_f64().to_bits(), prices[i].to_bits());
+        assert_eq!(ev.qty_f64().to_bits(), qtys[i].to_bits());
     }
     Ok(())
 }
@@ -312,6 +605,72 @@ fn footer_tampering_and_limits_fail_closed() -> Result<()> {
         opts.decode(Cursor::new(&tampered), |_| Ok(())),
         Err(Error::CorruptData(_))
     );
+    let mut emitted_on_tampered = 0usize;
+    std::assert_matches!(
+        opts.decode_events(Cursor::new(&tampered), |_| {
+            emitted_on_tampered += 1;
+            Ok(())
+        }),
+        Err(Error::CorruptData(_))
+    );
+    assert_eq!(emitted_on_tampered, 0);
+    std::assert_matches!(
+        opts.decode_meta(Cursor::new(&tampered), |_| Ok(())),
+        Err(Error::CorruptData(_))
+    );
+
+    // Forged LOBX footer with `rows = u32::MAX` and valid container CRC32 must
+    // fail closed without attempting a giant pre-allocation (including workers > 1).
+    let mut forged_rows = archive.clone();
+    // Part 0 `rows` lives at footer_start + 4 (part_count) + 12 (offset + len).
+    let rows_pos = footer_start + 4 + 12;
+    forged_rows[rows_pos..rows_pos + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    let body_len = forged_rows.len() - 4;
+    let crc = crc32fast::hash(&forged_rows[..body_len]);
+    forged_rows[body_len..].copy_from_slice(&crc.to_le_bytes());
+
+    for workers in [1usize, 2] {
+        let par_opts = Options {
+            workers,
+            rows: 60,
+            max_bytes: 8 << 20,
+        };
+        let mut emitted = 0usize;
+        std::assert_matches!(
+            par_opts.decode_events(Cursor::new(&forged_rows), |_| {
+                emitted += 1;
+                Ok(())
+            }),
+            Err(Error::CorruptData(_))
+        );
+        assert_eq!(emitted, 0);
+        std::assert_matches!(
+            par_opts.decode_events_range(
+                Cursor::new(&forged_rows),
+                Some(1_000),
+                Some(10_000),
+                |_| {
+                    emitted += 1;
+                    Ok(())
+                }
+            ),
+            Err(Error::CorruptData(_))
+        );
+        assert_eq!(emitted, 0);
+        std::assert_matches!(
+            par_opts.decode_meta(Cursor::new(&forged_rows), |_| Ok(())),
+            Err(Error::CorruptData(_))
+        );
+        std::assert_matches!(
+            par_opts.decode_meta_range(
+                Cursor::new(&forged_rows),
+                Some(1_000),
+                Some(10_000),
+                |_| Ok(())
+            ),
+            Err(Error::CorruptData(_))
+        );
+    }
 
     // Tighter row limit on read must fail with LimitExceeded.
     let tight = Options {
@@ -321,6 +680,14 @@ fn footer_tampering_and_limits_fail_closed() -> Result<()> {
     };
     std::assert_matches!(
         tight.decode(Cursor::new(&archive), |_| Ok(())),
+        Err(Error::LimitExceeded(_))
+    );
+    std::assert_matches!(
+        tight.decode_events(Cursor::new(&archive), |_| Ok(())),
+        Err(Error::LimitExceeded(_))
+    );
+    std::assert_matches!(
+        tight.decode_meta(Cursor::new(&archive), |_| Ok(())),
         Err(Error::LimitExceeded(_))
     );
     Ok(())
@@ -337,5 +704,9 @@ proptest! {
         let _ = opts.inspect(Cursor::new(&data));
         let _ = opts.decode(Cursor::new(&data), |_| Ok(()));
         let _ = opts.decode_range(Cursor::new(&data), Some(0), Some(1000), |_| Ok(()));
+        let _ = opts.decode_events(Cursor::new(&data), |_| Ok(()));
+        let _ = opts.decode_events_range(Cursor::new(&data), Some(0), Some(1000), |_| Ok(()));
+        let _ = opts.decode_meta(Cursor::new(&data), |_| Ok(()));
+        let _ = opts.decode_meta_range(Cursor::new(&data), Some(0), Some(1000), |_| Ok(()));
     }
 }

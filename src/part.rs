@@ -1,7 +1,9 @@
 //! Versioned `LOBP` v1 part framing for Apache Arrow `RecordBatch` tables.
 
 use crate::{
-    codec::{RawInput, Scratch, take},
+    codec::{
+        self, BookEvent, BookHeader, EncodeMode, Frame, RawInput, Scratch, frames_ts_bounds, take,
+    },
     error::{Error, Result},
 };
 use arrow_array::{
@@ -43,6 +45,7 @@ pub(crate) struct PartStats {
 
 pub(crate) fn encode(
     batch: &RecordBatch,
+    mode: EncodeMode,
     scratch: &mut Scratch,
     out: &mut Vec<u8>,
 ) -> Result<PartStats> {
@@ -154,7 +157,7 @@ pub(crate) fn encode(
         price,
         qty,
     };
-    scratch.pack_body(&raw, out)?;
+    scratch.pack_body(&raw, mode, out)?;
     let crc = crc32fast::hash(out);
     out.extend_from_slice(&crc.to_le_bytes());
 
@@ -165,9 +168,7 @@ pub(crate) fn encode(
     })
 }
 
-/// Parses and validates a `LOBP` v1 part header (including its CRC32 check)
-/// without decoding the compressed body.
-pub(crate) fn inspect_part(bytes: &[u8]) -> Result<PartHeader> {
+fn parse_part_prefix(bytes: &[u8]) -> Result<(PartHeader, Layout, &[u8])> {
     let (data, crc) = bytes
         .split_last_chunk::<4>()
         .ok_or_else(|| Error::corrupt("truncated LOBP part checksum"))?;
@@ -196,13 +197,24 @@ pub(crate) fn inspect_part(bytes: &[u8]) -> Result<PartHeader> {
         return Err(Error::corrupt("lobz header min_ts exceeds max_ts"));
     }
     let schema = Arc::new(try_schema_from_ipc_buffer(field_bytes(&mut body)?)?);
-    let _ = Layout::parse(&schema)?;
-    Ok(PartHeader {
-        rows,
-        min_ts,
-        max_ts,
-        schema,
-    })
+    let layout = Layout::parse(&schema)?;
+    Ok((
+        PartHeader {
+            rows,
+            min_ts,
+            max_ts,
+            schema,
+        },
+        layout,
+        body,
+    ))
+}
+
+/// Parses and validates a `LOBP` v1 part header (including its CRC32 check)
+/// without decoding the compressed body.
+pub(crate) fn inspect_part(bytes: &[u8]) -> Result<PartHeader> {
+    let (hdr, _, _) = parse_part_prefix(bytes)?;
+    Ok(hdr)
 }
 
 pub(crate) fn decode(
@@ -211,41 +223,15 @@ pub(crate) fn decode(
     max_bytes: usize,
     scratch: &mut Scratch,
 ) -> Result<(RecordBatch, PartStats)> {
-    let (data, crc) = bytes
-        .split_last_chunk::<4>()
-        .ok_or_else(|| Error::corrupt("truncated LOBP part checksum"))?;
-    if crc32fast::hash(data) != u32::from_le_bytes(*crc) {
-        return Err(Error::corrupt("LOBP part checksum mismatch"));
-    }
-    let mut body = data
-        .strip_prefix(PART_MAGIC)
-        .ok_or_else(|| Error::corrupt("invalid LOBP part magic"))?;
-    let [version, flags, r0, r1] = take(&mut body)?;
-    if version != PART_VERSION {
-        return Err(Error::corrupt(format!(
-            "unsupported LOBP part version {version} (expected {PART_VERSION})"
-        )));
-    }
-    if flags != 0 || r0 != 0 || r1 != 0 {
-        return Err(Error::corrupt("non-zero reserved flags in lobz header"));
-    }
-    let rows_u32 = u32::from_le_bytes(take(&mut body)?);
+    let (hdr, layout, mut body) = parse_part_prefix(bytes)?;
+    let rows_u32 = hdr.rows;
     let rows = rows_u32 as usize;
-    if rows == 0 || rows > i32::MAX as usize {
-        return Err(Error::corrupt("invalid lobz row count"));
-    }
     if rows > max_rows {
         return Err(Error::LimitExceeded(
             "LOBP part exceeds configured row limit",
         ));
     }
-    let min_ts = i64::from_le_bytes(take(&mut body)?);
-    let max_ts = i64::from_le_bytes(take(&mut body)?);
-    if min_ts > max_ts {
-        return Err(Error::corrupt("lobz header min_ts exceeds max_ts"));
-    }
-    let schema = Arc::new(try_schema_from_ipc_buffer(field_bytes(&mut body)?)?);
-    let layout = Layout::parse(&schema)?;
+    let (min_ts, max_ts, schema) = (hdr.min_ts, hdr.max_ts, hdr.schema);
 
     // Account for expanded strings before allocating the output or decoding payload.
     let mut budget = fixed_logical_bytes(&schema, rows, max_bytes)?;
@@ -319,6 +305,103 @@ pub(crate) fn decode(
             min_ts,
             max_ts,
         },
+    ))
+}
+
+/// Streams decoded L2 events directly from one `LOBP` v1 part without allocating
+/// Arrow column arrays or performing per-row `f64` divisions.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_events(
+    bytes: &[u8],
+    max_rows: usize,
+    scratch: &mut Scratch,
+    expected: Option<PartStats>,
+    expected_schema: Option<&SchemaRef>,
+    min_ts: Option<i64>,
+    max_ts: Option<i64>,
+    consume: impl FnMut(BookEvent) -> Result<()>,
+) -> Result<(PartStats, SchemaRef)> {
+    let (hdr, layout, mut body) = parse_part_prefix(bytes)?;
+    let rows = hdr.rows as usize;
+    if rows > max_rows {
+        return Err(Error::LimitExceeded(
+            "LOBP part exceeds configured row limit",
+        ));
+    }
+    let stats = PartStats {
+        rows: hdr.rows,
+        min_ts: hdr.min_ts,
+        max_ts: hdr.max_ts,
+    };
+    if let Some(exp) = expected
+        && stats != exp
+    {
+        return Err(Error::corrupt(
+            "decoded part metadata mismatches LOBZ footer",
+        ));
+    }
+    if let Some(exp_schema) = expected_schema
+        && hdr.schema.as_ref() != exp_schema.as_ref()
+    {
+        return Err(Error::corrupt("inconsistent schemas across LOBP parts"));
+    }
+    for _ in &layout.constants {
+        let raw = field_bytes(&mut body)?;
+        let _ = std::str::from_utf8(raw)
+            .map_err(|_| Error::corrupt("non-UTF-8 constant string in LOBP part"))?;
+    }
+    let (header, frames, rest) = codec::parse_body_meta(rows, body)?;
+    let (actual_min, actual_max) = frames_ts_bounds(&frames);
+    if actual_min != hdr.min_ts || actual_max != hdr.max_ts {
+        return Err(Error::corrupt(
+            "lobz header timestamp bounds do not match decoded timestamps",
+        ));
+    }
+    let fully_in_range =
+        min_ts.is_none_or(|lo| hdr.min_ts >= lo) && max_ts.is_none_or(|hi| hdr.max_ts <= hi);
+    let (eff_min, eff_max) = if fully_in_range {
+        (None, None)
+    } else {
+        (min_ts, max_ts)
+    };
+    scratch.unpack_events_range(header, &frames, rest, eff_min, eff_max, consume)?;
+    Ok((stats, hdr.schema))
+}
+
+/// Decodes and validates only the header, schema, price-grid bounds, and `Pcodec`
+/// frame metadata of one `LOBP` v1 part without decoding vocabulary or `rANS`.
+pub(crate) fn decode_meta(
+    bytes: &[u8],
+    max_rows: usize,
+) -> Result<(PartStats, SchemaRef, BookHeader, Vec<Frame>)> {
+    let (hdr, layout, mut body) = parse_part_prefix(bytes)?;
+    let rows = hdr.rows as usize;
+    if rows > max_rows {
+        return Err(Error::LimitExceeded(
+            "LOBP part exceeds configured row limit",
+        ));
+    }
+    for _ in &layout.constants {
+        let raw = field_bytes(&mut body)?;
+        let _ = std::str::from_utf8(raw)
+            .map_err(|_| Error::corrupt("non-UTF-8 constant string in LOBP part"))?;
+    }
+    let (header, frames) = codec::validate_body_meta(rows, body)?;
+    let (actual_min, actual_max) = frames_ts_bounds(&frames);
+    if actual_min != hdr.min_ts || actual_max != hdr.max_ts {
+        return Err(Error::corrupt(
+            "lobz header timestamp bounds do not match decoded timestamps",
+        ));
+    }
+    Ok((
+        PartStats {
+            rows: hdr.rows,
+            min_ts: hdr.min_ts,
+            max_ts: hdr.max_ts,
+        },
+        hdr.schema,
+        header,
+        frames,
     ))
 }
 

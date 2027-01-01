@@ -1,0 +1,44 @@
+[workspace]
+
+[package]
+name = "lobz-py"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Dankosik/lobz"
+description = "Zero-copy Python Arrow C Data Interface bindings for lobz"
+readme = "README.md"
+publish = false
+
+[lib]
+name = "_lobz"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["extension-module"]
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+lobz = { path = "..", default-features = false, features = ["arrow"] }
+arrow-array = { version = "60.2.0", features = ["ffi"] }
+arrow-schema = { version = "60.2.0", features = ["ffi"] }
+pyo3 = { version = "0.30.1", features = ["abi3-py310"] }
+tempfile = "3.27.0"
+
+[build-dependencies]
+pyo3-build-config = "0.30.1"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+module_name_repetitions = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

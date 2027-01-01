@@ -17,8 +17,27 @@ All notable changes to this project will be documented in this file.
   (`Options::decode_range`).
 - Flexible role-based Arrow schema support covering Bybit, Binance, Tardis, and
   minimal 4–5 column normalized L2 schemas.
-- `lobz` CLI with `pack`, `unpack` (including `--from-ts` / `--to-ts` slicing),
-  `info`, and `verify` subcommands.
+- `lobz` CLI with `pack` (including `--fast`), `unpack` (including `--from-ts` /
+  `--to-ts` slicing), `meta` (summary or `--output` Arrow IPC frame dump without
+  rANS decoding), `info`, and `verify` subcommands.
+- Streaming zero-allocation L2 event replay (`lobz::core::{decode_events,
+  decode_events_with, decode_events_with_bbo}`, `Options::{decode_events,
+  decode_events_range}`) emitting compact integer-tick `BookEvent`s (and optional
+  block-local `BookBbo`) directly from the predictor without output column arrays
+  or per-row `f64` divisions.
+- Metadata-only fast decode (`lobz::core::decode_meta`,
+  `Options::{decode_meta, decode_meta_range}`, `lobz meta`) validating headers,
+  CRC32, grid bounds, and `Pcodec` frame metadata while skipping vocabulary and
+  `rANS` decoding.
+- Single-pass fast encoding mode (`EncodeMode::Fast`,
+  `lobz::core::encode_book_with_mode`, `Options::encode_with_mode`,
+  `lobz pack --fast`) skipping Pass-1 training and Pass-2 candidate cost search
+  while emitting 100% wire-compatible `LOBC`/`LOBP`/`LOBZ` v1 bitstreams.
+- Zero-copy Python bindings (`python/`) implementing the Arrow C Data / PyCapsule
+  Interface (`__arrow_c_schema__`, `__arrow_c_stream__`) with `lobz.scan`,
+  `lobz.pack` (including `fast=True`), `lobz.info`, and `lobz.verify` for direct
+  interoperability with Polars, PyArrow, and DuckDB (standalone PyO3 `abi3-py310`
+  crate with GIL released during Rust I/O and codec work).
 - Draft wire specification (`SPEC.md`), golden binary conformance fixtures,
   `proptest` decoder fuzzing, `cargo-fuzz` targets, and synthetic benchmark
   example (`examples/bench_synthetic.rs`).

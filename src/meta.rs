@@ -9,8 +9,15 @@ use pco::{
     ChunkConfig, DeltaSpec, ModeSpec,
     standalone::{FileDecompressor, simple_compress},
 };
+use strength_reduce::StrengthReducedU64;
 
-fn write_lane(out: &mut Vec<u8>, values: &mut [i64], time: bool, delta: bool) -> Result<()> {
+fn write_lane_level(
+    out: &mut Vec<u8>,
+    values: &mut [i64],
+    time: bool,
+    delta: bool,
+    level: Option<usize>,
+) -> Result<()> {
     let Some(&first) = values.first() else {
         return Ok(());
     };
@@ -37,7 +44,7 @@ fn write_lane(out: &mut Vec<u8>, values: &mut [i64], time: bool, delta: bool) ->
             }
         }
     }
-    let cfg = ChunkConfig::default()
+    let mut cfg = ChunkConfig::default()
         .with_delta_spec(if delta {
             DeltaSpec::Auto
         } else {
@@ -48,6 +55,9 @@ fn write_lane(out: &mut Vec<u8>, values: &mut [i64], time: bool, delta: bool) ->
         } else {
             ModeSpec::Classic
         });
+    if let Some(lvl) = level {
+        cfg = cfg.with_compression_level(lvl);
+    }
     let bytes = simple_compress(values, &cfg)?;
     let len = u32::try_from(bytes.len())
         .map_err(|_| Error::LimitExceeded("metadata lane exceeds u32 length"))?;
@@ -55,6 +65,10 @@ fn write_lane(out: &mut Vec<u8>, values: &mut [i64], time: bool, delta: bool) ->
     out.extend_from_slice(&unit.to_le_bytes());
     out.extend_from_slice(&bytes);
     Ok(())
+}
+
+fn write_lane(out: &mut Vec<u8>, values: &mut [i64], time: bool, delta: bool) -> Result<()> {
+    write_lane_level(out, values, time, delta, None)
 }
 
 fn count(src: &mut &[u8]) -> Result<usize> {
@@ -107,31 +121,93 @@ fn tag(src: &mut &[u8]) -> Result<u8> {
     Ok(take::<1>(src)?[0])
 }
 
-fn shortest(out: &mut Vec<u8>, base: &[u8], alternatives: &[Vec<u8>]) {
-    let mut chosen = 0u8;
-    let mut data = base;
-    for (i, alternative) in alternatives.iter().enumerate() {
-        if alternative.len() < data.len() {
-            chosen = (i + 1) as u8;
-            data = alternative.as_slice();
-        }
-    }
-    out.push(chosen);
-    out.extend_from_slice(data);
-}
-
 const N: usize = 16;
+const PROBE_THRESHOLD: usize = 32_768;
+const PROBE_WINDOW: usize = 4_096;
 
-fn grouped(values: &[i64], groups: &[u8], time: bool, delta: bool) -> Result<Vec<u8>> {
-    let mut buckets: [Vec<i64>; N] = std::array::from_fn(|_| Vec::new());
+fn grouped_level(
+    values: &[i64],
+    groups: &[u8],
+    time: bool,
+    delta: bool,
+    level: Option<usize>,
+) -> Result<Vec<u8>> {
+    let mut counts = [0usize; N];
+    for &g in groups {
+        counts[usize::from(g)] += 1;
+    }
+    let mut offsets = [0usize; N];
+    let mut total = 0usize;
+    for (off, &cnt) in offsets.iter_mut().zip(&counts) {
+        *off = total;
+        total += cnt;
+    }
+    let mut flat = vec![0i64; total];
+    let mut cursors = offsets;
     for (&g, &x) in groups.iter().zip(values) {
-        buckets[usize::from(g)].push(x);
+        let idx = usize::from(g);
+        flat[cursors[idx]] = x;
+        cursors[idx] += 1;
     }
     let mut dst = Vec::new();
-    for b in &mut buckets {
-        write_lane(&mut dst, b, time, delta)?;
+    for (off, cnt) in offsets.into_iter().zip(counts) {
+        write_lane_level(&mut dst, &mut flat[off..off + cnt], time, delta, level)?;
     }
     Ok(dst)
+}
+
+fn select_mode(
+    out: &mut Vec<u8>,
+    rows: &[Frame],
+    modes: &[u8],
+    mut encode: impl FnMut(&[Frame], u8, Option<usize>) -> Result<Vec<u8>>,
+) -> Result<()> {
+    let mut best_mode = modes[0];
+    let mut best_bytes: Option<Vec<u8>> = None;
+
+    if rows.len() > PROBE_THRESHOLD && modes.len() > 1 {
+        let w0_start = rows.len() / 6;
+        let w1_start = (2 * rows.len()) / 3;
+        let w0 = &rows[w0_start..w0_start + PROBE_WINDOW];
+        let w1 = &rows[w1_start..w1_start + PROBE_WINDOW];
+        let mut probe_lens = [usize::MAX; 3];
+        let mut min_probe = usize::MAX;
+        for (idx, &m) in modes.iter().enumerate() {
+            let len = encode(w0, m, Some(6))?.len() + encode(w1, m, Some(6))?.len();
+            probe_lens[idx] = len;
+            min_probe = min_probe.min(len);
+        }
+        let cutoff = min_probe.saturating_mul(103) / 100;
+        for (idx, &m) in modes.iter().enumerate() {
+            if probe_lens[idx] <= cutoff {
+                let bytes = encode(rows, m, None)?;
+                if best_bytes
+                    .as_ref()
+                    .is_none_or(|cur| bytes.len() < cur.len())
+                {
+                    best_mode = m;
+                    best_bytes = Some(bytes);
+                }
+            }
+        }
+    } else {
+        for &m in modes {
+            let bytes = encode(rows, m, None)?;
+            if best_bytes
+                .as_ref()
+                .is_none_or(|cur| bytes.len() < cur.len())
+            {
+                best_mode = m;
+                best_bytes = Some(bytes);
+            }
+        }
+    }
+
+    out.push(best_mode);
+    if let Some(bytes) = best_bytes {
+        out.extend_from_slice(&bytes);
+    }
+    Ok(())
 }
 
 fn spread(src: &mut &[u8], values: &mut [i64], groups: &[u8]) -> Result<()> {
@@ -168,7 +244,7 @@ fn count_group(total: u64) -> u8 {
     }
 }
 
-fn elapsed_group(rows: &[Frame], i: usize, step: u64) -> u8 {
+fn elapsed_group(rows: &[Frame], i: usize, step: StrengthReducedU64) -> u8 {
     if i == 0 {
         return 0;
     }
@@ -196,100 +272,138 @@ pub(crate) fn pack(rows: &[Frame]) -> Result<Vec<u8>> {
         u32::try_from(rows.len()).map_err(|_| Error::LimitExceeded("frame count exceeds u32"))?;
     let mut out = n_u32.to_le_bytes().to_vec();
     let step = interval(rows);
+    let step_div = StrengthReducedU64::new(step);
     out.extend_from_slice(&step.to_le_bytes());
 
     let mut v = vec![0i64; rows.len()];
-    let mut prev = 0u64;
-    let mut base = Vec::new();
-    for (x, r) in v.iter_mut().zip(rows) {
-        *x = r.ts.wrapping_sub(prev) as i64;
-        prev = r.ts;
-    }
-    write_lane(&mut base, &mut v, true, false)?;
-
-    let mut alt = Vec::new();
-    prev = 0;
-    let origin = rows.first().map_or(0, |r| r.ts.wrapping_sub(step / 2));
-    alt.extend_from_slice(&origin.to_le_bytes());
-    for (x, r) in v.iter_mut().zip(rows) {
-        let tick = r.ts.wrapping_sub(origin) / step;
-        *x = tick.wrapping_sub(prev) as i64;
-        prev = tick;
-    }
-    write_lane(&mut alt, &mut v, false, false)?;
-    for (x, r) in v.iter_mut().zip(rows) {
-        *x = (r.ts.wrapping_sub(origin) % step) as i64;
-    }
-    write_lane(&mut alt, &mut v, true, false)?;
-    shortest(&mut out, &base, &[alt]);
-
-    let mut base = Vec::new();
+    let mut phases = Vec::new();
     let mut groups = Vec::with_capacity(rows.len());
-    for (x, r) in v.iter_mut().zip(rows) {
+
+    // 1. Primary timestamps
+    select_mode(&mut out, rows, &[0, 1], |slice, mode, level| {
+        let vals = &mut v[..slice.len()];
+        let mut buf = Vec::new();
+        if mode == 0 {
+            let mut prev = 0u64;
+            for (x, r) in vals.iter_mut().zip(slice) {
+                *x = r.ts.wrapping_sub(prev) as i64;
+                prev = r.ts;
+            }
+            write_lane_level(&mut buf, vals, true, false, level)?;
+        } else {
+            let mut prev = 0u64;
+            let origin = slice.first().map_or(0, |r| r.ts.wrapping_sub(step / 2));
+            buf.extend_from_slice(&origin.to_le_bytes());
+            if phases.len() < slice.len() {
+                phases.resize(slice.len(), 0);
+            }
+            let ph = &mut phases[..slice.len()];
+            for ((x, p), r) in vals.iter_mut().zip(ph.iter_mut()).zip(slice) {
+                let (tick, phase) =
+                    StrengthReducedU64::div_rem(r.ts.wrapping_sub(origin), step_div);
+                *x = tick.wrapping_sub(prev) as i64;
+                prev = tick;
+                *p = phase as i64;
+            }
+            write_lane_level(&mut buf, vals, false, false, level)?;
+            write_lane_level(&mut buf, ph, true, false, level)?;
+        }
+        Ok(buf)
+    })?;
+    drop(phases);
+
+    // 2. Side counts & snapshot flag
+    for r in rows {
         if r.snap > 1 || (r.bids == 0 && r.asks == 0) {
             return Err(Error::invalid_input(
                 "invalid frame counts or snapshot flag",
             ));
         }
-        *x = i64::from(r.bids) | (i64::from(r.snap) << 32);
-        groups.push(r.bids.min(2) as u8);
     }
-    write_lane(&mut base, &mut v, false, false)?;
-    for (x, r) in v.iter_mut().zip(rows) {
-        *x = i64::from(r.asks);
-    }
-    base.extend(grouped(&v, &groups, false, false)?);
+    select_mode(&mut out, rows, &[0, 1], |slice, mode, level| {
+        let vals = &mut v[..slice.len()];
+        groups.clear();
+        let mut buf = Vec::new();
+        if mode == 0 {
+            for (x, r) in vals.iter_mut().zip(slice) {
+                *x = i64::from(r.bids) | (i64::from(r.snap) << 32);
+                groups.push(r.bids.min(2) as u8);
+            }
+            write_lane_level(&mut buf, vals, false, false, level)?;
+            for (x, r) in vals.iter_mut().zip(slice) {
+                *x = i64::from(r.asks);
+            }
+            buf.extend(grouped_level(vals, &groups, false, false, level)?);
+        } else {
+            for (x, r) in vals.iter_mut().zip(slice) {
+                let n = u64::from(r.bids) + u64::from(r.asks);
+                *x = (n as i64 - 1) | (i64::from(r.snap) << 33);
+                groups.push(count_group(n));
+            }
+            write_lane_level(&mut buf, vals, false, false, level)?;
+            for (x, r) in vals.iter_mut().zip(slice) {
+                *x = i64::from(r.bids);
+            }
+            buf.extend(grouped_level(vals, &groups, false, false, level)?);
+        }
+        Ok(buf)
+    })?;
 
-    let mut alt = Vec::new();
-    groups.clear();
-    for (x, r) in v.iter_mut().zip(rows) {
-        let n = u64::from(r.bids) + u64::from(r.asks);
-        *x = (n as i64 - 1) | (i64::from(r.snap) << 33);
-        groups.push(count_group(n));
-    }
-    write_lane(&mut alt, &mut v, false, false)?;
-    for (x, r) in v.iter_mut().zip(rows) {
-        *x = i64::from(r.bids);
-    }
-    alt.extend(grouped(&v, &groups, false, false)?);
-    shortest(&mut out, &base, &[alt]);
+    // 3. Latency (cts - ts)
+    let lag_const = rows.first().is_none_or(|first| {
+        let lag0 = first.cts.wrapping_sub(first.ts);
+        rows.iter().all(|r| r.cts.wrapping_sub(r.ts) == lag0)
+    });
+    let lag_modes: &[u8] = if lag_const { &[0] } else { &[0, 1] };
+    select_mode(&mut out, rows, lag_modes, |slice, mode, level| {
+        let vals = &mut v[..slice.len()];
+        for (x, r) in vals.iter_mut().zip(slice) {
+            *x = r.cts.wrapping_sub(r.ts) as i64;
+        }
+        if mode == 0 {
+            let mut buf = Vec::new();
+            write_lane_level(&mut buf, vals, true, true, level)?;
+            Ok(buf)
+        } else {
+            groups.clear();
+            groups.extend(slice.iter().map(lag_group));
+            grouped_level(vals, &groups, true, true, level)
+        }
+    })?;
 
-    let mut base = Vec::new();
-    groups.clear();
-    for (x, r) in v.iter_mut().zip(rows) {
-        *x = r.cts.wrapping_sub(r.ts) as i64;
-        groups.push(lag_group(r));
-    }
-    let alt = grouped(&v, &groups, true, true)?;
-    write_lane(&mut base, &mut v, true, true)?;
-    shortest(&mut out, &base, &[alt]);
-
-    prev = 0;
+    // 4. Update ID
+    let mut prev = 0u64;
     for (x, r) in v.iter_mut().zip(rows) {
         *x = r.u.wrapping_sub(prev) as i64;
         prev = r.u;
     }
     write_lane(&mut out, &mut v, false, false)?;
 
-    let mut base = Vec::new();
-    groups.clear();
-    prev = 0;
-    for (i, (x, r)) in v.iter_mut().zip(rows).enumerate() {
-        *x = r.seq.wrapping_sub(prev) as i64;
-        prev = r.seq;
-        groups.push(elapsed_group(rows, i, step));
-    }
-    write_lane(&mut base, &mut v, false, false)?;
-    if v.iter().all(|&x| x == 0) {
-        shortest(&mut out, &base, &[]);
-    } else {
-        let alt = grouped(&v, &groups, false, false)?;
-        for (i, x) in v.iter_mut().enumerate() {
-            *x = x.wrapping_sub_unsigned(forecast(rows, i));
+    // 5. Sequence number
+    let seq_all_zero = rows.iter().all(|r| r.seq == 0);
+    let seq_modes: &[u8] = if seq_all_zero { &[0] } else { &[0, 1, 2] };
+    select_mode(&mut out, rows, seq_modes, |slice, mode, level| {
+        let vals = &mut v[..slice.len()];
+        let mut p = 0u64;
+        for (x, r) in vals.iter_mut().zip(slice) {
+            *x = r.seq.wrapping_sub(p) as i64;
+            p = r.seq;
         }
-        let predicted = grouped(&v, &groups, false, false)?;
-        shortest(&mut out, &base, &[alt, predicted]);
-    }
+        if mode == 0 {
+            let mut buf = Vec::new();
+            write_lane_level(&mut buf, vals, false, false, level)?;
+            Ok(buf)
+        } else {
+            groups.clear();
+            groups.extend((0..slice.len()).map(|i| elapsed_group(slice, i, step_div)));
+            if mode == 2 {
+                for (i, x) in vals.iter_mut().enumerate() {
+                    *x = x.wrapping_sub_unsigned(forecast(slice, i));
+                }
+            }
+            grouped_level(vals, &groups, false, false, level)
+        }
+    })?;
     Ok(out)
 }
 
@@ -400,8 +514,9 @@ pub(crate) fn unpack(mut data: &[u8], max_rows: usize) -> Result<Vec<Frame>> {
     match mode {
         0 => read_lane(&mut data, &mut v)?,
         1 | 2 => {
+            let step_div = StrengthReducedU64::new(step);
             groups.clear();
-            groups.extend((0..n).map(|i| elapsed_group(&rows, i, step)));
+            groups.extend((0..n).map(|i| elapsed_group(&rows, i, step_div)));
             spread(&mut data, &mut v, &groups)?;
         }
         _ => return Err(Error::corrupt("invalid sequence encoding mode")),

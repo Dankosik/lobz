@@ -6,11 +6,12 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 - Standalone `lobz` Rust crate and CLI (Edition 2024, `#![forbid(unsafe_code)]`, dual `MIT OR Apache-2.0`).
-- Self-contained 12-bit rANS entropy coder (`src/rans.rs`) with deterministic
-  integer frequency quantization and exact sentinel EOF validation.
+- Self-contained 3-stream 4-way interleaved 12-bit alias-table rANS entropy coder
+  (`src/rans.rs`) with deterministic integer frequency quantization and exact
+  sentinel EOF validation.
 - Arrow-free core L2 codec (`lobz::core::{encode_book, decode_book}`) with
-  `LOBC` v1 checksummed framing (`--no-default-features` depends only on `pco`
-  and `crc32fast`).
+  `LOBC` v1 checksummed framing (`--no-default-features` depends only on `pco`,
+  `crc32fast`, `fearless_simd`, and `strength_reduce`).
 - Versioned `LOBP` v1 parts and `LOBZ` v1 seekable containers with an embedded
   `LOBX` per-part time-range footer index (`min_ts..=max_ts`) for O(1) metadata
   inspection (`Options::inspect`) and indexed time-window decoding
@@ -43,26 +44,33 @@ All notable changes to this project will be documented in this file.
   example (`examples/bench_synthetic.rs`).
 
 ### Performance
-- **Hybrid 12-bit rANS `DecodeModel` (`src/rans.rs`):** inline branchless CDF
-  scan for small alphabets (`<= 16` symbols, covering all command contexts with
-  zero heap allocation) and lazy promotion from compact binary-search CDF to a
-  4 KiB O(1) LUT only on hot larger alphabets (`>= 32` hits), plus reusable
-  `DecodeBuffers` inside `Scratch`.
-- **Branchless rANS encoding (`src/rans.rs`):** uniform `ceil(2^63 / freq)`
-  reciprocal multiplication for all `freq in 1..=4095` (eliminating the
-  `freq == 1` branch) and direct byte emission into the output buffer without an
-  intermediate `Vec<u16>`.
-- **Direct family-split `EncodeBuffers` & typed `Stream` dispatch (`src/model.rs`):**
-  8-bin rows for the 12,288 command contexts (cutting model memory ~6× with zero
-  slot indirection), touched-list resets across reused `Scratch` calls,
-  `TRAIN_ONLY` fast path skipping unused price-context work during Pass 1, and
-  `cmd_costs` + `min_arg_cost` pruning during Pass 2 candidate search.
-- **Wide-grid scaling & predictor hot paths (`src/levels.rs`, `src/codec.rs`):**
-  lazy 2-tier bitmap `Summary` (`nonempty` / `blocks` / `super_blocks`) and
-  fast `select_in_word` for sparse/wide grids up to `2^20` ticks, adaptive
-  `DenseLevels` vs `SparseLevels` pool, unindexed `Lots` on decode (skipping the
-  hash table allocation and writes), compact `DictIndex::{Empty, U16, U32}`
-  vocabulary lookup, `choice` probe guards (`value >= 15` / `>= 31`), and
-  division-free 2-adic odd-inverse price tick indexing.
-- All optimizations preserve **100% byte-for-byte wire compatibility** with
-  existing `LOBC`, `LOBP`, and `LOBZ` v1 streams and golden conformance fixtures.
+- **Three-stream 4-way interleaved 12-bit alias-table rANS (`src/rans.rs`, `src/model.rs`, `SPEC.md`):**
+  splits symbols into independent `price`, `command`, and `argument` streams,
+  each carrying four interleaved state lanes (`lane = i & 3`) with Fabian
+  Giesen's deterministic Vose/Walker alias slot mapping (`ryg_rans`). Every
+  decoder bucket packs into one 8-byte `u64` inside a single reusable
+  `DecodeArena` for branchless O(1) decoding and branchless 16-bit
+  renormalization; encoding runs 4-wide `encode_quad` with `ceil(2^63 / freq)`
+  reciprocal multiplication, `u64`-packed renorm writes, and a hybrid
+  `EncodeArena` (direct O(1) remap for hot contexts `>= 1,024` hits, compact
+  sorted spans for cold contexts).
+- **Adaptive 3-tier `Grid` & broadword `select64` (`src/levels.rs`):**
+  Sebastiano Vigna's safe SWAR `select_in_word` plus a 3-tier active-level
+  bitmap (`Flat` `<= 512` ticks with zero summary overhead, cache-line-resident
+  8-word `Blocked` counts for `513..=16,384` ticks, and 2-level non-empty +
+  Fenwick binary-lifting tree for wide grids up to `2^20` ticks).
+- **Pass-1 → Pass-2 in-place `price_plan` & precomputed context indexing (`src/levels.rs`, `src/model.rs`):**
+  Pass 1 (`Trainer`) packs per-row price codes and grid flags into the unused
+  `EncodeBuffers::price_symbols` slot (0 extra RAM) so Pass 2 (`Writer<true>`)
+  skips all `Grid` maintenance while overwriting `price_symbols` in place; Pass 2
+  also precomputes `index_command` and `arg_context_base` once per row.
+- **SIMD scaling/decoding & fast Arrow/metadata paths (`src/codec.rs`, `src/meta.rs`, `src/part.rs`, `src/workers.rs`):**
+  `fearless_simd` fused single-pass decimal validation/scaling and float decode,
+  direct slice `.fill()` frame expansion, short-circuit `build_frames`,
+  `strength_reduce::StrengthReducedU64` clock period division, flat single-buffer
+  `meta::grouped` with two-stage probe-then-level-8 mode selection, direct
+  `arrow-buffer` `StringArray::try_new` + 3-byte `parse_side_utf8` + periodic
+  `is_constant_utf8`, and a lock-free `crossbeam-channel` bounded MPMC worker
+  pool preserving exact emit order and bounded in-flight memory.
+- Golden binary conformance fixtures in `tests/fixtures/` updated to match the
+  Draft v1 3-stream 4-way alias-table rANS wire specification (`SPEC.md`).

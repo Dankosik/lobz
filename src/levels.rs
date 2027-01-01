@@ -9,7 +9,7 @@
 use crate::{
     codec::{Frame, table},
     error::{Error, Result},
-    model::{Ctx, Stream},
+    model::{ARG_TAG_STRIDE, Ctx, Stream, arg_context_base, index_command},
 };
 
 #[inline]
@@ -28,8 +28,8 @@ fn width(n: u64) -> u32 {
 }
 
 // Dense direct arrays for compact/populated grids (up to 16k ticks when rows
-// justify it); lazy 2-tier bitmap summary and compact touched-level pool for
-// wide or sparse grids up to MAX_PRICE_SPAN (2^20).
+// justify it); compact touched-level pool for wide or sparse grids up to
+// MAX_PRICE_SPAN (2^20).
 const DENSE_SMALL: usize = 512;
 const DENSE_MAX: usize = 16_384;
 const DENSE_DICT_LAST: usize = 16_384;
@@ -39,204 +39,355 @@ fn use_dense(span: usize, rows: usize) -> bool {
     span <= DENSE_SMALL || (span <= DENSE_MAX && span <= rows)
 }
 
-#[inline]
-fn select_in_word(mut word: u64, mut n: usize) -> usize {
-    if n < 8 {
-        while n != 0 {
-            word &= word - 1;
-            n -= 1;
+/// Precomputed 8-bit rank-to-bit-position lookup table for broadword `select64`
+/// (Sebastiano Vigna's SWAR algorithm).
+const SELECT_U8: [u8; 2048] = {
+    let mut lut = [0u8; 2048];
+    let mut rank = 0usize;
+    while rank < 8 {
+        let mut byte = 0usize;
+        while byte < 256 {
+            let mut b = byte as u8;
+            let mut r = rank;
+            let mut bit = 0u8;
+            while b != 0 {
+                let tz = b.trailing_zeros() as u8;
+                if r == 0 {
+                    bit = tz;
+                    break;
+                }
+                b &= b - 1;
+                r -= 1;
+            }
+            lut[(rank << 8) | byte] = bit;
+            byte += 1;
         }
+        rank += 1;
+    }
+    lut
+};
+
+/// Branchless broadword `select_in_word` (Vigna SWAR popcount prefix-sum +
+/// 8-bit LUT): finds the 0-based bit position of the `n`-th set bit in `word`.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn select_in_word(word: u64, n: usize) -> usize {
+    const ONES_STEP4: u64 = 0x1111_1111_1111_1111;
+    const ONES_STEP8: u64 = 0x0101_0101_0101_0101;
+    const MSB_STEP8: u64 = 0x8080_8080_8080_8080;
+
+    if n == 0 {
         return word.trailing_zeros() as usize;
     }
-    let mut bit = 0usize;
-    let lo32 = (word as u32).count_ones() as usize;
-    if n >= lo32 {
-        n -= lo32;
-        word >>= 32;
-        bit += 32;
-    }
-    let lo16 = (word as u16).count_ones() as usize;
-    if n >= lo16 {
-        n -= lo16;
-        word >>= 16;
-        bit += 16;
-    }
-    let lo8 = (word as u8).count_ones() as usize;
-    if n >= lo8 {
-        n -= lo8;
-        word >>= 8;
-        bit += 8;
-    }
-    while n != 0 {
-        word &= word - 1;
-        n -= 1;
-    }
-    bit + word.trailing_zeros() as usize
+
+    let mut s = word;
+    s = s.wrapping_sub((s & (0xA * ONES_STEP4)) >> 1);
+    s = (s & (0x3 * ONES_STEP4)).wrapping_add((s >> 2) & (0x3 * ONES_STEP4));
+    s = (s.wrapping_add(s >> 4)) & (0xF * ONES_STEP8);
+    let byte_sums = s.wrapping_mul(ONES_STEP8);
+
+    let step8 = (n as u64).wrapping_mul(ONES_STEP8);
+    let geq_step8 = (step8 | MSB_STEP8).wrapping_sub(byte_sums) & MSB_STEP8;
+    let place = (geq_step8.count_ones() as usize) * 8;
+    let byte_rank = n.wrapping_sub((((byte_sums << 8) >> place) & 0xFF) as usize);
+    let byte = ((word >> place) & 0xFF) as usize;
+    place + usize::from(SELECT_U8[((byte_rank << 8) | byte) & 2047])
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum GridMode {
+    #[default]
+    Flat,
+    Blocked,
+    Fenwick,
+}
+
+/// Adaptive 3-tier active-level bitmap:
+/// - `Flat` (`span <= 512`, `<= 8` words = 1 cache line): raw bitset, zero summary writes.
+/// - `Blocked` (`513..=16_384`, `<= 256` words): flat 8-word (512-tick) block
+///   counts (`<= 32` `u16`s = 1 cache line), giving 1-instruction `set` updates
+///   and cache-line-resident `rank`/`select`/`min`/`max`.
+/// - `Fenwick` (`span > 16_384`, up to `2^20`): 2-level non-empty hierarchy for
+///   O(1) `min`/`max` + Fenwick tree with binary lifting over 4-word blocks for
+///   O(log(span/256)) `rank`/`select`/`set`.
 #[derive(Default)]
-struct Summary {
-    nonempty: Vec<u64>,
+struct Grid {
+    words: Vec<u64>,
     blocks: Vec<u16>,
-    super_blocks: Vec<u16>,
+    nonempty1: Vec<u64>,
+    nonempty2: Vec<u64>,
+    /// 1-indexed Fenwick tree of set-bit counts per 4-word (256-bit) block.
+    bit: Vec<u32>,
+    num_words: usize,
+    num_blocks: usize,
+    n1_len: usize,
+    n2_len: usize,
+    bit_top: usize,
+    min: usize,
+    max: usize,
+    extent: usize,
+    mode: GridMode,
 }
 
-impl Summary {
-    fn clear(&mut self, prev_extent: usize) {
-        let prev_w = prev_extent.div_ceil(64);
-        self.blocks[..prev_w.div_ceil(8)].fill(0);
-        let prev_sb = prev_w.div_ceil(64);
-        self.nonempty[..prev_sb].fill(0);
-        self.super_blocks[..prev_sb].fill(0);
+impl Grid {
+    fn reset(&mut self, n: usize) {
+        let num_words = n.div_ceil(64);
+        self.words.clear();
+        // Keep one trailing sentinel zero word so `contains(span)` stays in bounds
+        // when `last == span - 1` produces `start == span`.
+        self.words.resize(num_words + 1, 0);
+
+        if num_words <= 8 {
+            self.mode = GridMode::Flat;
+            self.num_blocks = 0;
+            self.n1_len = 0;
+            self.n2_len = 0;
+            self.bit_top = 0;
+        } else if num_words <= 256 {
+            self.mode = GridMode::Blocked;
+            let num_blocks = num_words.div_ceil(8);
+            self.blocks.clear();
+            self.blocks.resize(num_blocks, 0);
+            self.num_blocks = num_blocks;
+            self.n1_len = 0;
+            self.n2_len = 0;
+            self.bit_top = 0;
+        } else {
+            self.mode = GridMode::Fenwick;
+            let num_blocks = num_words.div_ceil(4);
+            let n1_len = num_words.div_ceil(64);
+            let n2_len = n1_len.div_ceil(64);
+            self.nonempty1.clear();
+            self.nonempty1.resize(n1_len, 0);
+            self.nonempty2.clear();
+            self.nonempty2.resize(n2_len, 0);
+            self.bit.clear();
+            self.bit.resize(num_blocks + 1, 0);
+            self.num_blocks = num_blocks;
+            self.n1_len = n1_len;
+            self.n2_len = n2_len;
+            self.bit_top = 1usize << (usize::BITS - 1 - num_blocks.leading_zeros());
+        }
+
+        self.num_words = num_words;
+        self.min = n;
+        self.max = 0;
+        self.extent = n;
     }
 
-    fn ensure_len(&mut self, new_extent: usize) {
-        let new_w = new_extent.div_ceil(64);
-        let new_b = new_w.div_ceil(8);
-        let new_sb = new_w.div_ceil(64);
-        if self.blocks.len() < new_b {
-            self.blocks.resize(new_b, 0);
-        }
-        if self.nonempty.len() < new_sb {
-            self.nonempty.resize(new_sb, 0);
-            self.super_blocks.resize(new_sb, 0);
+    #[inline]
+    fn bit_add(&mut self, block: usize, delta: u32) {
+        let mut idx = block + 1;
+        let len = self.bit.len();
+        while idx < len {
+            self.bit[idx] = self.bit[idx].wrapping_add(delta);
+            idx += idx.isolate_lowest_one();
         }
     }
 
     #[inline]
-    fn next_set_word(&self, from_word: usize, extent: usize) -> Option<usize> {
-        let mut s = from_word >> 6;
-        let max_s = extent.div_ceil(4096);
-        if s >= max_s {
+    fn bit_sum(&self, mut blocks_prefix: usize) -> usize {
+        let mut sum = 0usize;
+        while blocks_prefix > 0 {
+            sum += self.bit[blocks_prefix] as usize;
+            blocks_prefix &= blocks_prefix - 1;
+        }
+        sum
+    }
+
+    #[inline]
+    fn next_set_word(&self, from_word: usize) -> Option<usize> {
+        let s1 = from_word >> 6;
+        if s1 >= self.n1_len {
             return None;
         }
-        let mut mask = self.nonempty[s] & (u64::MAX << (from_word & 63));
-        while mask == 0 {
-            s += 1;
-            if s >= max_s {
+        let m1 = self.nonempty1[s1] & (u64::MAX << (from_word & 63));
+        if m1 != 0 {
+            return Some((s1 << 6) + m1.trailing_zeros() as usize);
+        }
+        let next_s1 = s1 + 1;
+        let mut s2 = next_s1 >> 6;
+        if s2 >= self.n2_len {
+            return None;
+        }
+        let mut m2 = self.nonempty2[s2] & (u64::MAX << (next_s1 & 63));
+        while m2 == 0 {
+            s2 += 1;
+            if s2 >= self.n2_len {
                 return None;
             }
-            mask = self.nonempty[s];
+            m2 = self.nonempty2[s2];
         }
-        Some((s << 6) + mask.trailing_zeros() as usize)
+        let found_s1 = (s2 << 6) + m2.trailing_zeros() as usize;
+        Some((found_s1 << 6) + self.nonempty1[found_s1].trailing_zeros() as usize)
     }
 
     #[inline]
     fn prev_set_word(&self, from_word: usize) -> usize {
-        let mut s = from_word >> 6;
-        let mut mask = self.nonempty[s] & (u64::MAX >> (63 - (from_word & 63)));
-        while mask == 0 {
-            s -= 1;
-            mask = self.nonempty[s];
+        let s1 = from_word >> 6;
+        let m1 = self.nonempty1[s1] & (u64::MAX >> (63 - (from_word & 63)));
+        if m1 != 0 {
+            return (s1 << 6) + 63 - m1.leading_zeros() as usize;
         }
-        (s << 6) + 63 - mask.leading_zeros() as usize
-    }
-}
-
-#[derive(Default)]
-struct Grid {
-    words: Vec<u64>,
-    summary: Option<Box<Summary>>,
-    min: usize,
-    max: usize,
-    extent: usize,
-    wide: bool,
-}
-
-impl Grid {
-    fn reset(&mut self, n: usize, wide: bool) {
-        if self.wide
-            && let Some(s) = &mut self.summary
-        {
-            s.clear(self.extent);
+        let prev_s1 = s1 - 1;
+        let mut s2 = prev_s1 >> 6;
+        let mut m2 = self.nonempty2[s2] & (u64::MAX >> (63 - (prev_s1 & 63)));
+        while m2 == 0 {
+            s2 -= 1;
+            m2 = self.nonempty2[s2];
         }
-        if wide {
-            let s = self.summary.get_or_insert_default();
-            s.ensure_len(n);
-        }
-        self.words.clear();
-        // Keep one trailing sentinel zero word so `contains(span)` stays in bounds
-        // when `last == span - 1` produces `start == span`.
-        self.words.resize(n.div_ceil(64) + 1, 0);
-        self.min = n;
-        self.max = 0;
-        self.extent = n;
-        self.wide = wide;
+        let found_s1 = (s2 << 6) + 63 - m2.leading_zeros() as usize;
+        (found_s1 << 6) + 63 - self.nonempty1[found_s1].leading_zeros() as usize
     }
 
     #[inline]
     fn set(&mut self, i: usize, present: bool) {
         let wi = i >> 6;
-        let word = &mut self.words[wi];
         let b = 1u64 << (i & 63);
-        let wide = self.wide;
+        let old = self.words[wi];
         if present {
-            let old = *word;
             let next = old | b;
-            if wide {
-                if next == old {
-                    return;
+            if next == old {
+                return;
+            }
+            self.words[wi] = next;
+            match self.mode {
+                GridMode::Flat => {}
+                GridMode::Blocked => {
+                    self.blocks[wi >> 3] += 1;
                 }
-                *word = next;
-                if let Some(s) = &mut self.summary {
+                GridMode::Fenwick => {
                     if old == 0 {
-                        s.nonempty[wi >> 6] |= 1u64 << (wi & 63);
+                        let s1 = wi >> 6;
+                        let prev1 = self.nonempty1[s1];
+                        self.nonempty1[s1] = prev1 | (1u64 << (wi & 63));
+                        if prev1 == 0 {
+                            self.nonempty2[s1 >> 6] |= 1u64 << (s1 & 63);
+                        }
                     }
-                    s.blocks[wi >> 3] += 1;
-                    s.super_blocks[wi >> 6] += 1;
+                    self.bit_add(wi >> 2, 1);
                 }
-            } else {
-                *word = next;
             }
             self.min = self.min.min(i);
             self.max = self.max.max(i);
         } else {
-            let old = *word;
             let next = old & !b;
-            if wide {
-                if next == old {
-                    return;
-                }
-                *word = next;
-                if let Some(s) = &mut self.summary {
-                    if next == 0 {
-                        s.nonempty[wi >> 6] &= !(1u64 << (wi & 63));
-                    }
-                    s.blocks[wi >> 3] -= 1;
-                    s.super_blocks[wi >> 6] -= 1;
+            if next == old {
+                return;
+            }
+            self.words[wi] = next;
+            match self.mode {
+                GridMode::Flat => {
                     if self.min == i {
-                        self.min = s.next_set_word(wi, self.extent).map_or(self.extent, |k| {
-                            k * 64 + self.words[k].trailing_zeros() as usize
-                        });
+                        if next != 0 {
+                            self.min = (wi << 6) + next.trailing_zeros() as usize;
+                        } else {
+                            let mut k = wi + 1;
+                            while k < self.num_words && self.words[k] == 0 {
+                                k += 1;
+                            }
+                            self.min = if k < self.num_words {
+                                (k << 6) + self.words[k].trailing_zeros() as usize
+                            } else {
+                                self.extent
+                            };
+                        }
                     }
                     if self.max == i {
                         if self.min == self.extent {
                             self.max = 0;
+                        } else if next != 0 {
+                            self.max = (wi << 6) + 63 - next.leading_zeros() as usize;
                         } else {
-                            let k = s.prev_set_word(wi);
-                            self.max = 64 * k + 63 - self.words[k].leading_zeros() as usize;
+                            let mut k = wi - 1;
+                            while self.words[k] == 0 {
+                                k -= 1;
+                            }
+                            self.max = (k << 6) + 63 - self.words[k].leading_zeros() as usize;
                         }
                     }
-                    return;
                 }
-            }
-            *word = next;
-            if self.min == i {
-                let mut k = wi;
-                while k * 64 < self.extent && self.words[k] == 0 {
-                    k += 1;
-                }
-                self.min = (k * 64 + self.words[k].trailing_zeros() as usize).min(self.extent);
-            }
-            if self.max == i {
-                if self.min == self.extent {
-                    self.max = 0;
-                } else {
-                    let mut k = wi;
-                    while k > 0 && self.words[k] == 0 {
-                        k -= 1;
+                GridMode::Blocked => {
+                    let blk = wi >> 3;
+                    self.blocks[blk] -= 1;
+                    if self.min == i {
+                        if next != 0 {
+                            self.min = (wi << 6) + next.trailing_zeros() as usize;
+                        } else if self.blocks[blk] != 0 {
+                            let mut k = wi + 1;
+                            while self.words[k] == 0 {
+                                k += 1;
+                            }
+                            self.min = (k << 6) + self.words[k].trailing_zeros() as usize;
+                        } else {
+                            let mut nb = blk + 1;
+                            while nb < self.num_blocks && self.blocks[nb] == 0 {
+                                nb += 1;
+                            }
+                            self.min = if nb < self.num_blocks {
+                                let mut k = nb << 3;
+                                while self.words[k] == 0 {
+                                    k += 1;
+                                }
+                                (k << 6) + self.words[k].trailing_zeros() as usize
+                            } else {
+                                self.extent
+                            };
+                        }
                     }
-                    self.max = 64 * k + 63 - self.words[k].leading_zeros() as usize;
+                    if self.max == i {
+                        if self.min == self.extent {
+                            self.max = 0;
+                        } else if next != 0 {
+                            self.max = (wi << 6) + 63 - next.leading_zeros() as usize;
+                        } else if self.blocks[blk] != 0 {
+                            let mut k = wi - 1;
+                            while self.words[k] == 0 {
+                                k -= 1;
+                            }
+                            self.max = (k << 6) + 63 - self.words[k].leading_zeros() as usize;
+                        } else {
+                            let mut pb = blk - 1;
+                            while self.blocks[pb] == 0 {
+                                pb -= 1;
+                            }
+                            let mut k = (pb << 3) + 7;
+                            while self.words[k] == 0 {
+                                k -= 1;
+                            }
+                            self.max = (k << 6) + 63 - self.words[k].leading_zeros() as usize;
+                        }
+                    }
+                }
+                GridMode::Fenwick => {
+                    if next == 0 {
+                        let s1 = wi >> 6;
+                        let next1 = self.nonempty1[s1] & !(1u64 << (wi & 63));
+                        self.nonempty1[s1] = next1;
+                        if next1 == 0 {
+                            self.nonempty2[s1 >> 6] &= !(1u64 << (s1 & 63));
+                        }
+                    }
+                    self.bit_add(wi >> 2, u32::MAX);
+                    if self.min == i {
+                        if next != 0 {
+                            self.min = (wi << 6) + next.trailing_zeros() as usize;
+                        } else {
+                            self.min = self.next_set_word(wi + 1).map_or(self.extent, |k| {
+                                (k << 6) + self.words[k].trailing_zeros() as usize
+                            });
+                        }
+                    }
+                    if self.max == i {
+                        if self.min == self.extent {
+                            self.max = 0;
+                        } else if next != 0 {
+                            self.max = (wi << 6) + 63 - next.leading_zeros() as usize;
+                        } else {
+                            let k = self.prev_set_word(wi - 1);
+                            self.max = (k << 6) + 63 - self.words[k].leading_zeros() as usize;
+                        }
+                    }
                 }
             }
         }
@@ -270,12 +421,12 @@ impl Grid {
         }
         let mut n = word.count_ones() as usize;
         i += 1;
-        if target - i < 16 || !self.wide {
+        if target - i <= 8 || self.mode == GridMode::Flat {
             while i < target {
                 n += self.words[i].count_ones() as usize;
                 i += 1;
             }
-        } else if let Some(s) = &self.summary {
+        } else if self.mode == GridMode::Blocked {
             let first_block_end = (i + 7) & !7;
             while i < first_block_end {
                 n += self.words[i].count_ones() as usize;
@@ -283,25 +434,27 @@ impl Grid {
             }
             let mut b = i >> 3;
             let target_b = target >> 3;
-            if target_b - b >= 8 {
-                let first_sb_end = (b + 7) & !7;
-                while b < first_sb_end {
-                    n += usize::from(s.blocks[b]);
-                    b += 1;
-                }
-                let mut sb = b >> 3;
-                let target_sb = target_b >> 3;
-                while sb < target_sb {
-                    n += usize::from(s.super_blocks[sb]);
-                    sb += 1;
-                }
-                b = sb << 3;
-            }
             while b < target_b {
-                n += usize::from(s.blocks[b]);
+                n += usize::from(self.blocks[b]);
                 b += 1;
             }
-            i = b << 3;
+            i = target_b << 3;
+            while i < target {
+                n += self.words[i].count_ones() as usize;
+                i += 1;
+            }
+        } else {
+            let b_start_next = ((start >> 6) >> 2) + 1;
+            let first_block_end = b_start_next << 2;
+            while i < first_block_end {
+                n += self.words[i].count_ones() as usize;
+                i += 1;
+            }
+            let b_target = target >> 2;
+            if b_target > b_start_next {
+                n += self.bit_sum(b_target) - self.bit_sum(b_start_next);
+            }
+            i = b_target << 2;
             while i < target {
                 n += self.words[i].count_ones() as usize;
                 i += 1;
@@ -311,25 +464,9 @@ impl Grid {
     }
 
     #[inline]
-    fn select_in_block(&self, b: usize, mut n: usize) -> Result<usize> {
-        let mut i = b << 3;
-        let end = (i + 8).min(self.extent.div_ceil(64));
-        while i < end {
-            let word = self.words[i];
-            let one = word.count_ones() as usize;
-            if n < one {
-                return Ok((i << 6) + select_in_word(word, n));
-            }
-            n -= one;
-            i += 1;
-        }
-        Err(Error::corrupt("price rank exceeds active grid"))
-    }
-
-    #[inline]
     fn select(&self, start: usize, mut n: usize) -> Result<usize> {
         let mut i = start >> 6;
-        let limit = self.extent.div_ceil(64);
+        let limit = self.num_words;
         if i >= limit {
             return Err(Error::corrupt("price rank exceeds active grid"));
         }
@@ -343,69 +480,105 @@ impl Grid {
         }
         n -= one;
         i += 1;
-        if !self.wide {
-            while i < limit {
-                let word = self.words[i];
-                let one = word.count_ones() as usize;
-                if n < one {
-                    return Ok((i << 6) + select_in_word(word, n));
-                }
-                n -= one;
-                i += 1;
-            }
-            return Err(Error::corrupt("price rank exceeds active grid"));
-        }
-        let first_block_end = ((i + 7) & !7).min(limit);
-        while i < first_block_end {
-            let word = self.words[i];
-            let one = word.count_ones() as usize;
-            if n < one {
-                return Ok((i << 6) + select_in_word(word, n));
-            }
-            n -= one;
-            i += 1;
-        }
-        if i >= limit {
-            return Err(Error::corrupt("price rank exceeds active grid"));
-        }
-        let Some(s) = &self.summary else {
-            return Err(Error::corrupt("price rank exceeds active grid"));
-        };
-        let mut b = i >> 3;
-        let block_limit = limit.div_ceil(8);
-        let first_sb_end = ((b + 7) & !7).min(block_limit);
-        while b < first_sb_end {
-            let cnt = usize::from(s.blocks[b]);
-            if n < cnt {
-                return self.select_in_block(b, n);
-            }
-            n -= cnt;
-            b += 1;
-        }
-        if b >= block_limit {
-            return Err(Error::corrupt("price rank exceeds active grid"));
-        }
-        let mut sb = b >> 3;
-        let sb_limit = block_limit.div_ceil(8);
-        while sb < sb_limit {
-            let cnt = usize::from(s.super_blocks[sb]);
-            if n < cnt {
-                let mut block = sb << 3;
-                let end_b = (block + 8).min(block_limit);
-                while block < end_b {
-                    let bcnt = usize::from(s.blocks[block]);
-                    if n < bcnt {
-                        return self.select_in_block(block, n);
+
+        match self.mode {
+            GridMode::Flat => {
+                while i < limit {
+                    let word = self.words[i];
+                    let one = word.count_ones() as usize;
+                    if n < one {
+                        return Ok((i << 6) + select_in_word(word, n));
                     }
-                    n -= bcnt;
-                    block += 1;
+                    n -= one;
+                    i += 1;
                 }
-                return Err(Error::corrupt("price rank exceeds active grid"));
+                Err(Error::corrupt("price rank exceeds active grid"))
             }
-            n -= cnt;
-            sb += 1;
+            GridMode::Blocked => {
+                let first_block_end = ((i + 7) & !7).min(limit);
+                while i < first_block_end {
+                    let word = self.words[i];
+                    let one = word.count_ones() as usize;
+                    if n < one {
+                        return Ok((i << 6) + select_in_word(word, n));
+                    }
+                    n -= one;
+                    i += 1;
+                }
+                if i >= limit {
+                    return Err(Error::corrupt("price rank exceeds active grid"));
+                }
+                let mut b = i >> 3;
+                while b < self.num_blocks {
+                    let cnt = usize::from(self.blocks[b]);
+                    if n < cnt {
+                        let mut w = b << 3;
+                        let end = (w + 8).min(limit);
+                        while w < end {
+                            let word = self.words[w];
+                            let one = word.count_ones() as usize;
+                            if n < one {
+                                return Ok((w << 6) + select_in_word(word, n));
+                            }
+                            n -= one;
+                            w += 1;
+                        }
+                        return Err(Error::corrupt("price rank exceeds active grid"));
+                    }
+                    n -= cnt;
+                    b += 1;
+                }
+                Err(Error::corrupt("price rank exceeds active grid"))
+            }
+            GridMode::Fenwick => {
+                let next_block = (((start >> 6) + 2) >> 2) + 1;
+                let scan_end = (next_block << 2).min(limit);
+                while i < scan_end {
+                    let word = self.words[i];
+                    let one = word.count_ones() as usize;
+                    if n < one {
+                        return Ok((i << 6) + select_in_word(word, n));
+                    }
+                    n -= one;
+                    i += 1;
+                }
+                if i >= limit {
+                    return Err(Error::corrupt("price rank exceeds active grid"));
+                }
+                // Fenwick binary lifting over 4-word blocks (O(log(span/256))).
+                let target = self.bit_sum(next_block) + n;
+                let mut pos = 0usize;
+                let mut rem = target;
+                let mut step = self.bit_top;
+                let bit_len = self.bit.len();
+                while step > 0 {
+                    let next = pos + step;
+                    if next < bit_len {
+                        let v = self.bit[next] as usize;
+                        if v <= rem {
+                            rem -= v;
+                            pos = next;
+                        }
+                    }
+                    step >>= 1;
+                }
+                if pos >= self.num_blocks {
+                    return Err(Error::corrupt("price rank exceeds active grid"));
+                }
+                let mut w = pos << 2;
+                let end = (w + 4).min(limit);
+                while w < end {
+                    let word = self.words[w];
+                    let one = word.count_ones() as usize;
+                    if rem < one {
+                        return Ok((w << 6) + select_in_word(word, rem));
+                    }
+                    rem -= one;
+                    w += 1;
+                }
+                Err(Error::corrupt("price rank exceeds active grid"))
+            }
         }
-        Err(Error::corrupt("price rank exceeds active grid"))
     }
 }
 
@@ -534,6 +707,7 @@ impl Dictionary {
         let bins = &mut state.dict_bins;
         let mut max_seen = 0usize;
         let mut pos = 0usize;
+
         if span <= DENSE_DICT_LAST {
             state.dict_last.clear();
             state.dict_last.resize(2 * span, 0);
@@ -561,7 +735,6 @@ impl Dictionary {
                 }
             }
         } else {
-            // Clear any leftover sparse level slots from an earlier transfer.
             for k in state.touched.drain(..) {
                 state.slot[k as usize] = u32::MAX;
             }
@@ -633,6 +806,7 @@ impl Dictionary {
             }
             DictIndex::U32(idx)
         };
+
         Self { symbols, index }
     }
 
@@ -778,9 +952,11 @@ pub(crate) struct State {
 }
 
 impl State {
-    fn reset(&mut self, span: usize, dense: bool, indexed: bool) {
-        for grid in &mut self.grids {
-            grid.reset(span, !dense);
+    fn reset(&mut self, span: usize, dense: bool, indexed: bool, need_grids: bool) {
+        if need_grids {
+            for grid in &mut self.grids {
+                grid.reset(span);
+            }
         }
         self.history = [History::default(), History::default()];
         if dense {
@@ -870,7 +1046,10 @@ pub(crate) fn transfer<C: Stream, S: RowSink>(
 ) -> Result<()> {
     debug_assert!(!C::WRITE || (in_ps.len() == rows && in_qs.len() == rows));
     let dense = use_dense(span, rows);
-    state.reset(span, dense, C::WRITE);
+    state.reset(span, dense, C::WRITE, !C::OPTIMIZE);
+    if C::TRAIN_ONLY {
+        io.prepare_price_plan(rows);
+    }
     if dense {
         let mut levels = DenseLevels(&mut state.dense);
         transfer_with(
@@ -946,37 +1125,42 @@ fn transfer_with<C: Stream, L: LevelAccess, S: RowSink>(
                 } else {
                     3
                 };
-                let start = if first {
-                    if grid.min == span {
-                        hist.first
-                    } else {
-                        grid.min
-                    }
+                let (code, idx, price, depth) = if C::OPTIMIZE {
+                    let plan = io.price_plan(pos);
+                    let raw_code = u64::from(plan & ((1u32 << 23) - 1));
+                    let active = (plan >> 23) & 1;
+                    let same_first = (plan >> 24) & 1;
+                    let price_depth = (plan >> 25) & 3;
+                    let depth = (plan >> 27) & 3;
+                    let ctx = Ctx(
+                        place + 4 * active,
+                        density + 16 * hist.tag,
+                        hist.gap + 128 * same_first + 256 * price_depth,
+                    );
+                    let code = io.price_code(ctx, raw_code)?;
+                    (code, 0usize, in_ps[pos] as usize, depth)
                 } else {
-                    last + 1
-                };
-                let slot_in = if !C::WRITE {
-                    0
-                } else if side == 0 {
-                    span - 1 - in_ps[pos] as usize
-                } else {
-                    in_ps[pos] as usize
-                };
-                let (code, idx) = if C::TRAIN_ONLY {
-                    let code = if slot_in > start + 16 && grid.max.abs_diff(slot_in) <= 3 {
-                        5 + 4 * zig(slot_in as i64 - grid.max as i64)
-                    } else if slot_in >= start && grid.contains(slot_in) {
-                        2 * grid.rank(start, slot_in) as u64
-                    } else if first && slot_in == hist.first {
-                        1
+                    let start = if first {
+                        if grid.min == span {
+                            hist.first
+                        } else {
+                            grid.min
+                        }
                     } else {
-                        3 + 2 * zig(slot_in as i64 - start as i64) + 28 * u64::from(slot_in < start)
+                        last + 1
                     };
-                    (code, slot_in)
-                } else {
+                    let slot_in = if !C::WRITE {
+                        0
+                    } else if side == 0 {
+                        span - 1 - in_ps[pos] as usize
+                    } else {
+                        in_ps[pos] as usize
+                    };
                     let active = grid.contains(start);
-                    let code = if C::WRITE {
-                        if slot_in > start + 16 && grid.max.abs_diff(slot_in) <= 3 {
+                    let same_first = first && hist.first == start;
+                    let price_depth = grid.depth(if first { hist.first } else { start });
+                    let (code, idx) = if C::TRAIN_ONLY {
+                        let code = if slot_in > start + 16 && grid.max.abs_diff(slot_in) <= 3 {
                             5 + 4 * zig(slot_in as i64 - grid.max as i64)
                         } else if slot_in >= start && grid.contains(slot_in) {
                             2 * grid.rank(start, slot_in) as u64
@@ -985,44 +1169,71 @@ fn transfer_with<C: Stream, L: LevelAccess, S: RowSink>(
                         } else {
                             3 + 2 * zig(slot_in as i64 - start as i64)
                                 + 28 * u64::from(slot_in < start)
-                        }
+                        };
+                        (code, slot_in)
+                    } else if C::WRITE {
+                        let raw_code = if slot_in > start + 16 && grid.max.abs_diff(slot_in) <= 3 {
+                            5 + 4 * zig(slot_in as i64 - grid.max as i64)
+                        } else if slot_in >= start && grid.contains(slot_in) {
+                            2 * grid.rank(start, slot_in) as u64
+                        } else if first && slot_in == hist.first {
+                            1
+                        } else {
+                            3 + 2 * zig(slot_in as i64 - start as i64)
+                                + 28 * u64::from(slot_in < start)
+                        };
+                        let ctx = Ctx(
+                            place + 4 * u32::from(active),
+                            density + 16 * hist.tag,
+                            hist.gap + 128 * u32::from(same_first) + 256 * price_depth,
+                        );
+                        let code = io.price_code(ctx, raw_code)?;
+                        (code, slot_in)
                     } else {
-                        0
+                        let ctx = Ctx(
+                            place + 4 * u32::from(active),
+                            density + 16 * hist.tag,
+                            hist.gap + 128 * u32::from(same_first) + 256 * price_depth,
+                        );
+                        let code = io.price_code(ctx, 0)?;
+                        let idx = if code & 1 == 0 {
+                            grid.select(start, (code / 2) as usize)?
+                        } else if code == 1 {
+                            hist.first
+                        } else if code % 4 == 1 && code <= 29 {
+                            grid.max
+                                .checked_add_signed(inv((code - 5) / 4) as isize)
+                                .ok_or_else(|| Error::corrupt("price edge offset out of bounds"))?
+                        } else {
+                            let adjusted = code - 28 * u64::from(code % 4 == 1);
+                            start
+                                .checked_add_signed(inv((adjusted - 3) / 2) as isize)
+                                .ok_or_else(|| Error::corrupt("price step offset out of bounds"))?
+                        };
+                        (code, idx)
                     };
-                    let ctx = Ctx(
-                        place + 4 * u32::from(active),
-                        density + 16 * hist.tag,
-                        hist.gap
-                            + 128 * u32::from(first && hist.first == start)
-                            + 256 * grid.depth(if first { hist.first } else { start }),
-                    );
-                    let code = io.price_code(ctx, code)?;
-                    let idx = if C::WRITE {
-                        slot_in
-                    } else if code & 1 == 0 {
-                        grid.select(start, (code / 2) as usize)?
-                    } else if code == 1 {
-                        hist.first
-                    } else if code % 4 == 1 && code <= 29 {
-                        grid.max
-                            .checked_add_signed(inv((code - 5) / 4) as isize)
-                            .ok_or_else(|| Error::corrupt("price edge offset out of bounds"))?
-                    } else {
-                        let adjusted = code - 28 * u64::from(code % 4 == 1);
-                        start
-                            .checked_add_signed(inv((adjusted - 3) / 2) as isize)
-                            .ok_or_else(|| Error::corrupt("price step offset out of bounds"))?
-                    };
-                    (code, idx)
+                    if idx >= span {
+                        return Err(Error::corrupt("decoded price index exceeds grid span"));
+                    }
+                    let price = if side == 0 { span - 1 - idx } else { idx };
+                    if first {
+                        hist.first = idx;
+                    }
+                    last = idx;
+                    let depth = grid.depth(idx);
+                    if C::TRAIN_ONLY {
+                        debug_assert!(code < (1u64 << 23));
+                        io.record_price_plan(
+                            pos,
+                            (code as u32)
+                                | (u32::from(active) << 23)
+                                | (u32::from(same_first) << 24)
+                                | (price_depth << 25)
+                                | (depth << 27),
+                        );
+                    }
+                    (code, idx, price, depth)
                 };
-                if idx >= span {
-                    return Err(Error::corrupt("decoded price index exceeds grid span"));
-                }
-                let price = if side == 0 { span - 1 - idx } else { idx };
-                if first {
-                    hist.first = idx;
-                }
-                last = idx;
                 let level = levels.get_mut(side * span + price);
                 let width_old = width(level.last);
                 let gap = width(code);
@@ -1031,7 +1242,6 @@ fn transfer_with<C: Stream, L: LevelAccess, S: RowSink>(
                 } else {
                     2 + (width_old / 3).min(6) + 7 * u32::from(level.last < level.older)
                 };
-                let depth = grid.depth(idx);
                 let age = match pos + 1 - level.previous {
                     0..=16 => 0,
                     17..=128 => 1,
@@ -1051,22 +1261,30 @@ fn transfer_with<C: Stream, L: LevelAccess, S: RowSink>(
                 };
                 let (tag, value) = if C::OPTIMIZE {
                     let qty_in = in_qs[pos];
-                    if qty_in == 0 {
+                    let cid = index_command(ctx);
+                    let (tag, value) = if qty_in == 0 {
                         (0, 0)
                     } else if qty_in == level.older {
                         (1, 0)
                     } else if qty_in == level.last {
                         (2, 0)
                     } else {
-                        let cmd = io.cmd_costs(ctx);
+                        let cmd = io.cmd_costs_at(cid);
+                        let a3 = arg_context_base(
+                            u32::from(level.last == 0),
+                            width_old,
+                            place,
+                            gap,
+                            depth,
+                        );
                         let v3 = dict.rank(qty_in);
-                        let mut best = (u32::from(cmd[3]) + io.price(arg_ctx(3), v3), 3u64, v3);
+                        let mut best = (u32::from(cmd[3]) + io.price_at(a3, 0, v3), 3u64, v3);
                         let c5 = u32::from(cmd[5]);
-                        let a5 = arg_ctx(5);
-                        if c5 + io.min_arg_cost(a5) < best.0
+                        let a5 = a3 + 2 * ARG_TAG_STRIDE;
+                        if c5 + io.min_arg_cost_at(a5) < best.0
                             && let Some(lot_age) = lots.age(qty_in)
                         {
-                            let cost = c5 + io.price(a5, lot_age);
+                            let cost = c5 + io.price_at(a5, 0, lot_age);
                             if cost < best.0 {
                                 best = (cost, 5, lot_age);
                             }
@@ -1075,52 +1293,63 @@ fn transfer_with<C: Stream, L: LevelAccess, S: RowSink>(
                             let change = level.last.abs_diff(qty_in);
                             let sign = u64::from(qty_in < level.last);
                             let c4 = u32::from(cmd[4]);
-                            let a4 = arg_ctx(4);
-                            if c4 + io.min_arg_cost(a4) < best.0 {
+                            let a4 = a3 + ARG_TAG_STRIDE;
+                            if c4 + io.min_arg_cost_at(a4) < best.0 {
                                 let v4 = 2 * dict.rank(change) + sign;
-                                let cost = c4 + io.price(a4, v4);
+                                let cost = c4 + io.price_at(a4, 1, v4);
                                 if cost < best.0 {
                                     best = (cost, 4, v4);
                                 }
                             }
                             let c6 = u32::from(cmd[6]);
-                            let a6 = arg_ctx(6);
-                            if c6 + io.min_arg_cost(a6) < best.0
+                            let a6 = a3 + 3 * ARG_TAG_STRIDE;
+                            if c6 + io.min_arg_cost_at(a6) < best.0
                                 && let Some(lot_age) = lots.age(change)
                             {
                                 let v6 = 2 * lot_age + sign;
-                                let cost = c6 + io.price(a6, v6);
+                                let cost = c6 + io.price_at(a6, 1, v6);
                                 if cost < best.0 {
                                     best = (cost, 6, v6);
                                 }
                             }
                             let c7 = u32::from(cmd[7]);
-                            let a7 = arg_ctx(7);
-                            if c7 + io.min_arg_cost(a7) < best.0 {
+                            let a7 = a3 + 4 * ARG_TAG_STRIDE;
+                            if c7 + io.min_arg_cost_at(a7) < best.0 {
                                 let delta_signed = qty_in as i64 - level.last as i64;
                                 if let Some(slot_k) =
-                                    level.recent.iter().position(|&item| item == delta_signed)
+                                    level.recent.iter().position(|&x| x == delta_signed)
                                 {
-                                    let cost = c7 + io.price(a7, slot_k as u64);
+                                    let cost = c7 + io.price_at(a7, 0, slot_k as u64);
                                     if cost < best.0 {
                                         best = (cost, 7, slot_k as u64);
                                     }
                                 }
                             }
                         }
+                        io.command_at(cid, best.1)?;
+                        let aid = a3 + (best.1 as usize - 3) * ARG_TAG_STRIDE;
+                        let b = u32::from(best.1 == 4 || best.1 == 6);
+                        io.argument_at(aid, b, best.2)?;
                         (best.1, best.2)
+                    };
+                    if tag < 3 {
+                        io.command_at(cid, tag)?;
                     }
-                } else if C::WRITE {
-                    choice(level, dict, lots, in_qs[pos])
+                    (tag, value)
                 } else {
-                    (0, 0)
-                };
-                let tag = io.command(ctx, tag)?;
-                let value = if tag >= 3 {
-                    let ctx = arg_ctx(tag);
-                    io.argument(ctx, value)?
-                } else {
-                    0
+                    let (tag, value) = if C::WRITE {
+                        choice(level, dict, lots, in_qs[pos])
+                    } else {
+                        (0, 0)
+                    };
+                    let tag = io.command(ctx, tag)?;
+                    let value = if tag >= 3 {
+                        let ctx = arg_ctx(tag);
+                        io.argument(ctx, value)?
+                    } else {
+                        0
+                    };
+                    (tag, value)
                 };
                 let qty_out = if C::WRITE {
                     in_qs[pos]
@@ -1165,7 +1394,7 @@ fn transfer_with<C: Stream, L: LevelAccess, S: RowSink>(
                         lots.observe(qty_out, C::WRITE);
                     }
                     lots.observe(change, C::WRITE);
-                    if qty_out == 0 || level.last == 0 {
+                    if !C::OPTIMIZE && (qty_out == 0 || level.last == 0) {
                         grid.set(idx, qty_out != 0);
                     }
                 }
@@ -1206,12 +1435,12 @@ mod tests {
     #[test]
     fn reused_state_cannot_reference_previous_lots() {
         let mut state = State::default();
-        state.reset(1, true, true);
+        state.reset(1, true, true, true);
         state.lots.observe(42, true);
         assert_eq!(state.lots.get(0).ok(), Some(42));
         assert_eq!(state.lots.age(42), Some(0));
 
-        state.reset(1, true, true);
+        state.reset(1, true, true, true);
         assert!(state.lots.get(0).is_err());
         assert!(state.lots.age(42).is_none());
 
@@ -1221,17 +1450,34 @@ mod tests {
     }
 
     #[test]
-    fn wide_grid_rank_select_min_max_and_word_select_edges() -> Result<()> {
+    fn broadword_select_in_word_is_exact() {
         for n in 0..64 {
             assert_eq!(select_in_word(u64::MAX, n), n);
         }
+        let mut x = 0x1234_5678_9abc_def1_u64;
+        for _ in 0..2000 {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let mut rank = 0usize;
+            for bit in 0..64 {
+                if (x >> bit) & 1 != 0 {
+                    assert_eq!(select_in_word(x, rank), bit);
+                    rank += 1;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wide_grid_rank_select_min_max_and_word_select_edges() -> Result<()> {
         let mut grid = Grid::default();
-        grid.reset(MAX_PRICE_SPAN, true);
+        grid.reset(MAX_PRICE_SPAN);
         let points = [
             0usize,
             1,
             63,
             64,
+            255,
+            256,
             511,
             512,
             4095,
@@ -1245,7 +1491,7 @@ mod tests {
         for &point in &points {
             grid.set(point, true);
         }
-        // Idempotent set must not double-count summary blocks.
+        // Idempotent set must not double-count Fenwick blocks.
         grid.set(0, true);
         grid.set(MAX_PRICE_SPAN - 1, true);
         assert_eq!((grid.min, grid.max), (0, MAX_PRICE_SPAN - 1));
@@ -1255,6 +1501,10 @@ mod tests {
             assert_eq!(grid.select(0, i)?, point);
             assert_eq!(grid.rank(point, point), 0);
             assert_eq!(grid.select(point, 0)?, point);
+            if i + 2 < points.len() {
+                assert_eq!(grid.rank(point, points[i + 2]), 2);
+                assert_eq!(grid.select(point, 2)?, points[i + 2]);
+            }
         }
         assert!(grid.select(0, points.len()).is_err());
         assert!(grid.select(MAX_PRICE_SPAN, 0).is_err());
@@ -1285,11 +1535,87 @@ mod tests {
                 assert_eq!((grid.min, grid.max), (MAX_PRICE_SPAN, 0));
             }
         }
-        grid.reset(64, false);
+        grid.reset(64);
         grid.set(63, true);
         assert_eq!((grid.min, grid.max), (63, 63));
         assert_eq!(grid.select(0, 0)?, 63);
         assert!(grid.select(0, 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn grid_all_three_tiers_match_reference_bitset() -> Result<()> {
+        let mut grid = Grid::default();
+        let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next_u64 = || {
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            rng
+        };
+
+        for span in [64usize, 512, 513, 4096, 16_384, 16_385, 40_000] {
+            grid.reset(span);
+            let mut present = vec![false; span];
+            let mut active = Vec::<usize>::new();
+
+            for step in 0..400usize {
+                let idx = match step % 16 {
+                    0 => 0,
+                    1 => span - 1,
+                    2 => (span / 2).min(span - 1),
+                    _ => (next_u64() as usize) % span,
+                };
+                let set = (next_u64() & 3) != 0;
+                grid.set(idx, set);
+                present[idx] = set;
+
+                active.clear();
+                for (i, &p) in present.iter().enumerate() {
+                    if p {
+                        active.push(i);
+                    }
+                }
+                if let (Some(&lo), Some(&hi)) = (active.first(), active.last()) {
+                    assert_eq!((grid.min, grid.max), (lo, hi), "span={span} step={step}");
+                } else {
+                    assert_eq!((grid.min, grid.max), (span, 0), "span={span} step={step}");
+                }
+                if step % 20 == 0 && !active.is_empty() {
+                    for (r, &pt) in active.iter().enumerate() {
+                        assert_eq!(grid.rank(0, pt), r, "span={span}");
+                        assert_eq!(grid.select(0, r)?, pt, "span={span}");
+                    }
+                    let start = active[active.len() / 3];
+                    let base_rank = active.len() / 3;
+                    for (k, &pt) in active[base_rank..].iter().enumerate() {
+                        assert_eq!(grid.rank(start, pt), k, "span={span}");
+                        assert_eq!(grid.select(start, k)?, pt, "span={span}");
+                    }
+                    assert!(grid.select(0, active.len()).is_err());
+                }
+            }
+
+            // Drain from both ends to exercise min/max scans across empty blocks.
+            let mut rem: Vec<usize> = present
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &p)| p.then_some(i))
+                .collect();
+            let mut from_front = true;
+            while !rem.is_empty() {
+                let idx = if from_front {
+                    rem.remove(0)
+                } else {
+                    rem.pop().unwrap()
+                };
+                from_front = !from_front;
+                grid.set(idx, false);
+                if let (Some(&lo), Some(&hi)) = (rem.first(), rem.last()) {
+                    assert_eq!((grid.min, grid.max), (lo, hi), "drain span={span}");
+                } else {
+                    assert_eq!((grid.min, grid.max), (span, 0), "drain empty span={span}");
+                }
+            }
+        }
         Ok(())
     }
 }

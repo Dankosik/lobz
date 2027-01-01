@@ -149,8 +149,12 @@ freq_len:    u32 LE
 freq_pco:    [u8; freq_len]      (Pcodec standalone u16 rANS tables, Section 4.4)
 tail_bits:   u64 LE              (exact count of raw literal bits)
 tail_bytes:  [u8; ceil(tail_bits / 8)]  (unused high bits of last byte MUST be 0)
-ans_len:     u32 LE              (even, >= 4)
-ans_bytes:   [u8; ans_len]       (12-bit rANS stream, Section 4.5)
+price_ans_len: u32 LE            (even, >= 16)
+price_ans:     [u8; price_ans_len] (4-way interleaved 12-bit rANS stream for price codes, Section 4.5)
+cmd_ans_len:   u32 LE            (even, >= 16)
+cmd_ans:       [u8; cmd_ans_len]   (4-way interleaved 12-bit rANS stream for quantity commands, Section 4.5)
+arg_ans_len:   u32 LE            (even, >= 16)
+arg_ans:       [u8; arg_ans_len]   (4-way interleaved 12-bit rANS stream for quantity arguments, Section 4.5)
 ```
 
 ### Decimal Integrity Bounds
@@ -235,32 +239,66 @@ Any non-negative integer `v < 2^61` is split using `b = protected_bits(ctx)`
 - `0` indicates an inactive context (no further entries for this context).
 - `last` in `1..=255` indicates an active context with alphabet `0..=last`, followed immediately by `last` strictly positive `u16` frequencies `f[0..last]` summing to `< 4096`; the final symbol receives `f[last] = 4096 - sum(f[0..last])`.
 
-### 4.5 12-Bit rANS Stream (`ans_bytes`)
+### 4.5 Three-Stream 4-Way Interleaved 12-Bit Alias-Table rANS (`price_ans`, `cmd_ans`, `arg_ans`)
+
+Symbols are split into three independent rANS streams by family (price codes,
+quantity commands, and quantity arguments), each carrying four interleaved
+state registers (`states[0..4]`) cycling `lane = i & 3` so renormalization and
+multiply latency stay off the critical path on both encode and decode.
 
 - Probability scale: `SCALE = 4096` (`SCALE_BITS = 12`).
 - Lower state bound / sentinel: `RANS_L = 65536` (`1 << 16`).
-- **Encoding** (reverse symbol order, starting from `state = RANS_L`):
+- **Deterministic alias slot bijection (Vose/Walker alias method, `ryg_rans`):**
+  For an active context with alphabet `N` (`2..=256`) and quantized frequencies
+  `freq[0..N]` summing to `4096`:
+  - Let `K = N.next_power_of_two()` (`2..=256`), `shift = 12 - log2(K)` (`4..=11`),
+    and `bucket_size = 1 << shift`.
+  - Initialize `rem[s] = freq[s]` for `s < N` and `rem[s] = 0` for `N <= s < K`.
+  - Push `s = 0..K` onto stack `small` if `rem[s] < bucket_size`, else onto `large`.
+  - While `small` is non-empty, pop `s` from `small` and `l` from `large`:
+    - Bucket `s` holds `divider[s] = rem[s]` primary slots `(s, 0..rem[s])` and
+      `need = bucket_size - rem[s]` alias slots mapped to `alias_sym[s] = l`
+      with `alias_bias[s] = rem[l] - bucket_size` (non-negative since
+      `rem[l] >= bucket_size`), covering cumulative-within-symbol offsets
+      `rem[l] - need .. rem[l]`.
+    - Decrement `rem[l] -= need`; push `l` onto `small` if `rem[l] < bucket_size`,
+      else onto `large`.
+  - Every remaining `l` on `large` has `divider[l] = bucket_size` (pure primary
+    bucket with offsets `0..bucket_size`).
+  - Let `slot(sym, r)` be the unique 12-bit slot `((b << shift) | pos)` assigned
+    to `(sym, r)` for `0 <= r < freq[sym]`.
+- **Encoding** (4-way interleaved lanes `states[0..4]`, reverse symbol order per stream, starting from `states = [RANS_L; 4]`):
+  For symbol `i` from `N - 1` down to `0`, let `lane = i & 3` and `state = states[lane]`:
   ```
   if state >= (freq << 20):
       emit_u16_le(state & 0xFFFF)
       state >>= 16
-  state = ((state / freq) << 12) + cdf + (state % freq)
+  states[lane] = ((state / freq) << 12) + slot(sym, state % freq)
   ```
-  After the last encoded symbol, append `state` as `u32 LE` (4 bytes).
-- **Decoding** (forward symbol order):
-  - Read initial `state` from the final 4 bytes (`u32 LE`); MUST be `>= RANS_L`.
+  After encoding symbol `0`, append `states[0], states[1], states[2], states[3]` as four `u32 LE` values (16 bytes).
+- **Decoding** (forward symbol order per stream, cycling `lane = i & 3`):
+  - Read initial `states[0..4]` from the final 16 bytes (`4 × u32 LE`); every lane MUST be `>= RANS_L`.
   - Cursor points to the preceding bytes (consumed backwards 2 bytes at a time).
-  - For each symbol:
+  - For symbol `i`, let `lane = i & 3` and `state = states[lane]`:
     ```
-    slot = state & 0xFFF
-    find unique s with cdf[s] <= slot < cdf[s] + freq[s]
-    state = freq[s] * (state >> 12) + (slot - cdf[s])
+    slot   = state & 0xFFF
+    bucket = slot >> shift
+    pos    = slot & ((1 << shift) - 1)
+    if pos < divider[bucket]:
+        s   = bucket
+        f   = freq[bucket]
+        rem = pos
+    else:
+        s   = alias_sym[bucket]
+        f   = freq[s]
+        rem = pos + alias_bias[bucket]
+    state = f * (state >> 12) + rem
     if state < RANS_L:
         word = pop_back_u16_le()
         state = (state << 16) | word
-        assert state >= RANS_L
+    states[lane] = state
     ```
-  - At end-of-stream, cursor MUST be `0` and `state` MUST equal `RANS_L`.
+  - At end-of-stream, cursor MUST be `0` and all four lanes MUST equal `RANS_L` for all three streams.
 
 ---
 

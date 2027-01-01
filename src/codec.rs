@@ -9,6 +9,7 @@ use crate::{
     levels::{self, MAX_QTY},
     meta, model,
 };
+use fearless_simd::{Level, Simd, dispatch, prelude::*};
 use pco::{
     data_types::Number,
     standalone::{DecompressorItem, FileDecompressor},
@@ -287,22 +288,116 @@ pub(crate) struct RawInput<'a, B, S> {
     pub(crate) qty: &'a [f64],
 }
 
-fn decimal_scale(items: &[f64]) -> Result<u8> {
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn scale_and_validate_simd<S: Simd>(simd: S, items: &[f64], factor: f64, out: &mut [u64]) -> bool {
+    let vf = S::f64s::splat(simd, factor);
+    let vlimit = S::f64s::splat(simd, 1e17);
+    let all_mask = (1u64 << S::f64s::LEN) - 1;
+    let n = S::f64s::LEN;
+    let mut in_chunks = items.chunks_exact(n);
+    let mut out_chunks = out.chunks_exact_mut(n);
+    let mut tmp = [0.0f64; 8];
+    for (ic, oc) in (&mut in_chunks).zip(&mut out_chunks) {
+        let x = S::f64s::from_slice(simd, ic);
+        let scaled = x * vf;
+        let rounded = scaled.round();
+        let ok = x.is_finite()
+            & !x.is_sign_negative()
+            & scaled.simd_lt(vlimit)
+            & (rounded / vf).to_bits().simd_eq(x.to_bits());
+        if ok.to_bitmask() != all_mask {
+            return false;
+        }
+        rounded.store_slice(&mut tmp[..n]);
+        for (dst, &val) in oc.iter_mut().zip(&tmp[..n]) {
+            *dst = val as u64;
+        }
+    }
+    for (dst, &x) in out_chunks
+        .into_remainder()
+        .iter_mut()
+        .zip(in_chunks.remainder())
+    {
+        let scaled = x * factor;
+        let rounded = scaled.round();
+        if !(x.is_finite()
+            && !x.is_sign_negative()
+            && scaled < 1e17
+            && (rounded / factor).to_bits() == x.to_bits())
+        {
+            return false;
+        }
+        *dst = rounded as u64;
+    }
+    true
+}
+
+fn scale_decimals_into(level: Level, items: &[f64], out: &mut Vec<u64>) -> Result<u8> {
+    out.resize(items.len(), 0);
     (0u8..=9)
         .find(|&places| {
-            let factor = f64::from(10u32.pow(u32::from(places)));
-            items.iter().all(|&x| {
-                x.is_finite()
-                    && !x.is_sign_negative()
-                    && x * factor < 1e17
-                    && ((x * factor).round() / factor).to_bits() == x.to_bits()
-            })
+            let factor = pow10_f64(places);
+            dispatch!(level, simd => scale_and_validate_simd(simd, items, factor, out))
         })
         .ok_or_else(|| {
             Error::invalid_input(
                 "prices/quantities must be finite, non-negative (no -0.0), and fit an exact 0..=9 decimal scale below 1e17",
             )
         })
+}
+
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn decode_prices_simd<S: Simd>(
+    simd: S,
+    idxs: &[u32],
+    lo: u64,
+    step: u64,
+    pf: f64,
+    out: &mut [f64],
+) {
+    let vpf = S::f64s::splat(simd, pf);
+    let n = S::f64s::LEN;
+    let mut in_chunks = idxs.chunks_exact(n);
+    let mut out_chunks = out.chunks_exact_mut(n);
+    let mut tmp = [0.0f64; 8];
+    for (ic, oc) in (&mut in_chunks).zip(&mut out_chunks) {
+        for (dst, &idx) in tmp[..n].iter_mut().zip(ic) {
+            *dst = (lo + step * u64::from(idx)) as f64;
+        }
+        (S::f64s::from_slice(simd, &tmp[..n]) / vpf).store_slice(oc);
+    }
+    for (dst, &idx) in out_chunks
+        .into_remainder()
+        .iter_mut()
+        .zip(in_chunks.remainder())
+    {
+        *dst = (lo + step * u64::from(idx)) as f64 / pf;
+    }
+}
+
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn decode_qtys_simd<S: Simd>(simd: S, qtys: &[u64], qf: f64, out: &mut [f64]) {
+    let vqf = S::f64s::splat(simd, qf);
+    let n = S::f64s::LEN;
+    let mut in_chunks = qtys.chunks_exact(n);
+    let mut out_chunks = out.chunks_exact_mut(n);
+    let mut tmp = [0.0f64; 8];
+    for (ic, oc) in (&mut in_chunks).zip(&mut out_chunks) {
+        for (dst, &q) in tmp[..n].iter_mut().zip(ic) {
+            *dst = q as f64;
+        }
+        (S::f64s::from_slice(simd, &tmp[..n]) / vqf).store_slice(oc);
+    }
+    for (dst, &q) in out_chunks
+        .into_remainder()
+        .iter_mut()
+        .zip(in_chunks.remainder())
+    {
+        *dst = q as f64 / qf;
+    }
 }
 
 pub(crate) fn gcd(mut a: u64, mut b: u64) -> u64 {
@@ -317,33 +412,46 @@ where
     B: Fn(usize) -> bool,
     S: Fn(usize) -> bool,
 {
-    let key = |i: usize| {
-        (
-            c.ts[i] as u64,
-            c.cts[i] as u64,
-            c.u.map_or(0, |col| col[i] as u64),
-            c.seq.map_or(0, |col| col[i] as u64),
-            u8::from(c.snap.as_ref().is_some_and(|f| f(i))),
-        )
-    };
+    let n = c.ts.len();
     let mut frames = Vec::new();
     let mut i = 0;
-    while i < c.ts.len() {
+    while i < n {
         let start = i;
-        let time = key(i);
-        while i < c.ts.len() && (c.is_bid)(i) && key(i) == time {
+        let ts0 = c.ts[i];
+        let cts0 = c.cts[i];
+        let u0 = c.u.map_or(0, |col| col[i]);
+        let seq0 = c.seq.map_or(0, |col| col[i]);
+        let snap0 = c.snap.as_ref().is_some_and(|f| f(i));
+        let same = |idx: usize| {
+            c.ts[idx] == ts0
+                && c.cts[idx] == cts0
+                && c.u.is_none_or(|col| col[idx] == u0)
+                && c.seq.is_none_or(|col| col[idx] == seq0)
+                && c.snap.as_ref().is_none_or(|f| f(idx) == snap0)
+        };
+        let split = if (c.is_bid)(start) {
             i += 1;
-        }
-        let split = i;
-        while i < c.ts.len() && !(c.is_bid)(i) && key(i) == time {
+            while i < n && same(i) && (c.is_bid)(i) {
+                i += 1;
+            }
+            let sp = i;
+            while i < n && same(i) && !(c.is_bid)(i) {
+                i += 1;
+            }
+            sp
+        } else {
             i += 1;
-        }
+            while i < n && same(i) && !(c.is_bid)(i) {
+                i += 1;
+            }
+            start
+        };
         frames.push(Frame {
-            ts: time.0,
-            cts: time.1,
-            u: time.2,
-            seq: time.3,
-            snap: time.4,
+            ts: ts0 as u64,
+            cts: cts0 as u64,
+            u: u0 as u64,
+            seq: seq0 as u64,
+            snap: u8::from(snap0),
             bids: (split - start) as u32,
             asks: (i - split) as u32,
         });
@@ -600,16 +708,15 @@ impl Scratch {
             ));
         }
         let (price, qty) = (input.price, input.qty);
-        let p_scale = decimal_scale(price)?;
-        let q_scale = decimal_scale(qty)?;
-        let pf = f64::from(10u32.pow(u32::from(p_scale)));
-        let qf = f64::from(10u32.pow(u32::from(q_scale)));
-        let price_int = |val: f64| (val * pf).round() as u64;
+        let simd_level = Level::new();
+        // Reuse `self.quantities` temporarily to hold scaled integer prices so
+        // price validation, GCD span discovery, and index conversion avoid
+        // repeating f64 scaling passes without extra scratch memory.
+        let p_scale = scale_decimals_into(simd_level, price, &mut self.quantities)?;
 
-        let anchor = price_int(price[0]);
+        let anchor = self.quantities[0];
         let (mut lo, mut hi, mut step) = (anchor, anchor, 0u64);
-        for &val in &price[1..] {
-            let scaled = price_int(val);
+        for &scaled in &self.quantities[1..] {
             lo = lo.min(scaled);
             hi = hi.max(scaled);
             if step != 1 {
@@ -631,9 +738,9 @@ impl Scratch {
         self.prices.clear();
         if step == 1 {
             self.prices
-                .extend(price.iter().map(|&val| (price_int(val) - lo) as u32));
+                .extend(self.quantities.iter().map(|&scaled| (scaled - lo) as u32));
         } else {
-            // Every (price_int(val) - lo) is an exact multiple of `step` and its
+            // Every (scaled - lo) is an exact multiple of `step` and its
             // quotient is < MAX_PRICE_SPAN = 2^20 < 2^32, so multiplying by the
             // 32-bit 2-adic inverse of the odd factor recovers the exact index
             // without hardware division.
@@ -645,14 +752,12 @@ impl Scratch {
             }
             debug_assert_eq!(odd.wrapping_mul(inv), 1);
             self.prices.extend(
-                price
+                self.quantities
                     .iter()
-                    .map(|&val| (((price_int(val) - lo) >> tz) as u32).wrapping_mul(inv)),
+                    .map(|&scaled| (((scaled - lo) >> tz) as u32).wrapping_mul(inv)),
             );
         }
-        self.quantities.clear();
-        self.quantities
-            .extend(qty.iter().map(|&val| (val * qf).round() as u64));
+        let q_scale = scale_decimals_into(simd_level, qty, &mut self.quantities)?;
 
         let frames = build_frames(input);
         let timing = meta::pack(&frames)?;
@@ -764,22 +869,47 @@ impl Scratch {
 
         let pf = pow10_f64(header.p_scale);
         let qf = pow10_f64(header.q_scale);
-        let mut ts = Vec::with_capacity(rows);
-        let mut cts = Vec::with_capacity(rows);
-        let mut update_ids = Vec::with_capacity(rows);
-        let mut seq = Vec::with_capacity(rows);
-        let mut is_snapshot = Vec::with_capacity(rows);
-        let mut is_bid = Vec::with_capacity(rows);
+        let level = Level::new();
+        let mut ts = vec![0i64; rows];
+        let mut cts = vec![0i64; rows];
+        let mut update_ids = vec![0i64; rows];
+        let mut seq = vec![0i64; rows];
+        let mut is_snapshot = vec![false; rows];
+        let mut is_bid = vec![false; rows];
+        let mut pos = 0usize;
         for frame in frames {
-            let count = frame.bids as usize + frame.asks as usize;
-            let end = ts.len() + count;
-            ts.resize(end, frame.ts as i64);
-            cts.resize(end, frame.cts as i64);
-            update_ids.resize(end, frame.u as i64);
-            seq.resize(end, frame.seq as i64);
-            is_snapshot.resize(end, frame.snap != 0);
-            is_bid.resize(is_bid.len() + frame.bids as usize, true);
-            is_bid.resize(is_bid.len() + frame.asks as usize, false);
+            let bids = frame.bids as usize;
+            let count = bids + frame.asks as usize;
+            let end = pos + count;
+            ts[pos..end].fill(frame.ts as i64);
+            cts[pos..end].fill(frame.cts as i64);
+            update_ids[pos..end].fill(frame.u as i64);
+            seq[pos..end].fill(frame.seq as i64);
+            if frame.snap != 0 {
+                is_snapshot[pos..end].fill(true);
+            }
+            if bids > 0 {
+                is_bid[pos..pos + bids].fill(true);
+            }
+            pos = end;
+        }
+
+        let mut price_out = vec![0.0f64; rows];
+        if header.p_scale == 0 {
+            for (dst, &idx) in price_out.iter_mut().zip(&self.prices) {
+                *dst = (header.price_lo + header.price_step * u64::from(idx)) as f64;
+            }
+        } else {
+            dispatch!(level, simd => decode_prices_simd(simd, &self.prices, header.price_lo, header.price_step, pf, &mut price_out));
+        }
+
+        let mut qty_out = vec![0.0f64; rows];
+        if header.q_scale == 0 {
+            for (dst, &q) in qty_out.iter_mut().zip(&self.quantities) {
+                *dst = q as f64;
+            }
+        } else {
+            dispatch!(level, simd => decode_qtys_simd(simd, &self.quantities, qf, &mut qty_out));
         }
 
         Ok(DecodedBook {
@@ -789,12 +919,8 @@ impl Scratch {
             seq,
             is_snapshot,
             is_bid,
-            price: self
-                .prices
-                .iter()
-                .map(|&idx| (header.price_lo + header.price_step * u64::from(idx)) as f64 / pf)
-                .collect(),
-            qty: self.quantities.iter().map(|&qty| qty as f64 / qf).collect(),
+            price: price_out,
+            qty: qty_out,
         })
     }
 

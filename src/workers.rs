@@ -1,22 +1,16 @@
-//! Bounded ordered multi-worker pipeline for streaming part encoding/decoding.
+//! Bounded ordered multi-worker pipeline for streaming part encoding/decoding
+//! backed by a lock-free `crossbeam-channel` MPMC work queue.
 
 use crate::{
     codec::Scratch,
     error::{Error, Result},
 };
-use std::{
-    collections::VecDeque,
-    sync::mpsc::{Receiver, SyncSender, sync_channel},
-    thread,
-};
-
-struct Slot<In, Out> {
-    send: SyncSender<(In, Vec<u8>)>,
-    done: Receiver<Result<(Out, Vec<u8>)>>,
-}
+use crossbeam_channel::bounded;
+use std::{collections::BTreeMap, thread};
 
 /// Processes independent work items in parallel across `workers` threads while
-/// preserving exact input order on `emit` and reusing byte buffers.
+/// preserving exact input order on `emit`, bounding peak in-flight memory to
+/// `workers` items, and reusing byte buffers without static slot affinity.
 pub(crate) fn ordered<In, Out>(
     workers: usize,
     mut next: impl FnMut(&mut Vec<u8>) -> Result<Option<In>>,
@@ -36,47 +30,89 @@ where
         }
         return Ok(());
     }
+
     let work = &work;
     thread::scope(|scope| -> Result<()> {
-        let mut active = VecDeque::with_capacity(workers);
-        let mut exhausted = false;
+        let (work_tx, work_rx) = bounded::<(usize, In, Vec<u8>)>(workers);
+        let (done_tx, done_rx) = bounded::<(usize, Result<(Out, Vec<u8>)>)>(workers);
+        let mut work_tx = Some(work_tx);
+
         for _ in 0..workers {
-            let mut bytes = Vec::new();
-            let Some(input) = next(&mut bytes)? else {
-                exhausted = true;
-                break;
-            };
-            let (send, rx) = sync_channel::<(In, Vec<u8>)>(0);
-            let (tx, done) = sync_channel(1);
+            let rx = work_rx.clone();
+            let tx = done_tx.clone();
             scope.spawn(move || {
                 let mut scratch = Scratch::default();
-                while let Ok((input, mut bytes)) = rx.recv() {
+                while let Ok((seq, input, mut bytes)) = rx.recv() {
                     let result = work(input, &mut scratch, &mut bytes).map(|out| (out, bytes));
                     let ok = result.is_ok();
-                    if tx.send(result).is_err() || !ok {
+                    if tx.send((seq, result)).is_err() || !ok {
                         break;
                     }
                 }
             });
-            send.send((input, bytes))
-                .map_err(|_| Error::corrupt("worker thread stopped unexpectedly"))?;
-            active.push_back(Slot { send, done });
         }
-        while let Some(slot) = active.pop_front() {
-            let (output, mut bytes) = slot
-                .done
-                .recv()
-                .map_err(|_| Error::corrupt("worker thread disconnected"))??;
-            emit(output, &bytes)?;
-            if !exhausted {
-                if let Some(input) = next(&mut bytes)? {
-                    slot.send
-                        .send((input, bytes))
-                        .map_err(|_| Error::corrupt("worker thread stopped unexpectedly"))?;
-                    active.push_back(slot);
-                } else {
-                    exhausted = true;
+        drop(work_rx);
+        drop(done_tx);
+
+        let mut free_bufs: Vec<Vec<u8>> = (0..workers).map(|_| Vec::new()).collect();
+        let mut pending: BTreeMap<usize, (Out, Vec<u8>)> = BTreeMap::new();
+        let mut next_seq = 0usize;
+        let mut emit_seq = 0usize;
+        let mut in_flight = 0usize;
+        let mut exhausted = false;
+
+        loop {
+            while !exhausted && let Some(mut buf) = free_bufs.pop() {
+                match next(&mut buf) {
+                    Ok(Some(input)) => {
+                        let Some(tx) = work_tx.as_ref() else {
+                            break;
+                        };
+                        if tx.send((next_seq, input, buf)).is_err() {
+                            return Err(Error::corrupt("worker thread stopped unexpectedly"));
+                        }
+                        next_seq += 1;
+                        in_flight += 1;
+                    }
+                    Ok(None) => {
+                        exhausted = true;
+                        work_tx = None;
+                        break;
+                    }
+                    Err(err) => {
+                        drop(work_tx);
+                        drop(done_rx);
+                        return Err(err);
+                    }
                 }
+            }
+
+            if in_flight == 0 {
+                break;
+            }
+
+            let (seq, res) = done_rx
+                .recv()
+                .map_err(|_| Error::corrupt("worker thread disconnected"))?;
+            in_flight -= 1;
+            let item = match res {
+                Ok(pair) => pair,
+                Err(err) => {
+                    drop(work_tx);
+                    drop(done_rx);
+                    return Err(err);
+                }
+            };
+            pending.insert(seq, item);
+
+            while let Some((output, buf)) = pending.remove(&emit_seq) {
+                if let Err(err) = emit(output, &buf) {
+                    drop(work_tx);
+                    drop(done_rx);
+                    return Err(err);
+                }
+                free_bufs.push(buf);
+                emit_seq += 1;
             }
         }
         Ok(())

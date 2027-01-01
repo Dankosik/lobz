@@ -13,7 +13,14 @@ exclude = ["fuzz/"]
 
 [features]
 default = ["arrow", "cli"]
-arrow = ["dep:arrow-array", "dep:arrow-ipc", "dep:arrow-schema", "dep:arrow-select"]
+arrow = [
+    "dep:arrow-array",
+    "dep:arrow-buffer",
+    "dep:arrow-ipc",
+    "dep:arrow-schema",
+    "dep:arrow-select",
+    "dep:crossbeam-channel",
+]
 cli = ["arrow", "dep:clap", "dep:tempfile"]
 
 [[bin]]
@@ -27,13 +34,17 @@ path = "examples/bench_synthetic.rs"
 
 [dependencies]
 crc32fast = "1.5.6"
+fearless_simd = "1.4.0"
 pco = "1.1.0"
+strength_reduce = "0.2.4"
 
 arrow-array = { version = "60.2.0", optional = true }
+arrow-buffer = { version = "60.2.0", optional = true }
 arrow-ipc = { version = "60.2.0", optional = true }
 arrow-schema = { version = "60.2.0", optional = true }
 arrow-select = { version = "60.2.0", optional = true }
 clap = { version = "4.6.10", features = ["derive"], optional = true }
+crossbeam-channel = { version = "0.5.17", optional = true }
 tempfile = { version = "3.27.0", optional = true }
 
 [dev-dependencies]

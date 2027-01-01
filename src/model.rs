@@ -1,14 +1,17 @@
-//! Contextual 12-bit rANS model and split literal-bit stream for lobz.
+//! Contextual 3-stream 12-bit alias-table rANS model and split literal-bit
+//! stream for lobz.
 //!
 //! Each symbol belongs to one of 17,376 sparse contexts spanning price, command,
-//! and argument families. Small values (`< 32`) map directly to single symbols;
-//! larger values split into a coarse log-bucket symbol (preserving protected
-//! low flag bits) plus exact raw mid-bits written to a separate packed bit tape.
+//! and argument families, coded into three independent rANS streams so
+//! renormalization of one family runs off the critical path of the others.
+//! Small values (`< 32`) map directly to single symbols; larger values split
+//! into a coarse log-bucket symbol (preserving protected low flag bits) plus
+//! exact raw mid-bits written to a separate packed bit tape.
 
 use crate::{
     codec::{table, take},
     error::{Error, Result},
-    rans::{self, DecodeModel, EncodeModel},
+    rans::{self, DecodeArena, DecodeTable, EncodeArena, EncodeTable},
 };
 
 #[derive(Clone, Copy)]
@@ -18,18 +21,31 @@ pub(crate) trait Stream {
     const WRITE: bool;
     const OPTIMIZE: bool = false;
     const TRAIN_ONLY: bool = false;
-    fn price(&self, _: Ctx, _: u64) -> u32 {
+    fn prepare_price_plan(&mut self, _rows: usize) {}
+    fn record_price_plan(&mut self, _pos: usize, _plan: u32) {}
+    fn price_plan(&self, _pos: usize) -> u32 {
         0
     }
-    fn cmd_costs(&self, _: Ctx) -> [u16; 8] {
+    fn price_at(&self, _: usize, _: u32, _: u64) -> u32 {
+        0
+    }
+    fn cmd_costs_at(&self, _: usize) -> [u16; 8] {
         [0; 8]
     }
-    fn min_arg_cost(&self, _: Ctx) -> u32 {
+    fn min_arg_cost_at(&self, _: usize) -> u32 {
         0
     }
     fn price_code(&mut self, ctx: Ctx, input: u64) -> Result<u64>;
     fn command(&mut self, ctx: Ctx, input: u64) -> Result<u64>;
+    fn command_at(&mut self, cid: usize, input: u64) -> Result<u64> {
+        let _ = cid;
+        Ok(input)
+    }
     fn argument(&mut self, ctx: Ctx, input: u64) -> Result<u64>;
+    fn argument_at(&mut self, aid: usize, b: u32, input: u64) -> Result<u64> {
+        let _ = (aid, b);
+        Ok(input)
+    }
 }
 
 const PRICE: usize = 8 * 7 * 3 * 4 * 4;
@@ -66,7 +82,7 @@ fn index_price(Ctx(a, b, d): Ctx) -> usize {
 }
 
 #[inline]
-fn index_command(Ctx(a, b, d): Ctx) -> usize {
+pub(crate) fn index_command(Ctx(a, b, d): Ctx) -> usize {
     let (a, b, d) = (a as usize, b as usize, d as usize);
     let place = b & 3;
     let prev = match b >> 2 {
@@ -85,6 +101,25 @@ fn index_command(Ctx(a, b, d): Ctx) -> usize {
     let age = (d >> 8).min(2);
     (((((a - 8) * 4 + place) * 4 + prev) * 4 + gap) * 4 + depth) * 3 + age
 }
+
+#[inline]
+pub(crate) fn arg_context_base(
+    is_zero: u32,
+    width_old: u32,
+    place: u32,
+    gap: u32,
+    depth: u32,
+) -> usize {
+    let w = ((width_old / 3) as usize).min(4);
+    let g = match gap & 63 {
+        0 => 0,
+        1..=4 => 1,
+        _ => 2,
+    };
+    ((((is_zero as usize) * 5 + w) * 4 + place as usize) * 3 + g) * 4 + (depth as usize & 3)
+}
+
+pub(crate) const ARG_TAG_STRIDE: usize = 2 * 5 * 4 * 3 * 4;
 
 #[inline]
 fn index_argument(Ctx(a, b, d): Ctx) -> usize {
@@ -132,12 +167,6 @@ fn token_with_bits(v: u64, b: u32) -> (usize, u32) {
 }
 
 /// Reusable direct family-split encoder scratch buffers owned by [`crate::Scratch`].
-///
-/// Command contexts (`12,288`, 71% of the lattice) use compact 8-bin rows
-/// (`384 KiB` counts, `192 KiB` costs) instead of 256-bin rows, cutting total
-/// working memory ~6x while keeping every hot lookup a single direct array index
-/// with zero slot indirection. Touched lists ensure inter-part resets only visit
-/// active contexts.
 pub(crate) struct EncodeBuffers {
     price_counts: Vec<[u32; 256]>,
     price_lens: Vec<u16>,
@@ -158,17 +187,18 @@ pub(crate) struct EncodeBuffers {
     arg_cost_touched: Vec<u16>,
     min_arg: Vec<u16>,
 
-    writer_symbols: Vec<u32>,
+    price_symbols: Vec<u32>,
+    cmd_symbols: Vec<u32>,
+    arg_symbols: Vec<u32>,
     writer_tails: Vec<u8>,
     frequencies: Vec<u16>,
     quantized: Vec<u16>,
-    models: Vec<EncodeModel>,
+    models: Vec<EncodeTable>,
+    enc_arena: EncodeArena,
 }
 
 impl EncodeBuffers {
     pub(crate) fn new() -> Self {
-        let mut models = Vec::with_capacity(CONTEXTS);
-        models.resize_with(CONTEXTS, EncodeModel::default);
         Self {
             price_counts: vec![[0; 256]; PRICE],
             price_lens: vec![0; PRICE],
@@ -189,11 +219,14 @@ impl EncodeBuffers {
             arg_cost_touched: Vec::new(),
             min_arg: Vec::new(),
 
-            writer_symbols: Vec::new(),
+            price_symbols: Vec::new(),
+            cmd_symbols: Vec::new(),
+            arg_symbols: Vec::new(),
             writer_tails: Vec::new(),
             frequencies: Vec::new(),
             quantized: Vec::with_capacity(256),
-            models,
+            models: vec![EncodeTable::default(); CONTEXTS],
+            enc_arena: EncodeArena::default(),
         }
     }
 
@@ -245,11 +278,16 @@ impl EncodeBuffers {
     /// candidate cost search.
     pub(crate) fn fast_writer(&mut self, rows: usize) -> Writer<'_, false> {
         self.clear_touched_counts();
-        self.writer_symbols.clear();
-        self.writer_symbols.reserve(rows.saturating_mul(3));
+        self.price_symbols.clear();
+        self.price_symbols.reserve(rows);
+        self.cmd_symbols.clear();
+        self.cmd_symbols.reserve(rows);
+        self.arg_symbols.clear();
+        self.arg_symbols.reserve(rows / 2);
         self.writer_tails.clear();
         Writer {
             buf: self,
+            price_pos: 0,
             tails_bits: 0,
             tails_partial: 0,
         }
@@ -303,11 +341,18 @@ impl<'a> Trainer<'a> {
             self.buf.arg_cost_touched.push(aid);
         }
 
-        self.buf.writer_symbols.clear();
-        self.buf.writer_symbols.reserve(rows.saturating_mul(3));
+        if self.buf.price_symbols.len() != rows {
+            self.buf.price_symbols.clear();
+            self.buf.price_symbols.reserve(rows);
+        }
+        self.buf.cmd_symbols.clear();
+        self.buf.cmd_symbols.reserve(rows);
+        self.buf.arg_symbols.clear();
+        self.buf.arg_symbols.reserve(rows / 2);
         self.buf.writer_tails.clear();
         Writer {
             buf: self.buf,
+            price_pos: 0,
             tails_bits: 0,
             tails_partial: 0,
         }
@@ -317,6 +362,16 @@ impl<'a> Trainer<'a> {
 impl Stream for Trainer<'_> {
     const WRITE: bool = true;
     const TRAIN_ONLY: bool = true;
+
+    #[inline]
+    fn prepare_price_plan(&mut self, rows: usize) {
+        self.buf.price_symbols.resize(rows, 0);
+    }
+
+    #[inline]
+    fn record_price_plan(&mut self, pos: usize, plan: u32) {
+        self.buf.price_symbols[pos] = plan;
+    }
 
     #[inline]
     fn price_code(&mut self, _ctx: Ctx, val: u64) -> Result<u64> {
@@ -360,6 +415,7 @@ impl Stream for Trainer<'_> {
 
 pub(crate) struct Writer<'a, const OPTIMIZE: bool> {
     buf: &'a mut EncodeBuffers,
+    price_pos: usize,
     tails_bits: u64,
     tails_partial: u64,
 }
@@ -378,8 +434,26 @@ impl<const OPTIMIZE: bool> Writer<'_, OPTIMIZE> {
         }
     }
 
+    fn encode_lane(
+        dst: &mut Vec<u8>,
+        arena: &EncodeArena,
+        models: &[EncodeTable],
+        symbols: &[u32],
+    ) -> Result<()> {
+        let len_pos = dst.len();
+        dst.extend_from_slice(&0u32.to_le_bytes());
+        let mut ans = rans::Encoder::new(dst, symbols.len());
+        ans.encode_packed_symbols(arena, models, symbols)?;
+        let ans_bytes = ans.finish();
+        let ans_len = u32::try_from(ans_bytes)
+            .map_err(|_| Error::LimitExceeded("rANS payload exceeds u32 length"))?;
+        dst[len_pos..len_pos + 4].copy_from_slice(&ans_len.to_le_bytes());
+        Ok(())
+    }
+
     pub(crate) fn finish(self, dst: &mut Vec<u8>) -> Result<()> {
         self.buf.frequencies.clear();
+        self.buf.enc_arena.clear();
 
         // 1. Price contexts (0..PRICE)
         for pid in 0..PRICE {
@@ -389,7 +463,7 @@ impl<const OPTIMIZE: bool> Writer<'_, OPTIMIZE> {
                 continue;
             }
             let last = (len - 1).max(1);
-            rans::quantize_into(
+            let total = rans::quantize_into(
                 &self.buf.price_counts[pid][..=last],
                 &mut self.buf.quantized,
             )?;
@@ -397,7 +471,10 @@ impl<const OPTIMIZE: bool> Writer<'_, OPTIMIZE> {
             self.buf
                 .frequencies
                 .extend_from_slice(&self.buf.quantized[..last]);
-            self.buf.models[pid].set_frequencies(&self.buf.quantized)?;
+            self.buf.models[pid] = self
+                .buf
+                .enc_arena
+                .build_context(&self.buf.quantized, total >= rans::ENCODE_REMAP_HITS)?;
             self.buf.price_counts[pid][..len].fill(0);
             self.buf.price_lens[pid] = 0;
         }
@@ -410,14 +487,17 @@ impl<const OPTIMIZE: bool> Writer<'_, OPTIMIZE> {
                 self.buf.frequencies.push(0);
                 continue;
             }
-            let id = PRICE + cid;
             let last = (usize::from(len_u8) - 1).max(1);
-            rans::quantize_into(&self.buf.cmd_counts[cid][..=last], &mut self.buf.quantized)?;
+            let total =
+                rans::quantize_into(&self.buf.cmd_counts[cid][..=last], &mut self.buf.quantized)?;
             self.buf.frequencies.push(last as u16);
             self.buf
                 .frequencies
                 .extend_from_slice(&self.buf.quantized[..last]);
-            self.buf.models[id].set_frequencies(&self.buf.quantized)?;
+            self.buf.models[PRICE + cid] = self
+                .buf
+                .enc_arena
+                .build_context(&self.buf.quantized, total >= rans::ENCODE_REMAP_HITS)?;
             self.buf.cmd_counts[cid] = [0; 8];
             self.buf.cmd_lens[cid] = 0;
         }
@@ -430,14 +510,17 @@ impl<const OPTIMIZE: bool> Writer<'_, OPTIMIZE> {
                 self.buf.frequencies.push(0);
                 continue;
             }
-            let id = PRICE + COMMAND + aid;
             let last = (len - 1).max(1);
-            rans::quantize_into(&self.buf.arg_counts[aid][..=last], &mut self.buf.quantized)?;
+            let total =
+                rans::quantize_into(&self.buf.arg_counts[aid][..=last], &mut self.buf.quantized)?;
             self.buf.frequencies.push(last as u16);
             self.buf
                 .frequencies
                 .extend_from_slice(&self.buf.quantized[..last]);
-            self.buf.models[id].set_frequencies(&self.buf.quantized)?;
+            self.buf.models[PRICE + COMMAND + aid] = self
+                .buf
+                .enc_arena
+                .build_context(&self.buf.quantized, total >= rans::ENCODE_REMAP_HITS)?;
             self.buf.arg_counts[aid][..len].fill(0);
             self.buf.arg_lens[aid] = 0;
         }
@@ -459,17 +542,24 @@ impl<const OPTIMIZE: bool> Writer<'_, OPTIMIZE> {
         let byte_len = self.tails_bits.div_ceil(8) as usize;
         dst.extend_from_slice(&self.buf.writer_tails[..byte_len]);
 
-        let len_pos = dst.len();
-        dst.extend_from_slice(&0u32.to_le_bytes());
-        let mut ans = rans::Encoder::new(dst, self.buf.writer_symbols.len());
-        for &sym_entry in self.buf.writer_symbols.iter().rev() {
-            let model = &self.buf.models[(sym_entry >> 8) as usize];
-            ans.encode(model, (sym_entry & 255) as u8)?;
-        }
-        let ans_bytes = ans.finish();
-        let ans_len = u32::try_from(ans_bytes)
-            .map_err(|_| Error::LimitExceeded("rANS payload exceeds u32 length"))?;
-        dst[len_pos..len_pos + 4].copy_from_slice(&ans_len.to_le_bytes());
+        Self::encode_lane(
+            dst,
+            &self.buf.enc_arena,
+            &self.buf.models[..PRICE],
+            &self.buf.price_symbols[..self.price_pos],
+        )?;
+        Self::encode_lane(
+            dst,
+            &self.buf.enc_arena,
+            &self.buf.models[PRICE..PRICE + COMMAND],
+            &self.buf.cmd_symbols,
+        )?;
+        Self::encode_lane(
+            dst,
+            &self.buf.enc_arena,
+            &self.buf.models[PRICE + COMMAND..],
+            &self.buf.arg_symbols,
+        )?;
         Ok(())
     }
 }
@@ -478,26 +568,36 @@ impl<const OPTIMIZE: bool> Stream for Writer<'_, OPTIMIZE> {
     const WRITE: bool = true;
     const OPTIMIZE: bool = OPTIMIZE;
 
-    #[inline]
-    fn price(&self, ctx: Ctx, v: u64) -> u32 {
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn price_plan(&self, pos: usize) -> u32 {
+        debug_assert!(OPTIMIZE);
+        self.buf.price_symbols[pos]
+    }
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn price_at(&self, aid: usize, b: u32, v: u64) -> u32 {
         debug_assert!(OPTIMIZE);
         if v >= MAX_VALUE {
             return u32::MAX / 4;
         }
-        let (sym, n) = token_with_bits(v, arg_protected_bits(ctx));
-        u32::from(self.buf.arg_costs[index_argument(ctx)][sym]) + n * 64
+        let (sym, n) = token_with_bits(v, b);
+        u32::from(self.buf.arg_costs[aid][sym]) + n * 64
     }
 
-    #[inline]
-    fn cmd_costs(&self, ctx: Ctx) -> [u16; 8] {
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn cmd_costs_at(&self, cid: usize) -> [u16; 8] {
         debug_assert!(OPTIMIZE);
-        self.buf.cmd_costs[index_command(ctx)]
+        self.buf.cmd_costs[cid]
     }
 
-    #[inline]
-    fn min_arg_cost(&self, ctx: Ctx) -> u32 {
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn min_arg_cost_at(&self, aid: usize) -> u32 {
         debug_assert!(OPTIMIZE);
-        u32::from(self.buf.min_arg[index_argument(ctx)])
+        u32::from(self.buf.min_arg[aid])
     }
 
     #[inline]
@@ -515,18 +615,27 @@ impl<const OPTIMIZE: bool> Stream for Writer<'_, OPTIMIZE> {
         }
         self.buf.price_counts[pid][symbol] += 1;
         self.buf.price_lens[pid] = self.buf.price_lens[pid].max(symbol as u16 + 1);
-        self.buf
-            .writer_symbols
-            .push(((pid as u32) << 8) | symbol as u32);
+        let packed = ((pid as u32) << 8) | symbol as u32;
+        if self.price_pos < self.buf.price_symbols.len() {
+            self.buf.price_symbols[self.price_pos] = packed;
+        } else {
+            self.buf.price_symbols.push(packed);
+        }
+        self.price_pos += 1;
         Ok(v)
     }
 
     #[inline]
     fn command(&mut self, ctx: Ctx, v: u64) -> Result<u64> {
+        self.command_at(index_command(ctx), v)
+    }
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn command_at(&mut self, cid: usize, v: u64) -> Result<u64> {
         if v > 7 {
             return Err(Error::invalid_input("invalid quantity command tag"));
         }
-        let cid = index_command(ctx);
         let symbol = v as usize;
         if self.buf.cmd_lens[cid] == 0 {
             self.buf.cmd_touched.push(cid as u16);
@@ -534,18 +643,22 @@ impl<const OPTIMIZE: bool> Stream for Writer<'_, OPTIMIZE> {
         self.buf.cmd_counts[cid][symbol] += 1;
         self.buf.cmd_lens[cid] = self.buf.cmd_lens[cid].max(symbol as u8 + 1);
         self.buf
-            .writer_symbols
-            .push((((PRICE + cid) as u32) << 8) | symbol as u32);
+            .cmd_symbols
+            .push(((cid as u32) << 8) | symbol as u32);
         Ok(v)
     }
 
     #[inline]
     fn argument(&mut self, ctx: Ctx, v: u64) -> Result<u64> {
+        self.argument_at(index_argument(ctx), arg_protected_bits(ctx), v)
+    }
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn argument_at(&mut self, aid: usize, b: u32, v: u64) -> Result<u64> {
         if v >= MAX_VALUE {
             return Err(Error::invalid_input("value exceeds lobz symbol domain"));
         }
-        let aid = index_argument(ctx);
-        let b = arg_protected_bits(ctx);
         let (symbol, n) = token_with_bits(v, b);
         if n > 0 {
             self.push_tail((v >> b) & ((1 << n) - 1), n);
@@ -556,15 +669,16 @@ impl<const OPTIMIZE: bool> Stream for Writer<'_, OPTIMIZE> {
         self.buf.arg_counts[aid][symbol] += 1;
         self.buf.arg_lens[aid] = self.buf.arg_lens[aid].max(symbol as u16 + 1);
         self.buf
-            .writer_symbols
-            .push((((PRICE + COMMAND + aid) as u32) << 8) | symbol as u32);
+            .arg_symbols
+            .push(((aid as u32) << 8) | symbol as u32);
         Ok(v)
     }
 }
 
 /// Validates the structural framing of an encoded model section (`freq_len`,
-/// `tails_bits`, literal padding bits, `ans_len`, initial rANS state, and exact
-/// EOF) in O(1) without decompressing frequency tables or decoding symbols.
+/// `tails_bits`, literal padding bits, and all three 4-way rANS streams' length
+/// prefixes, initial states, and exact EOF) in O(1) without decompressing
+/// frequency tables or decoding symbols.
 pub(crate) fn validate_stream_envelope(mut bytes: &[u8]) -> Result<()> {
     let n = u32::from_le_bytes(take(&mut bytes)?) as usize;
     let (_, mut bytes) = bytes
@@ -580,37 +694,44 @@ pub(crate) fn validate_stream_envelope(mut bytes: &[u8]) -> Result<()> {
     if bits % 8 != 0 && tails[tail_bytes - 1] >> (bits % 8) != 0 {
         return Err(Error::corrupt("non-zero literal padding bits"));
     }
-    let ans_len = u32::from_le_bytes(take(&mut bytes)?) as usize;
-    let (payload, trailing) = bytes
-        .split_at_checked(ans_len)
-        .ok_or_else(|| Error::corrupt("truncated rANS stream"))?;
-    if !trailing.is_empty() {
+    for _ in 0..3 {
+        let ans_len = u32::from_le_bytes(take(&mut bytes)?) as usize;
+        let (payload, tail) = bytes
+            .split_at_checked(ans_len)
+            .ok_or_else(|| Error::corrupt("truncated rANS stream"))?;
+        bytes = tail;
+        let _ = rans::Decoder::new(payload)?;
+    }
+    if !bytes.is_empty() {
         return Err(Error::corrupt("trailing bytes after rANS stream"));
     }
-    let _ = rans::Decoder::new(payload)?;
     Ok(())
 }
 
-/// Reusable decoder context table owned by [`crate::Scratch`].
+/// Reusable decoder context table and contiguous alias-bucket arena owned by
+/// [`crate::Scratch`].
 pub(crate) struct DecodeBuffers {
-    models: Vec<Option<DecodeModel>>,
+    models: Vec<DecodeTable>,
     active: Vec<u16>,
+    arena: DecodeArena,
 }
 
 impl DecodeBuffers {
     pub(crate) fn new() -> Self {
-        let mut models = Vec::with_capacity(CONTEXTS);
-        models.resize_with(CONTEXTS, || None);
         Self {
-            models,
+            models: vec![DecodeTable::default(); CONTEXTS],
             active: Vec::new(),
+            arena: DecodeArena::default(),
         }
     }
 }
 
 pub(crate) struct Reader<'a, 'b> {
-    models: &'b mut [Option<DecodeModel>],
-    ans: rans::Decoder<'a>,
+    models: &'b [DecodeTable],
+    arena: &'b DecodeArena,
+    price_ans: rans::Decoder<'a>,
+    cmd_ans: rans::Decoder<'a>,
+    arg_ans: rans::Decoder<'a>,
     tails: &'a [u8],
     offset: usize,
     bits: usize,
@@ -619,8 +740,10 @@ pub(crate) struct Reader<'a, 'b> {
 impl<'a, 'b> Reader<'a, 'b> {
     pub(crate) fn new_with(buf: &'b mut DecodeBuffers, mut bytes: &'a [u8]) -> Result<Self> {
         for id in buf.active.drain(..) {
-            buf.models[usize::from(id)] = None;
+            buf.models[usize::from(id)] = DecodeTable::default();
         }
+        buf.arena.clear();
+
         let n = u32::from_le_bytes(take(&mut bytes)?) as usize;
         let (packed, mut bytes) = bytes
             .split_at_checked(n)
@@ -628,9 +751,10 @@ impl<'a, 'b> Reader<'a, 'b> {
         let freq = table::<u16>(packed, CONTEXTS * 256)?;
         let mut rest = freq.as_slice();
         for id in 0..CONTEXTS {
-            let &last = rest
-                .split_off_first()
+            let (&last, tail) = rest
+                .split_first()
                 .ok_or_else(|| Error::corrupt("truncated context header"))?;
+            rest = tail;
             if last == 0 {
                 continue;
             }
@@ -641,7 +765,7 @@ impl<'a, 'b> Reader<'a, 'b> {
                 .split_at_checked(usize::from(last))
                 .ok_or_else(|| Error::corrupt("truncated context frequencies"))?;
             rest = next;
-            buf.models[id] = Some(DecodeModel::from_prefix_frequencies(freqs)?);
+            buf.models[id] = buf.arena.build_prefix(freqs)?;
             buf.active.push(id as u16);
         }
         if !rest.is_empty() {
@@ -659,33 +783,36 @@ impl<'a, 'b> Reader<'a, 'b> {
             return Err(Error::corrupt("non-zero literal padding bits"));
         }
 
-        let ans_len = u32::from_le_bytes(take(&mut bytes)?) as usize;
-        let (payload, trailing) = bytes
-            .split_at_checked(ans_len)
-            .ok_or_else(|| Error::corrupt("truncated rANS stream"))?;
-        if !trailing.is_empty() {
+        let take_lane = |src: &mut &'a [u8]| -> Result<rans::Decoder<'a>> {
+            let len = u32::from_le_bytes(take(src)?) as usize;
+            let (payload, tail) = src
+                .split_at_checked(len)
+                .ok_or_else(|| Error::corrupt("truncated rANS stream"))?;
+            *src = tail;
+            rans::Decoder::new(payload)
+        };
+        let price_ans = take_lane(&mut bytes)?;
+        let cmd_ans = take_lane(&mut bytes)?;
+        let arg_ans = take_lane(&mut bytes)?;
+        if !bytes.is_empty() {
             return Err(Error::corrupt("trailing bytes after rANS stream"));
         }
-        let ans = rans::Decoder::new(payload)?;
+
         Ok(Self {
-            models: &mut buf.models,
-            ans,
+            models: &buf.models,
+            arena: &buf.arena,
+            price_ans,
+            cmd_ans,
+            arg_ans,
             tails,
             offset: 0,
             bits,
         })
     }
 
-    #[inline]
-    fn literal(&mut self, n: usize) -> Result<u64> {
-        let next = self
-            .offset
-            .checked_add(n)
-            .filter(|&end| end <= self.bits)
-            .ok_or_else(|| Error::corrupt("short literal stream"))?;
-        let start = self.offset / 8;
-        let shift = self.offset % 8;
-        self.offset = next;
+    #[cold]
+    #[inline(never)]
+    fn literal_slow(&self, start: usize, shift: usize, n: usize) -> Result<u64> {
         let slice = &self.tails[start..];
         let low = if let Some(word) = slice.first_chunk::<8>() {
             u64::from_le_bytes(*word)
@@ -704,12 +831,26 @@ impl<'a, 'b> Reader<'a, 'b> {
         Ok(value & ((1u64 << n) - 1))
     }
 
-    #[inline]
-    fn decode_value(&mut self, id: usize, b: u32) -> Result<u64> {
-        let model = self.models[id]
-            .as_mut()
-            .ok_or_else(|| Error::corrupt("missing rANS context"))?;
-        let symbol = u64::from(self.ans.decode(model)?);
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn literal(&mut self, n: usize) -> Result<u64> {
+        if self.bits - self.offset < n {
+            return Err(Error::corrupt("short literal stream"));
+        }
+        let start = self.offset >> 3;
+        let shift = self.offset & 7;
+        self.offset += n;
+        if shift + n <= 64
+            && let Some(word) = self.tails.get(start..).and_then(|s| s.first_chunk::<8>())
+        {
+            return Ok((u64::from_le_bytes(*word) >> shift) & ((1u64 << n) - 1));
+        }
+        self.literal_slow(start, shift, n)
+    }
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn decode_symbol_tail(&mut self, symbol: u64, b: u32) -> Result<u64> {
         if symbol < SMALL {
             return Ok(symbol);
         }
@@ -728,36 +869,49 @@ impl<'a, 'b> Reader<'a, 'b> {
         if self.offset != self.bits {
             return Err(Error::corrupt("unconsumed literal bits"));
         }
-        self.ans.finish()
+        self.price_ans.finish()?;
+        self.cmd_ans.finish()?;
+        self.arg_ans.finish()
     }
 }
 
 impl Stream for Reader<'_, '_> {
     const WRITE: bool = false;
 
-    #[inline]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn price_code(&mut self, ctx: Ctx, _: u64) -> Result<u64> {
-        self.decode_value(index_price(ctx), 2)
+        let table = self.models[index_price(ctx)];
+        if !table.is_active() {
+            return Err(Error::corrupt("missing rANS context"));
+        }
+        let symbol = u64::from(self.price_ans.decode(self.arena, table)?);
+        self.decode_symbol_tail(symbol, 2)
     }
 
-    #[inline]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn command(&mut self, ctx: Ctx, _: u64) -> Result<u64> {
-        let model = self.models[PRICE + index_command(ctx)]
-            .as_mut()
-            .ok_or_else(|| Error::corrupt("missing rANS context"))?;
-        let symbol = u64::from(self.ans.decode(model)?);
+        let table = self.models[PRICE + index_command(ctx)];
+        if !table.is_active() {
+            return Err(Error::corrupt("missing rANS context"));
+        }
+        let symbol = u64::from(self.cmd_ans.decode(self.arena, table)?);
         if symbol > 7 {
             return Err(Error::corrupt("invalid quantity command tag"));
         }
         Ok(symbol)
     }
 
-    #[inline]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn argument(&mut self, ctx: Ctx, _: u64) -> Result<u64> {
-        self.decode_value(
-            PRICE + COMMAND + index_argument(ctx),
-            arg_protected_bits(ctx),
-        )
+        let table = self.models[PRICE + COMMAND + index_argument(ctx)];
+        if !table.is_active() {
+            return Err(Error::corrupt("missing rANS context"));
+        }
+        let symbol = u64::from(self.arg_ans.decode(self.arena, table)?);
+        self.decode_symbol_tail(symbol, arg_protected_bits(ctx))
     }
 }
 

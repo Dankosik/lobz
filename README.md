@@ -8,7 +8,7 @@
 - **Fast multi-threaded I/O and low memory:** **~0.79 s** (`Optimal`) or **~0.59 s** (`--fast`, 26.7M rows/s) to pack and **~0.66 s** to unpack 15.8M rows (836 MB Arrow IPC → 31.1 MB) on 4 threads; low streaming RAM (~111–177 MiB peak RSS at 1t).
 - **O(1) inspection, indexed time slices & metadata-only scans:** `LOBZ` containers append a `LOBX` per-part `[min_ts, max_ts]` footer index (~1 KiB for 32 parts) for **~0.23 s** 1% time-window reads, while `decode_meta` / `lobz meta` skips rANS decoding completely (**11–40× faster**).
 - **Streaming replay & zero-copy Python interop:** `decode_events` replays integer ticks directly with zero output-column allocation (`decode_events_with_bbo` adds live BBO); separate [`python/`](python/README.md) bindings expose the Arrow PyCapsule Interface for direct **Polars (39.3M rows/s), PyArrow, and DuckDB** reads/writes without intermediate IPC files.
-- **Zero `unsafe` code (`#![forbid(unsafe_code)]`)** in the Rust crate (PyCapsule C-FFI is isolated to [`python/`](python/README.md)), and minimal dependencies: the core slice API (`--no-default-features`) depends only on `pco` and `crc32fast`.
+- **Zero `unsafe` code (`#![forbid(unsafe_code)]`)** in the Rust crate (PyCapsule C-FFI is isolated to [`python/`](python/README.md)), and minimal permissive dependencies: the core slice API (`--no-default-features`) depends only on `pco`, `crc32fast`, `fearless_simd`, and `strength_reduce`.
 - **Dual-licensed** under `MIT OR Apache-2.0`.
 
 > **Status: source-only preview.** No crate release or frozen wire version has been published yet. The codec, format ([SPEC.md](SPEC.md)), and performance optimizations are actively evolving; build directly from source.
@@ -261,7 +261,7 @@ Arrow RecordBatch / BookSlice
                 • Per-level state (last, older, 12-slot signed lifetime FIFO)
                 • 4,096-entry recent-lot ring + frequency-ordered vocabulary
                 └─► 2-pass cost-minimizing encoder (or 1-pass --fast)
-                      └─► 17,376 sparse contexts → 12-bit rANS + split literal bit tape
+                      └─► 17,376 sparse contexts → 3-stream 4-way alias-table 12-bit rANS + split literal bit tape
                             └─► CRC32-checked LOBP parts + LOBX seekable time index
 ```
 

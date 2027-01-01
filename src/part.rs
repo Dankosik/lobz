@@ -9,9 +9,9 @@ use crate::{
 use arrow_array::{
     Array, ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
     TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-    TimestampSecondArray,
-    builder::{BooleanBuilder, StringBuilder},
+    TimestampSecondArray, builder::BooleanBuilder,
 };
+use arrow_buffer::{Buffer, OffsetBuffer, ScalarBuffer};
 use arrow_ipc::{
     MetadataVersion,
     convert::try_schema_from_ipc_buffer,
@@ -97,7 +97,7 @@ pub(crate) fn encode(
     for &i in &layout.constants {
         let text = array::<StringArray>(batch.column(i))?;
         let first = text.value(0);
-        if text.iter().any(|value| value != Some(first)) {
+        if !is_constant_utf8(text, first) {
             return Err(Error::invalid_input(format!(
                 "column `{}` must contain a single constant string per LOBP part",
                 schema.field(i).name()
@@ -109,24 +109,16 @@ pub(crate) fn encode(
         out.extend_from_slice(first.as_bytes());
     }
 
-    let bid_owned = if batch.column(layout.side).data_type() == &DataType::Boolean {
-        array::<BooleanArray>(batch.column(layout.side))?.clone()
+    let side_bool_ref: Option<&BooleanArray>;
+    let side_flags: Vec<bool>;
+    if batch.column(layout.side).data_type() == &DataType::Boolean {
+        side_bool_ref = Some(array::<BooleanArray>(batch.column(layout.side))?);
+        side_flags = Vec::new();
     } else {
+        side_bool_ref = None;
         let sides = array::<StringArray>(batch.column(layout.side))?;
-        let mut bits = BooleanBuilder::with_capacity(rows);
-        for value in sides {
-            bits.append_value(match value {
-                Some("bid") => true,
-                Some("ask") => false,
-                _ => {
-                    return Err(Error::invalid_input(
-                        "side column must contain only \"bid\" or \"ask\"",
-                    ));
-                }
-            });
-        }
-        bits.finish()
-    };
+        side_flags = parse_side_utf8(sides)?;
+    }
 
     let cts = match layout.cts {
         Some(idx) => integer_values(batch.column(idx))?,
@@ -153,7 +145,10 @@ pub(crate) fn encode(
         u,
         seq,
         snap: snap_arr.map(|a| move |i: usize| a.value(i)),
-        is_bid: |i: usize| bid_owned.value(i),
+        is_bid: |i: usize| match side_bool_ref {
+            Some(arr) => arr.value(i),
+            None => side_flags[i],
+        },
         price,
         qty,
     };
@@ -277,20 +272,12 @@ pub(crate) fn decode(
     columns[layout.side] = Some(if ty(layout.side) == &DataType::Boolean {
         Arc::new(BooleanArray::from(decoded.is_bid))
     } else {
-        let mut sides = StringBuilder::with_capacity(rows, rows * 3);
-        for is_bid in decoded.is_bid {
-            sides.append_value(if is_bid { "bid" } else { "ask" });
-        }
-        Arc::new(sides.finish())
+        Arc::new(build_side_utf8(&decoded.is_bid)?)
     });
     columns[layout.price] = Some(Arc::new(Float64Array::from(decoded.price)));
     columns[layout.qty] = Some(Arc::new(Float64Array::from(decoded.qty)));
     for (&i, value) in layout.constants.iter().zip(constants) {
-        let mut text = StringBuilder::with_capacity(rows, rows * value.len());
-        for _ in 0..rows {
-            text.append_value(value);
-        }
-        columns[i] = Some(Arc::new(text.finish()));
+        columns[i] = Some(Arc::new(build_constant_utf8(value, rows)?));
     }
 
     let arrays = columns
@@ -617,6 +604,112 @@ impl Layout {
             constants,
         })
     }
+}
+
+fn is_constant_utf8(text: &StringArray, first: &str) -> bool {
+    let rows = text.len();
+    if rows <= 1 {
+        return true;
+    }
+    let step = first.len();
+    let offsets = text.value_offsets();
+    let base = offsets[0] as usize;
+    let Ok(step_i32) = i32::try_from(step) else {
+        return false;
+    };
+    let Some(expected_total) = rows.checked_mul(step) else {
+        return false;
+    };
+    if (offsets[rows] as usize).saturating_sub(base) != expected_total {
+        return false;
+    }
+    if !offsets.array_windows::<2>().all(|[a, b]| b - a == step_i32) {
+        return false;
+    }
+    if step == 0 {
+        return true;
+    }
+    let raw = &text.value_data()[base..base + expected_total];
+    // Since raw[..step] == first.as_bytes() and every stride equals `step`,
+    // periodicity `raw[..N - step] == raw[step..]` proves all `rows` slices equal `first`
+    // in a single vectorized memcmp.
+    raw[..expected_total - step] == raw[step..]
+}
+
+fn parse_side_utf8(sides: &StringArray) -> Result<Vec<bool>> {
+    let rows = sides.len();
+    let offsets = sides.value_offsets();
+    let base = offsets[0] as usize;
+    let expected_total = rows * 3;
+    if (offsets[rows] as usize).saturating_sub(base) == expected_total
+        && offsets.array_windows::<2>().all(|[a, b]| b - a == 3)
+    {
+        let raw = &sides.value_data()[base..base + expected_total];
+        let mut out = Vec::with_capacity(rows);
+        for chunk in raw.as_chunks::<3>().0 {
+            match chunk {
+                b"bid" => out.push(true),
+                b"ask" => out.push(false),
+                _ => {
+                    return Err(Error::invalid_input(
+                        "side column must contain only \"bid\" or \"ask\"",
+                    ));
+                }
+            }
+        }
+        return Ok(out);
+    }
+    Err(Error::invalid_input(
+        "side column must contain only \"bid\" or \"ask\"",
+    ))
+}
+
+fn build_side_utf8(is_bid: &[bool]) -> Result<StringArray> {
+    let rows = is_bid.len();
+    let mut offsets = Vec::with_capacity(rows + 1);
+    let mut off = 0i32;
+    offsets.push(0);
+    for _ in 0..rows {
+        off += 3;
+        offsets.push(off);
+    }
+    let mut values = vec![0u8; rows * 3];
+    for (dst, &bid) in values.as_chunks_mut::<3>().0.iter_mut().zip(is_bid) {
+        *dst = if bid { *b"bid" } else { *b"ask" };
+    }
+    Ok(StringArray::try_new(
+        OffsetBuffer::new(ScalarBuffer::from(offsets)),
+        Buffer::from_vec(values),
+        None,
+    )?)
+}
+
+fn build_constant_utf8(value: &str, rows: usize) -> Result<StringArray> {
+    let step = value.len();
+    let step_i32 = step as i32;
+    let mut offsets = Vec::with_capacity(rows + 1);
+    let mut off = 0i32;
+    offsets.push(0);
+    for _ in 0..rows {
+        off += step_i32;
+        offsets.push(off);
+    }
+    let total = rows * step;
+    let mut values = vec![0u8; total];
+    if step > 0 && rows > 0 {
+        values[..step].copy_from_slice(value.as_bytes());
+        let mut filled = step;
+        while filled < total {
+            let copy = filled.min(total - filled);
+            values.copy_within(..copy, filled);
+            filled += copy;
+        }
+    }
+    Ok(StringArray::try_new(
+        OffsetBuffer::new(ScalarBuffer::from(offsets)),
+        Buffer::from_vec(values),
+        None,
+    )?)
 }
 
 fn length(src: &mut &[u8]) -> Result<usize> {

@@ -580,6 +580,166 @@ impl Grid {
             }
         }
     }
+
+    #[inline]
+    fn select_inactive(&self, start: usize, mut rank: usize) -> Result<usize> {
+        if start >= self.extent {
+            return Err(Error::corrupt("inactive rank exceeds grid extent"));
+        }
+        let mut word_idx = start >> 6;
+        let limit = self.num_words;
+        let inv0 = (!self.words[word_idx]) & (u64::MAX << (start & 63));
+        if rank == 0 && inv0 != 0 {
+            let idx = (word_idx << 6) + inv0.trailing_zeros() as usize;
+            return if idx < self.extent {
+                Ok(idx)
+            } else {
+                Err(Error::corrupt("inactive rank exceeds grid extent"))
+            };
+        }
+        let z0 = inv0.count_ones() as usize;
+        if rank < z0 {
+            let idx = (word_idx << 6) + select_in_word(inv0, rank);
+            return if idx < self.extent {
+                Ok(idx)
+            } else {
+                Err(Error::corrupt("inactive rank exceeds grid extent"))
+            };
+        }
+        rank -= z0;
+        word_idx += 1;
+
+        match self.mode {
+            GridMode::Flat => {
+                while word_idx < limit {
+                    let inv = !self.words[word_idx];
+                    let zeros = inv.count_ones() as usize;
+                    if rank < zeros {
+                        let idx = (word_idx << 6) + select_in_word(inv, rank);
+                        return if idx < self.extent {
+                            Ok(idx)
+                        } else {
+                            Err(Error::corrupt("inactive rank exceeds grid extent"))
+                        };
+                    }
+                    rank -= zeros;
+                    word_idx += 1;
+                }
+                Err(Error::corrupt("inactive rank exceeds grid extent"))
+            }
+            GridMode::Blocked => {
+                let full_blocks = self.extent >> 9;
+                let first_block_end = ((word_idx + 7) & !7).min(limit);
+                while word_idx < first_block_end {
+                    let inv = !self.words[word_idx];
+                    let zeros = inv.count_ones() as usize;
+                    if rank < zeros {
+                        let idx = (word_idx << 6) + select_in_word(inv, rank);
+                        return if idx < self.extent {
+                            Ok(idx)
+                        } else {
+                            Err(Error::corrupt("inactive rank exceeds grid extent"))
+                        };
+                    }
+                    rank -= zeros;
+                    word_idx += 1;
+                }
+                let mut block = word_idx >> 3;
+                while block < full_blocks {
+                    let zeros = 512 - usize::from(self.blocks[block]);
+                    if rank < zeros {
+                        let mut cur = block << 3;
+                        let end = cur + 8;
+                        while cur < end {
+                            let inv = !self.words[cur];
+                            let wz = inv.count_ones() as usize;
+                            if rank < wz {
+                                return Ok((cur << 6) + select_in_word(inv, rank));
+                            }
+                            rank -= wz;
+                            cur += 1;
+                        }
+                        return Err(Error::corrupt("inactive rank exceeds grid extent"));
+                    }
+                    rank -= zeros;
+                    block += 1;
+                }
+                let mut cur = (block << 3).max(word_idx);
+                while cur < limit {
+                    let inv = !self.words[cur];
+                    let wz = inv.count_ones() as usize;
+                    if rank < wz {
+                        let idx = (cur << 6) + select_in_word(inv, rank);
+                        return if idx < self.extent {
+                            Ok(idx)
+                        } else {
+                            Err(Error::corrupt("inactive rank exceeds grid extent"))
+                        };
+                    }
+                    rank -= wz;
+                    cur += 1;
+                }
+                Err(Error::corrupt("inactive rank exceeds grid extent"))
+            }
+            GridMode::Fenwick => {
+                let next_block = word_idx.div_ceil(4);
+                let scan_end = (next_block << 2).min(limit);
+                while word_idx < scan_end {
+                    let inv = !self.words[word_idx];
+                    let zeros = inv.count_ones() as usize;
+                    if rank < zeros {
+                        let idx = (word_idx << 6) + select_in_word(inv, rank);
+                        return if idx < self.extent {
+                            Ok(idx)
+                        } else {
+                            Err(Error::corrupt("inactive rank exceeds grid extent"))
+                        };
+                    }
+                    rank -= zeros;
+                    word_idx += 1;
+                }
+                if word_idx >= limit {
+                    return Err(Error::corrupt("inactive rank exceeds grid extent"));
+                }
+                let full_blocks = self.extent >> 8;
+                let (mut cur, mut rem) = if next_block < full_blocks {
+                    let target = (next_block << 8) - self.bit_sum(next_block) + rank;
+                    let mut pos = 0usize;
+                    let mut rem = target;
+                    let mut step = self.bit_top;
+                    while step > 0 {
+                        let next = pos + step;
+                        if next <= full_blocks {
+                            let zeros = (step << 8) - self.bit[next] as usize;
+                            if zeros <= rem {
+                                rem -= zeros;
+                                pos = next;
+                            }
+                        }
+                        step >>= 1;
+                    }
+                    (pos << 2, rem)
+                } else {
+                    (word_idx, rank)
+                };
+                while cur < limit {
+                    let inv = !self.words[cur];
+                    let wz = inv.count_ones() as usize;
+                    if rem < wz {
+                        let idx = (cur << 6) + select_in_word(inv, rem);
+                        return if idx < self.extent {
+                            Ok(idx)
+                        } else {
+                            Err(Error::corrupt("inactive rank exceeds grid extent"))
+                        };
+                    }
+                    rem -= wz;
+                    cur += 1;
+                }
+                Err(Error::corrupt("inactive rank exceeds grid extent"))
+            }
+        }
+    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -790,6 +950,25 @@ impl Dictionary {
         }
         symbols.sort_unstable_by_key(|&i| (u32::MAX - bins[i as usize], i));
         bins[..=max_seen].fill(0);
+
+        // Sort entries ascending within each equal-code-length rank bucket
+        // (`32..40, 40..48, ...`) so Pcodec's delta encoding compresses the
+        // vocabulary ~57% smaller without changing symbol code lengths.
+        let n = symbols.len();
+        let mut start = 32usize;
+        let mut exp = 5u32;
+        while start < n {
+            let step = 1usize << (exp - 2);
+            for _ in 0..4 {
+                if start >= n {
+                    break;
+                }
+                let end = (start + step).min(n);
+                symbols[start..end].sort_unstable();
+                start = end;
+            }
+            exp += 1;
+        }
 
         let index = if symbols.is_empty() {
             DictIndex::Empty
@@ -1159,29 +1338,24 @@ fn transfer_with<C: Stream, L: LevelAccess, S: RowSink>(
                     let active = grid.contains(start);
                     let same_first = first && hist.first == start;
                     let price_depth = grid.depth(if first { hist.first } else { start });
+                    let encode_price_code = |grid: &Grid, slot_in: usize| -> u64 {
+                        if slot_in > start + 16 && grid.max.abs_diff(slot_in) <= 3 {
+                            5 + 4 * zig(slot_in as i64 - grid.max as i64)
+                        } else if slot_in >= start && grid.contains(slot_in) {
+                            2 * grid.rank(start, slot_in) as u64
+                        } else if first && slot_in == hist.first {
+                            1
+                        } else if slot_in >= start {
+                            let k = (slot_in - start) - grid.rank(start, slot_in);
+                            3 + 4 * k as u64
+                        } else {
+                            3 + 2 * zig(slot_in as i64 - start as i64) + 28
+                        }
+                    };
                     let (code, idx) = if C::TRAIN_ONLY {
-                        let code = if slot_in > start + 16 && grid.max.abs_diff(slot_in) <= 3 {
-                            5 + 4 * zig(slot_in as i64 - grid.max as i64)
-                        } else if slot_in >= start && grid.contains(slot_in) {
-                            2 * grid.rank(start, slot_in) as u64
-                        } else if first && slot_in == hist.first {
-                            1
-                        } else {
-                            3 + 2 * zig(slot_in as i64 - start as i64)
-                                + 28 * u64::from(slot_in < start)
-                        };
-                        (code, slot_in)
+                        (encode_price_code(grid, slot_in), slot_in)
                     } else if C::WRITE {
-                        let raw_code = if slot_in > start + 16 && grid.max.abs_diff(slot_in) <= 3 {
-                            5 + 4 * zig(slot_in as i64 - grid.max as i64)
-                        } else if slot_in >= start && grid.contains(slot_in) {
-                            2 * grid.rank(start, slot_in) as u64
-                        } else if first && slot_in == hist.first {
-                            1
-                        } else {
-                            3 + 2 * zig(slot_in as i64 - start as i64)
-                                + 28 * u64::from(slot_in < start)
-                        };
+                        let raw_code = encode_price_code(grid, slot_in);
                         let ctx = Ctx(
                             place + 4 * u32::from(active),
                             density + 16 * hist.tag,
@@ -1204,8 +1378,10 @@ fn transfer_with<C: Stream, L: LevelAccess, S: RowSink>(
                             grid.max
                                 .checked_add_signed(inv((code - 5) / 4) as isize)
                                 .ok_or_else(|| Error::corrupt("price edge offset out of bounds"))?
+                        } else if code % 4 == 3 {
+                            grid.select_inactive(start, ((code - 3) / 4) as usize)?
                         } else {
-                            let adjusted = code - 28 * u64::from(code % 4 == 1);
+                            let adjusted = code - 28;
                             start
                                 .checked_add_signed(inv((adjusted - 3) / 2) as isize)
                                 .ok_or_else(|| Error::corrupt("price step offset out of bounds"))?
@@ -1591,6 +1767,49 @@ mod tests {
                         assert_eq!(grid.select(start, k)?, pt, "span={span}");
                     }
                     assert!(grid.select(0, active.len()).is_err());
+
+                    // Verify select_inactive bijection across all three tiers, including
+                    // non-aligned extents and tail slots past the last full block.
+                    let inactive: Vec<usize> = present
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &p)| (!p).then_some(i))
+                        .collect();
+                    if !inactive.is_empty() {
+                        for &sample_k in &[
+                            0,
+                            1,
+                            inactive.len() / 3,
+                            inactive.len() * 2 / 3,
+                            inactive.len() - 1,
+                        ] {
+                            let pt = inactive[sample_k];
+                            assert_eq!(pt - grid.rank(0, pt), sample_k, "span={span}");
+                            assert_eq!(grid.select_inactive(0, sample_k)?, pt, "span={span}");
+                        }
+                        let start_in = (span / 3).min(span - 1);
+                        let tail_in: Vec<usize> = inactive
+                            .iter()
+                            .copied()
+                            .filter(|&i| i >= start_in)
+                            .collect();
+                        if !tail_in.is_empty() {
+                            for &sample_k in &[0, tail_in.len() / 2, tail_in.len() - 1] {
+                                let pt = tail_in[sample_k];
+                                assert_eq!(
+                                    (pt - start_in) - grid.rank(start_in, pt),
+                                    sample_k,
+                                    "span={span}"
+                                );
+                                assert_eq!(
+                                    grid.select_inactive(start_in, sample_k)?,
+                                    pt,
+                                    "span={span}"
+                                );
+                            }
+                        }
+                        assert!(grid.select_inactive(0, inactive.len()).is_err());
+                    }
                 }
             }
 

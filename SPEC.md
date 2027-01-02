@@ -174,26 +174,36 @@ Encodes `F` frames (`0 <= F <= rows`, sum of `bids + asks == rows`):
 2. **Primary timestamp `ts`:** 1-byte mode tag:
    - `0`: Pcodec lane of wrapped `i64` first differences (`ts[i] - ts[i-1]`).
    - `1`: `origin: u64 LE`, followed by Pcodec lane of tick delta `(tick[i] - tick[i-1])` where `tick = (ts - origin) / step`, plus Pcodec lane of phase `(ts - origin) % step` (each phase MUST be `< step`).
+   - `2`: centered grid PLL: `origin: u64 LE`, followed by Pcodec lane of rounded tick delta (`dtick`), plus delta-coded Pcodec lane of signed centered residuals `rem` such that `ts = origin + tick * step + rem` (`u64` range checked).
+   - `3`: step-PLL: `origin: u64 LE`, followed by Pcodec lane of step multiples `k` and Pcodec lane of signed centered residuals `err` such that `ts[i] = ts[i-1] + (k * step + err)`.
 3. **Side counts & snapshot flag:** 1-byte mode tag:
    - `0`: lane of `bids | (snap << 32)`, followed by 16-bucket grouped lanes of `asks` conditioned on `min(bids, 2)`.
-   - `1`: lane of `(bids + asks - 1) | (snap << 33)`, followed by 16-bucket grouped lanes of `bids` conditioned on bucketed `total = bids + asks`.
+   - `1`: separate `snap` lane (`0` or `1`), followed by 16 causal length-prefixed buckets of `total - 1` conditioned on `count_group(prev_total)`, followed by 16-bucket grouped lanes of `bids` conditioned on `count_group(total)`.
+   - `2`: separate `snap` lane (`0` or `1`), followed by 8 causal length-prefixed buckets of `bids` conditioned on `min(prev_bids, 3) + 4 * (prev_asks > 0)`, followed by 9 causal length-prefixed buckets of `asks` conditioned on `min(bids, 2) + 3 * min(prev_asks, 2)`.
    - Every decoded frame MUST satisfy `snap <= 1` and `bids + asks >= 1`.
-4. **Latency `cts - ts`:** 1-byte mode tag (`0`: single lane; `1`: 16-bucket grouped by `floor(log2(bids + asks)).min(7)`).
+4. **Latency `cts - ts`:** 1-byte mode tag:
+   - `0`: single lane (`delta=true`).
+   - `1`: 16-bucket grouped by `floor(log2(bids + asks)).min(7)` (`delta=true`).
+   - `2`: first differences `lag[i] - lag[i-1]` in 16 buckets conditioned on `dt_group(ts[i] - ts[i-1])` (`0` if `dt == 0`, else `(1 + floor(log2(dt))).min(15)`).
 5. **Update ID `u`:** single Pcodec lane of first differences `u[i] - u[i-1]`.
 6. **Sequence `seq`:** 1-byte mode tag:
    - `0`: single lane of first differences.
    - `1`: 16-bucket grouped by `((cts[i] - cts[i-1]) * 8 / step).min(15)`.
    - `2`: same 16-bucket grouping of residuals after subtracting a rolling linear rate forecast from the past up to 33 frames.
+   - `3`: residuals `dseq - (bids + asks)` in 16 buckets conditioned on `count_group(bids + asks)`.
 
 Each Pcodec lane is encoded as `len: u32 LE`, `unit: i64 LE (>= 1)`:
 - If `len == 0`, all values in the lane equal `unit` (constant lane).
 - Otherwise, `len` bytes hold a Pcodec standalone `i64` stream multiplied by `unit` on decode.
+- Causal length-prefixed buckets prepend `bucket_count: u32 LE` before each bucket's lane; bucket counts MUST sum to `F`.
 
 ### 4.2 Quantity Vocabulary (`dict_pco`)
 
 A Pcodec standalone stream of `u32` entries (bounded by `min(2^20, 2 * rows / 16)`),
-each strictly in `1..2^20`, sorted by descending observed frequency of absolute
-quantities and change magnitudes occurring at least 16 times.
+each strictly in `1..2^20`, selected by descending observed frequency of absolute
+quantities and change magnitudes occurring at least 16 times, then sorted
+ascending within each equal-code-length rank bucket (`32..40, 40..48, 48..56, 56..64, 64..80, ...`)
+so delta-coded Pcodec storage shrinks without altering symbol code lengths.
 
 Mapping between rank `r` and value `v`:
 - If `r < symbols.len()`: `v = symbols[r]`.
@@ -211,7 +221,8 @@ For each level update `(side, i)` within a frame:
    - Even code `2 * r`: `r`-th active level at or beyond `start` (`Grid::select(start, r)`).
    - `code == 1`: repeats previous frame's first touched slot `h.first`.
    - `code % 4 == 1 && code <= 29`: signed zigzag offset from `grid.max` (`(code - 5) / 4`).
-   - Otherwise: signed zigzag offset from `start` (after subtracting `28` if `code % 4 == 1`).
+   - `code % 4 == 3`: `((code - 3) / 4)`-th **inactive** level at or beyond `start` (`Grid::select_inactive(start, (code - 3) / 4)`).
+   - Otherwise (`code % 4 == 1 && code > 29`): negative signed zigzag offset from `start` (`inv((code - 31) / 2)`).
 2. **Quantity command `tag` (`0..=7`) and optional argument:**
    - `0`: remove (`q = 0`)
    - `1`: restore previous (`q = level.older`)
@@ -222,12 +233,19 @@ For each level update `(side, i)` within a frame:
    - `6`: signed delta via recent lot ring (`mag = lots.get(arg / 2)`, sign = `arg & 1`)
    - `7`: close an opposite lifetime move (`q = level.last + level.recent[arg]`)
 
-### 4.4 Symbol Tokenization, Context Lattice, and Frequency Tables
+### 4.4 Symbol Tokenization, Context Lattice, and Clustered Frequency Tables
 
 There are `17,376` fixed contexts (`2,688` price + `12,288` command + `2,400` argument).
 
-Any non-negative integer `v < 2^61` is split using `b = protected_bits(ctx)`
-(`2` for price contexts, `1` for delta-argument contexts `tag in {4, 6}`, `0` otherwise):
+**Price-code tokenization (`v < 2^30`, `SMALL_PRICE = 64`, `b = 2`, `m = 1`):**
+- If `v < 64`: `symbol = v`, `0` tail bits.
+- If `v >= 64`: let `exp = floor(log2(v))` (`6..=29`), `n = exp - 3` (`3..=26`):
+  - `low = v & 3`, `high = (v >> (n + 2)) & 1`
+  - `symbol = 64 + ((n - 3) << 3) + (high << 2) + low` (`64..=255`)
+  - `mid = (v >> 2) & ((1 << n) - 1)` written least-significant-bit first into `tail_bytes`.
+
+**Quantity-argument tokenization (`v < 2^61`, `SMALL = 32`):**
+Using `b = 1` for delta-argument contexts (`tag in {4, 6}`) and `b = 0` otherwise:
 - If `v < 32`: `symbol = v`, `0` tail bits.
 - If `v >= 32`: let `exp = floor(log2(v))` (`5..=60`), `n = exp - 2` (`3..=58`):
   - `low = v & ((1 << b) - 1)`
@@ -235,40 +253,48 @@ Any non-negative integer `v < 2^61` is split using `b = protected_bits(ctx)`
   - `symbol = 32 + ((exp - 5) << 2) + (high << b) + low` (`32..=255`)
   - `mid = (v >> b) & ((1 << n) - 1)` written least-significant-bit first into `tail_bytes`.
 
-`freq_pco` is a Pcodec standalone stream of `u16` values walking contexts `0..17376` in order:
-- `0` indicates an inactive context (no further entries for this context).
-- `last` in `1..=255` indicates an active context with alphabet `0..=last`, followed immediately by `last` strictly positive `u16` frequencies `f[0..last]` summing to `< 4096`; the final symbol receives `f[last] = 4096 - sum(f[0..last])`.
+**Clustered frequency section (`freq_pco`):**
+Contexts are partitioned into `n_clusters` shared sparse probability tables (`<= 17,376`)
+plus zero-bit constant mappings for single-symbol contexts:
+- `n_clusters: u16 LE`
+- Five length-prefixed (`u32 LE`) Pcodec standalone `u16` streams (no trailing bytes):
+  1. `active_deltas`: gap-1 delta-coded active context IDs in `0..17376`.
+  2. `active_map` (same length as `active_deltas`): `m < n_clusters` selects cluster `m`; `m in n_clusters..n_clusters+256` maps to constant symbol `m - n_clusters` (consumes no symbols from the rANS stream).
+  3. `cl_k` (`n_clusters` entries): active symbol count `k` (`2..=256`) per cluster.
+  4. `cl_sym_deltas` (`sum(cl_k)` entries): per cluster, `k` gap-1 delta-coded strictly increasing symbol values in `0..=255`.
+  5. `cl_freqs` (`sum(cl_k) - n_clusters` entries): per cluster, `k - 1` strictly positive `u16` frequencies summing to `< 4096`; the final active symbol receives `4096 - sum`.
 
-### 4.5 Three-Stream 4-Way Interleaved 12-Bit Alias-Table rANS (`price_ans`, `cmd_ans`, `arg_ans`)
+### 4.5 Three-Stream 4-Way Interleaved 12-Bit Sparse Alias-Table rANS (`price_ans`, `cmd_ans`, `arg_ans`)
 
-Symbols are split into three independent rANS streams by family (price codes,
-quantity commands, and quantity arguments), each carrying four interleaved
-state registers (`states[0..4]`) cycling `lane = i & 3` so renormalization and
-multiply latency stay off the critical path on both encode and decode.
+Non-constant symbols are split into three independent rANS streams by family
+(price codes, quantity commands, and quantity arguments), each carrying four
+interleaved state registers (`states[0..4]`) cycling `lane = i & 3` so
+renormalization and multiply latency stay off the critical path on both encode
+and decode. Constant contexts bypass the rANS stream completely.
 
 - Probability scale: `SCALE = 4096` (`SCALE_BITS = 12`).
 - Lower state bound / sentinel: `RANS_L = 65536` (`1 << 16`).
-- **Deterministic alias slot bijection (Vose/Walker alias method, `ryg_rans`):**
-  For an active context with alphabet `N` (`2..=256`) and quantized frequencies
-  `freq[0..N]` summing to `4096`:
+- **Deterministic sparse alias slot bijection (Vose/Walker alias method, `ryg_rans`):**
+  For an active cluster with `N` (`2..=256`) strictly increasing active symbols
+  `syms[0..N]` and quantized frequencies `freq[0..N]` summing to `4096`:
   - Let `K = N.next_power_of_two()` (`2..=256`), `shift = 12 - log2(K)` (`4..=11`),
     and `bucket_size = 1 << shift`.
-  - Initialize `rem[s] = freq[s]` for `s < N` and `rem[s] = 0` for `N <= s < K`.
-  - Push `s = 0..K` onto stack `small` if `rem[s] < bucket_size`, else onto `large`.
+  - Initialize `rem[j] = freq[j]` for `j < N` and `rem[j] = 0` for `N <= j < K`.
+  - Push `j = 0..K` onto stack `small` if `rem[j] < bucket_size`, else onto `large`.
   - While `small` is non-empty, pop `s` from `small` and `l` from `large`:
-    - Bucket `s` holds `divider[s] = rem[s]` primary slots `(s, 0..rem[s])` and
-      `need = bucket_size - rem[s]` alias slots mapped to `alias_sym[s] = l`
+    - Bucket `s` holds `divider[s] = rem[s]` primary slots `(syms[s], 0..rem[s])`
+      and `need = bucket_size - rem[s]` alias slots mapped to `alias_sym[s] = syms[l]`
       with `alias_bias[s] = rem[l] - bucket_size` (non-negative since
       `rem[l] >= bucket_size`), covering cumulative-within-symbol offsets
       `rem[l] - need .. rem[l]`.
     - Decrement `rem[l] -= need`; push `l` onto `small` if `rem[l] < bucket_size`,
       else onto `large`.
   - Every remaining `l` on `large` has `divider[l] = bucket_size` (pure primary
-    bucket with offsets `0..bucket_size`).
+    bucket for `syms[l]` with offsets `0..bucket_size`).
   - Let `slot(sym, r)` be the unique 12-bit slot `((b << shift) | pos)` assigned
     to `(sym, r)` for `0 <= r < freq[sym]`.
 - **Encoding** (4-way interleaved lanes `states[0..4]`, reverse symbol order per stream, starting from `states = [RANS_L; 4]`):
-  For symbol `i` from `N - 1` down to `0`, let `lane = i & 3` and `state = states[lane]`:
+  For symbol `i` from `M - 1` down to `0`, let `lane = i & 3` and `state = states[lane]`:
   ```
   if state >= (freq << 20):
       emit_u16_le(state & 0xFFFF)
@@ -285,12 +311,12 @@ multiply latency stay off the critical path on both encode and decode.
     bucket = slot >> shift
     pos    = slot & ((1 << shift) - 1)
     if pos < divider[bucket]:
-        s   = bucket
-        f   = freq[bucket]
+        s   = primary_sym[bucket]
+        f   = primary_freq[bucket]
         rem = pos
     else:
         s   = alias_sym[bucket]
-        f   = freq[s]
+        f   = alias_freq[bucket]
         rem = pos + alias_bias[bucket]
     state = f * (state >> 12) + rem
     if state < RANS_L:

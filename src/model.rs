@@ -9,6 +9,7 @@
 //! exact raw mid-bits written to a separate packed bit tape.
 
 use crate::{
+    cluster::{cluster_histograms, finish_cluster_result},
     codec::{table, take},
     error::{Error, Result},
     rans::{self, DecodeArena, DecodeTable, EncodeArena, EncodeTable},
@@ -53,8 +54,13 @@ const COMMAND: usize = 16 * 4 * 4 * 4 * 4 * 3;
 const ARGUMENT: usize = 10 * 5 * 4 * 3 * 4;
 pub(crate) const CONTEXTS: usize = PRICE + COMMAND + ARGUMENT;
 const SMALL: u64 = 32;
+const SMALL_PRICE: u64 = 64;
+const MAX_PRICE_VALUE: u64 = 1u64 << 30;
 const MAX_VALUE: u64 = 1u64 << 61;
 const DEFAULT_COST: u16 = 8 * 64;
+const MDL_C0_BITS: u32 = 10;
+const MDL_C1_BITS: u32 = 5;
+const MAX_FAMILY_CLUSTERS: usize = 256;
 
 const _: () = assert!(CONTEXTS < u16::MAX as usize);
 
@@ -166,6 +172,24 @@ fn token_with_bits(v: u64, b: u32) -> (usize, u32) {
     )
 }
 
+/// Price-code tokenization: direct symbols `0..64`, then 8 symbols per octave
+/// protecting 2 low flag bits (`b = 2`) plus 1 high mantissa bit (`m = 1`).
+/// Covers all values `< MAX_PRICE_VALUE = 2^30` in symbols `0..=255`.
+#[inline]
+fn token_price_s64(v: u64) -> (usize, u32) {
+    if v < SMALL_PRICE {
+        return (v as usize, 0);
+    }
+    let exp = v.ilog2();
+    let n = exp - 3;
+    let high = ((v >> (n + 2)) & 1) as u32;
+    let low = (v & 3) as u32;
+    (
+        (SMALL_PRICE as u32 + ((n - 3) << 3) + (high << 2) + low) as usize,
+        n,
+    )
+}
+
 /// Reusable direct family-split encoder scratch buffers owned by [`crate::Scratch`].
 pub(crate) struct EncodeBuffers {
     price_counts: Vec<[u32; 256]>,
@@ -191,8 +215,8 @@ pub(crate) struct EncodeBuffers {
     cmd_symbols: Vec<u32>,
     arg_symbols: Vec<u32>,
     writer_tails: Vec<u8>,
-    frequencies: Vec<u16>,
-    quantized: Vec<u16>,
+    quant_syms: Vec<u8>,
+    quant_freqs: Vec<u16>,
     models: Vec<EncodeTable>,
     enc_arena: EncodeArena,
 }
@@ -223,8 +247,8 @@ impl EncodeBuffers {
             cmd_symbols: Vec::new(),
             arg_symbols: Vec::new(),
             writer_tails: Vec::new(),
-            frequencies: Vec::new(),
-            quantized: Vec::with_capacity(256),
+            quant_syms: Vec::with_capacity(256),
+            quant_freqs: Vec::with_capacity(256),
             models: vec![EncodeTable::default(); CONTEXTS],
             enc_arena: EncodeArena::default(),
         }
@@ -375,8 +399,10 @@ impl Stream for Trainer<'_> {
 
     #[inline]
     fn price_code(&mut self, _ctx: Ctx, val: u64) -> Result<u64> {
-        if val >= MAX_VALUE {
-            return Err(Error::invalid_input("value exceeds lobz symbol domain"));
+        if val >= MAX_PRICE_VALUE {
+            return Err(Error::invalid_input(
+                "price code exceeds lobz symbol domain",
+            ));
         }
         Ok(val)
     }
@@ -452,82 +478,173 @@ impl<const OPTIMIZE: bool> Writer<'_, OPTIMIZE> {
     }
 
     pub(crate) fn finish(self, dst: &mut Vec<u8>) -> Result<()> {
-        self.buf.frequencies.clear();
         self.buf.enc_arena.clear();
 
-        // 1. Price contexts (0..PRICE)
-        for pid in 0..PRICE {
-            let len = usize::from(self.buf.price_lens[pid]);
-            if len == 0 {
-                self.buf.frequencies.push(0);
-                continue;
+        let mut price_sparse = Vec::with_capacity(self.buf.price_touched.len());
+        for pid in self.buf.price_touched.drain(..) {
+            let p = usize::from(pid);
+            let len = usize::from(self.buf.price_lens[p]);
+            let mut entries = Vec::new();
+            for (s, &cnt) in self.buf.price_counts[p][..len].iter().enumerate() {
+                if cnt > 0 {
+                    entries.push((s as u8, cnt));
+                }
             }
-            let last = (len - 1).max(1);
-            let total = rans::quantize_into(
-                &self.buf.price_counts[pid][..=last],
-                &mut self.buf.quantized,
+            self.buf.price_counts[p][..len].fill(0);
+            self.buf.price_lens[p] = 0;
+            if !entries.is_empty() {
+                price_sparse.push((p, entries));
+            }
+        }
+
+        let mut cmd_sparse = Vec::with_capacity(self.buf.cmd_touched.len());
+        for cid in self.buf.cmd_touched.drain(..) {
+            let c = usize::from(cid);
+            let len = usize::from(self.buf.cmd_lens[c]);
+            let mut entries = Vec::new();
+            for (s, &cnt) in self.buf.cmd_counts[c][..len].iter().enumerate() {
+                if cnt > 0 {
+                    entries.push((s as u8, cnt));
+                }
+            }
+            self.buf.cmd_counts[c] = [0; 8];
+            self.buf.cmd_lens[c] = 0;
+            if !entries.is_empty() {
+                cmd_sparse.push((PRICE + c, entries));
+            }
+        }
+
+        let mut arg_sparse = Vec::with_capacity(self.buf.arg_touched.len());
+        for aid in self.buf.arg_touched.drain(..) {
+            let a = usize::from(aid);
+            let len = usize::from(self.buf.arg_lens[a]);
+            let mut entries = Vec::new();
+            for (s, &cnt) in self.buf.arg_counts[a][..len].iter().enumerate() {
+                if cnt > 0 {
+                    entries.push((s as u8, cnt));
+                }
+            }
+            self.buf.arg_counts[a][..len].fill(0);
+            self.buf.arg_lens[a] = 0;
+            if !entries.is_empty() {
+                arg_sparse.push((PRICE + COMMAND + a, entries));
+            }
+        }
+
+        let mut all_mapped = Vec::new();
+        let mut all_clusters = Vec::new();
+        let mut all_consts = Vec::new();
+
+        let fam1 = cluster_histograms(
+            price_sparse,
+            256,
+            MAX_FAMILY_CLUSTERS,
+            MDL_C0_BITS,
+            MDL_C1_BITS,
+            0,
+        );
+        all_mapped.extend(fam1.mapped);
+        all_clusters.extend(fam1.clusters);
+        all_consts.extend(fam1.consts);
+
+        let fam2 = cluster_histograms(
+            cmd_sparse,
+            8,
+            MAX_FAMILY_CLUSTERS,
+            MDL_C0_BITS,
+            MDL_C1_BITS,
+            all_clusters.len(),
+        );
+        all_mapped.extend(fam2.mapped);
+        all_clusters.extend(fam2.clusters);
+        all_consts.extend(fam2.consts);
+
+        let fam3 = cluster_histograms(
+            arg_sparse,
+            256,
+            MAX_FAMILY_CLUSTERS,
+            MDL_C0_BITS,
+            MDL_C1_BITS,
+            all_clusters.len(),
+        );
+        all_mapped.extend(fam3.mapped);
+        all_clusters.extend(fam3.clusters);
+        all_consts.extend(fam3.consts);
+
+        let res = finish_cluster_result(CONTEXTS, all_mapped, all_clusters, all_consts);
+        let n_clusters = u16::try_from(res.cluster_counts.len())
+            .map_err(|_| Error::LimitExceeded("cluster count exceeds u16"))?;
+
+        let mut cluster_tables = Vec::with_capacity(res.cluster_counts.len());
+        let mut cl_k = Vec::<u16>::with_capacity(res.cluster_counts.len());
+        let mut cl_sym_deltas = Vec::<u16>::new();
+        let mut cl_freqs = Vec::<u16>::new();
+
+        for counts in &res.cluster_counts {
+            let total = rans::quantize_kl_into(
+                counts,
+                &mut self.buf.quant_syms,
+                &mut self.buf.quant_freqs,
             )?;
-            self.buf.frequencies.push(last as u16);
-            self.buf
-                .frequencies
-                .extend_from_slice(&self.buf.quantized[..last]);
-            self.buf.models[pid] = self
-                .buf
-                .enc_arena
-                .build_context(&self.buf.quantized, total >= rans::ENCODE_REMAP_HITS)?;
-            self.buf.price_counts[pid][..len].fill(0);
-            self.buf.price_lens[pid] = 0;
-        }
-        self.buf.price_touched.clear();
+            let tbl = self.buf.enc_arena.build_sparse(
+                &self.buf.quant_syms,
+                &self.buf.quant_freqs,
+                total >= rans::ENCODE_REMAP_HITS,
+            )?;
+            cluster_tables.push(tbl);
 
-        // 2. Command contexts (PRICE..PRICE+COMMAND)
-        for cid in 0..COMMAND {
-            let len_u8 = self.buf.cmd_lens[cid];
-            if len_u8 == 0 {
-                self.buf.frequencies.push(0);
-                continue;
+            let k = self.buf.quant_syms.len();
+            cl_k.push(k as u16);
+            let mut prev_sym = 0u16;
+            for (j, (&sym, &freq)) in self
+                .buf
+                .quant_syms
+                .iter()
+                .zip(&self.buf.quant_freqs)
+                .enumerate()
+            {
+                let s = u16::from(sym);
+                cl_sym_deltas.push(if j == 0 { s } else { s - prev_sym - 1 });
+                prev_sym = s;
+                if j + 1 < k {
+                    cl_freqs.push(freq);
+                }
             }
-            let last = (usize::from(len_u8) - 1).max(1);
-            let total =
-                rans::quantize_into(&self.buf.cmd_counts[cid][..=last], &mut self.buf.quantized)?;
-            self.buf.frequencies.push(last as u16);
-            self.buf
-                .frequencies
-                .extend_from_slice(&self.buf.quantized[..last]);
-            self.buf.models[PRICE + cid] = self
-                .buf
-                .enc_arena
-                .build_context(&self.buf.quantized, total >= rans::ENCODE_REMAP_HITS)?;
-            self.buf.cmd_counts[cid] = [0; 8];
-            self.buf.cmd_lens[cid] = 0;
         }
-        self.buf.cmd_touched.clear();
 
-        // 3. Argument contexts (PRICE+COMMAND..CONTEXTS)
-        for aid in 0..ARGUMENT {
-            let len = usize::from(self.buf.arg_lens[aid]);
-            if len == 0 {
-                self.buf.frequencies.push(0);
-                continue;
+        let mut active_deltas = Vec::<u16>::new();
+        let mut active_map = Vec::<u16>::new();
+        let mut prev_id = 0usize;
+        for (id, &val) in res.ctx_map.iter().enumerate() {
+            if val == u16::MAX {
+                self.buf.models[id] = EncodeTable::default();
+            } else {
+                active_deltas.push((id - prev_id) as u16);
+                prev_id = id + 1;
+                active_map.push(val);
+                self.buf.models[id] = if val < n_clusters {
+                    cluster_tables[usize::from(val)]
+                } else {
+                    EncodeTable::constant()
+                };
             }
-            let last = (len - 1).max(1);
-            let total =
-                rans::quantize_into(&self.buf.arg_counts[aid][..=last], &mut self.buf.quantized)?;
-            self.buf.frequencies.push(last as u16);
-            self.buf
-                .frequencies
-                .extend_from_slice(&self.buf.quantized[..last]);
-            self.buf.models[PRICE + COMMAND + aid] = self
-                .buf
-                .enc_arena
-                .build_context(&self.buf.quantized, total >= rans::ENCODE_REMAP_HITS)?;
-            self.buf.arg_counts[aid][..len].fill(0);
-            self.buf.arg_lens[aid] = 0;
         }
-        self.buf.arg_touched.clear();
 
-        let packed =
-            pco::standalone::simple_compress(&self.buf.frequencies, &pco::ChunkConfig::default())?;
+        let mut packed = Vec::new();
+        packed.extend_from_slice(&n_clusters.to_le_bytes());
+        for arr in [
+            &active_deltas,
+            &active_map,
+            &cl_k,
+            &cl_sym_deltas,
+            &cl_freqs,
+        ] {
+            let blob = pco::standalone::simple_compress(arr, &pco::ChunkConfig::default())?;
+            let blob_len = u32::try_from(blob.len())
+                .map_err(|_| Error::LimitExceeded("frequency sub-table exceeds u32 length"))?;
+            packed.extend_from_slice(&blob_len.to_le_bytes());
+            packed.extend_from_slice(&blob);
+        }
         let packed_len = u32::try_from(packed.len())
             .map_err(|_| Error::LimitExceeded("frequency table exceeds u32 length"))?;
         dst.extend_from_slice(&packed_len.to_le_bytes());
@@ -542,24 +659,29 @@ impl<const OPTIMIZE: bool> Writer<'_, OPTIMIZE> {
         let byte_len = self.tails_bits.div_ceil(8) as usize;
         dst.extend_from_slice(&self.buf.writer_tails[..byte_len]);
 
+        let price_models = &self.buf.models[..PRICE];
+        self.buf.price_symbols.truncate(self.price_pos);
+        self.buf
+            .price_symbols
+            .retain(|&e| !price_models[(e >> 8) as usize].is_const());
         Self::encode_lane(
             dst,
             &self.buf.enc_arena,
-            &self.buf.models[..PRICE],
-            &self.buf.price_symbols[..self.price_pos],
+            price_models,
+            &self.buf.price_symbols,
         )?;
-        Self::encode_lane(
-            dst,
-            &self.buf.enc_arena,
-            &self.buf.models[PRICE..PRICE + COMMAND],
-            &self.buf.cmd_symbols,
-        )?;
-        Self::encode_lane(
-            dst,
-            &self.buf.enc_arena,
-            &self.buf.models[PRICE + COMMAND..],
-            &self.buf.arg_symbols,
-        )?;
+
+        let cmd_models = &self.buf.models[PRICE..PRICE + COMMAND];
+        self.buf
+            .cmd_symbols
+            .retain(|&e| !cmd_models[(e >> 8) as usize].is_const());
+        Self::encode_lane(dst, &self.buf.enc_arena, cmd_models, &self.buf.cmd_symbols)?;
+
+        let arg_models = &self.buf.models[PRICE + COMMAND..];
+        self.buf
+            .arg_symbols
+            .retain(|&e| !arg_models[(e >> 8) as usize].is_const());
+        Self::encode_lane(dst, &self.buf.enc_arena, arg_models, &self.buf.arg_symbols)?;
         Ok(())
     }
 }
@@ -602,11 +724,13 @@ impl<const OPTIMIZE: bool> Stream for Writer<'_, OPTIMIZE> {
 
     #[inline]
     fn price_code(&mut self, ctx: Ctx, v: u64) -> Result<u64> {
-        if v >= MAX_VALUE {
-            return Err(Error::invalid_input("value exceeds lobz symbol domain"));
+        if v >= MAX_PRICE_VALUE {
+            return Err(Error::invalid_input(
+                "price code exceeds lobz symbol domain",
+            ));
         }
         let pid = index_price(ctx);
-        let (symbol, n) = token_with_bits(v, 2);
+        let (symbol, n) = token_price_s64(v);
         if n > 0 {
             self.push_tail((v >> 2) & ((1 << n) - 1), n);
         }
@@ -744,32 +868,98 @@ impl<'a, 'b> Reader<'a, 'b> {
         }
         buf.arena.clear();
 
-        let n = u32::from_le_bytes(take(&mut bytes)?) as usize;
+        let freq_len = u32::from_le_bytes(take(&mut bytes)?) as usize;
         let (packed, mut bytes) = bytes
-            .split_at_checked(n)
+            .split_at_checked(freq_len)
             .ok_or_else(|| Error::corrupt("truncated frequency table"))?;
-        let freq = table::<u16>(packed, CONTEXTS * 256)?;
-        let mut rest = freq.as_slice();
-        for id in 0..CONTEXTS {
-            let (&last, tail) = rest
-                .split_first()
-                .ok_or_else(|| Error::corrupt("truncated context header"))?;
-            rest = tail;
-            if last == 0 {
-                continue;
-            }
-            if last >= 256 {
-                return Err(Error::corrupt("invalid symbol range"));
-            }
-            let (freqs, next) = rest
-                .split_at_checked(usize::from(last))
-                .ok_or_else(|| Error::corrupt("truncated context frequencies"))?;
-            rest = next;
-            buf.models[id] = buf.arena.build_prefix(freqs)?;
-            buf.active.push(id as u16);
+        let mut cursor = packed;
+        let n_clusters = u16::from_le_bytes(take(&mut cursor)?);
+        let n_clusters_usize = usize::from(n_clusters);
+        if n_clusters_usize > CONTEXTS {
+            return Err(Error::corrupt("cluster count exceeds context count"));
         }
-        if !rest.is_empty() {
-            return Err(Error::corrupt("extra frequency entries"));
+        let mut read_arr = |max: usize| -> Result<Vec<u16>> {
+            let ln = u32::from_le_bytes(take(&mut cursor)?) as usize;
+            let (sl, rest) = cursor
+                .split_at_checked(ln)
+                .ok_or_else(|| Error::corrupt("truncated clustered frequency sub-table"))?;
+            cursor = rest;
+            table::<u16>(sl, max)
+        };
+        let active_deltas = read_arr(CONTEXTS)?;
+        let active_map = read_arr(CONTEXTS)?;
+        if active_deltas.len() != active_map.len() {
+            return Err(Error::corrupt("mismatched active context map lengths"));
+        }
+        let cl_k = read_arr(n_clusters_usize)?;
+        if cl_k.len() != n_clusters_usize {
+            return Err(Error::corrupt("mismatched cluster alphabet count table"));
+        }
+        let mut total_syms = 0usize;
+        for &alpha_len in &cl_k {
+            if !(2..=256).contains(&alpha_len) {
+                return Err(Error::corrupt("invalid cluster alphabet size"));
+            }
+            total_syms += usize::from(alpha_len);
+        }
+        let total_freqs = total_syms - n_clusters_usize;
+        let cl_sym_deltas = read_arr(total_syms)?;
+        let cl_freqs = read_arr(total_freqs)?;
+        if cl_sym_deltas.len() != total_syms || cl_freqs.len() != total_freqs || !cursor.is_empty()
+        {
+            return Err(Error::corrupt("clustered frequency table length mismatch"));
+        }
+
+        let mut cluster_tables = Vec::with_capacity(n_clusters_usize);
+        let mut syms = Vec::<u8>::with_capacity(256);
+        let mut freqs = Vec::<u16>::with_capacity(256);
+        let mut si = 0usize;
+        let mut fi = 0usize;
+        for &alpha_len in &cl_k {
+            let alpha_len = usize::from(alpha_len);
+            syms.clear();
+            freqs.clear();
+            let mut sym = 0u32;
+            for idx in 0..alpha_len {
+                let sd = u32::from(cl_sym_deltas[si]);
+                si += 1;
+                sym = if idx == 0 { sd } else { sym + 1 + sd };
+                if sym > 255 {
+                    return Err(Error::corrupt("cluster symbol delta exceeds 255"));
+                }
+                syms.push(sym as u8);
+            }
+            let mut sum = 0u32;
+            for _ in 0..alpha_len - 1 {
+                let freq = cl_freqs[fi];
+                fi += 1;
+                if freq == 0 || sum + u32::from(freq) >= rans::SCALE {
+                    return Err(Error::corrupt("invalid clustered rANS symbol frequency"));
+                }
+                sum += u32::from(freq);
+                freqs.push(freq);
+            }
+            freqs.push((rans::SCALE - sum) as u16);
+            cluster_tables.push(buf.arena.build_sparse(&syms, &freqs)?);
+        }
+
+        let mut id = 0usize;
+        for (&delta, &mapped) in active_deltas.iter().zip(&active_map) {
+            id = id
+                .checked_add(usize::from(delta))
+                .filter(|&x| x < CONTEXTS)
+                .ok_or_else(|| Error::corrupt("active context id out of bounds"))?;
+            buf.models[id] = if mapped < n_clusters {
+                cluster_tables[usize::from(mapped)]
+            } else {
+                let sym = mapped - n_clusters;
+                if sym > 255 {
+                    return Err(Error::corrupt("invalid constant context symbol"));
+                }
+                DecodeTable::constant(sym as u8)
+            };
+            buf.active.push(id as u16);
+            id += 1;
         }
 
         let bits_u64 = u64::from_le_bytes(take(&mut bytes)?);
@@ -865,6 +1055,20 @@ impl<'a, 'b> Reader<'a, 'b> {
         Ok((high << (n + b)) | (mid << b) | low)
     }
 
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn decode_price_s64(&mut self, symbol: u64) -> Result<u64> {
+        if symbol < SMALL_PRICE {
+            return Ok(symbol);
+        }
+        let lit = symbol - SMALL_PRICE;
+        let n = (lit >> 3) as u32 + 3;
+        let mid = self.literal(n as usize)?;
+        let low = lit & 3;
+        let high = 2 | ((lit >> 2) & 1);
+        Ok((high << (n + 2)) | (mid << 2) | low)
+    }
+
     pub(crate) fn finish(self) -> Result<()> {
         if self.offset != self.bits {
             return Err(Error::corrupt("unconsumed literal bits"));
@@ -882,21 +1086,27 @@ impl Stream for Reader<'_, '_> {
     #[inline(always)]
     fn price_code(&mut self, ctx: Ctx, _: u64) -> Result<u64> {
         let table = self.models[index_price(ctx)];
-        if !table.is_active() {
+        let symbol = if table.is_const() {
+            u64::from(table.const_sym())
+        } else if table.is_active() {
+            u64::from(self.price_ans.decode(self.arena, table)?)
+        } else {
             return Err(Error::corrupt("missing rANS context"));
-        }
-        let symbol = u64::from(self.price_ans.decode(self.arena, table)?);
-        self.decode_symbol_tail(symbol, 2)
+        };
+        self.decode_price_s64(symbol)
     }
 
     #[allow(clippy::inline_always)]
     #[inline(always)]
     fn command(&mut self, ctx: Ctx, _: u64) -> Result<u64> {
         let table = self.models[PRICE + index_command(ctx)];
-        if !table.is_active() {
+        let symbol = if table.is_const() {
+            u64::from(table.const_sym())
+        } else if table.is_active() {
+            u64::from(self.cmd_ans.decode(self.arena, table)?)
+        } else {
             return Err(Error::corrupt("missing rANS context"));
-        }
-        let symbol = u64::from(self.cmd_ans.decode(self.arena, table)?);
+        };
         if symbol > 7 {
             return Err(Error::corrupt("invalid quantity command tag"));
         }
@@ -907,10 +1117,13 @@ impl Stream for Reader<'_, '_> {
     #[inline(always)]
     fn argument(&mut self, ctx: Ctx, _: u64) -> Result<u64> {
         let table = self.models[PRICE + COMMAND + index_argument(ctx)];
-        if !table.is_active() {
+        let symbol = if table.is_const() {
+            u64::from(table.const_sym())
+        } else if table.is_active() {
+            u64::from(self.arg_ans.decode(self.arena, table)?)
+        } else {
             return Err(Error::corrupt("missing rANS context"));
-        }
-        let symbol = u64::from(self.arg_ans.decode(self.arena, table)?);
+        };
         self.decode_symbol_tail(symbol, arg_protected_bits(ctx))
     }
 }
@@ -932,21 +1145,30 @@ mod tests {
     #[test]
     fn transitions_preserve_signs_and_bit_boundaries() -> Result<()> {
         let value_contexts = [
-            Ctx(0, 0, 0),   // price (b = 2)
-            Ctx(3, 117, 6), // price (b = 2)
+            Ctx(0, 0, 0),   // price (SMALL_PRICE=64, b=2, m=1)
+            Ctx(3, 117, 6), // price
             Ctx(32, 32, 1), // delta argument (b = 1)
             Ctx(39, 66, 2), // plain argument (b = 0)
         ];
+        let const_ctx = Ctx(1, 0, 0); // single-symbol constant price context
         let cmd_ctx = Ctx(18, 19, 133);
         // Include an initial 7-bit literal so subsequent 58-bit literals span 9 bytes.
-        let mut items = vec![(value_contexts[0], 512), (value_contexts[0], MAX_VALUE - 1)];
+        let mut items = vec![
+            (value_contexts[0], 512),
+            (value_contexts[0], MAX_PRICE_VALUE - 1),
+            (value_contexts[3], MAX_VALUE - 1),
+            (const_ctx, 42),
+            (const_ctx, 42),
+        ];
         for tag in 0..=7u64 {
             items.push((cmd_ctx, tag));
         }
         for &c in &value_contexts {
-            for j in 0..61 {
+            let max_bits = if c.0 < 8 { 30 } else { 61 };
+            let limit = if c.0 < 8 { MAX_PRICE_VALUE } else { MAX_VALUE };
+            for j in 0..max_bits {
                 for v in [(1u64 << j) - 1, 1u64 << j, (1u64 << j) + 1] {
-                    if v < MAX_VALUE {
+                    if v < limit {
                         items.push((c, v));
                     }
                 }
@@ -971,13 +1193,18 @@ mod tests {
         }
         reader.finish()?;
 
-        // Reject values >= 2^61 and command tags > 7, and verify clean recovery on reused EncodeBuffers.
+        // Reject values >= domain and command tags > 7, and verify clean recovery on reused EncodeBuffers.
         let mut failing_trainer = enc_buf.trainer();
         failing_trainer.command(cmd_ctx, 7)?;
         assert!(failing_trainer.command(cmd_ctx, 8).is_err());
         assert!(
             failing_trainer
-                .price_code(value_contexts[0], MAX_VALUE)
+                .price_code(value_contexts[0], MAX_PRICE_VALUE)
+                .is_err()
+        );
+        assert!(
+            failing_trainer
+                .argument(value_contexts[3], MAX_VALUE)
                 .is_err()
         );
 
@@ -1035,6 +1262,65 @@ mod tests {
         let mut data3 = Vec::new();
         writer3.finish(&mut data3)?;
         assert_eq!(data, data3);
+        Ok(())
+    }
+
+    #[test]
+    fn reject_malformed_clustered_frequency_headers() -> Result<()> {
+        let mut dec_buf = DecodeBuffers::new();
+        let pack_freq = |n_clusters: u16, arrs: [&[u16]; 5], extra: &[u8]| -> Result<Vec<u8>> {
+            let mut inner = Vec::new();
+            inner.extend_from_slice(&n_clusters.to_le_bytes());
+            for a in arrs {
+                let blob = pco::standalone::simple_compress(a, &pco::ChunkConfig::default())?;
+                inner.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+                inner.extend_from_slice(&blob);
+            }
+            inner.extend_from_slice(extra);
+            let mut out = Vec::new();
+            out.extend_from_slice(&(inner.len() as u32).to_le_bytes());
+            out.extend_from_slice(&inner);
+            // Append empty literal tail + three empty 4-way rANS streams.
+            out.extend_from_slice(&0u64.to_le_bytes());
+            for _ in 0..3 {
+                out.extend_from_slice(&16u32.to_le_bytes());
+                for _ in 0..4 {
+                    out.extend_from_slice(&rans::RANS_L.to_le_bytes());
+                }
+            }
+            Ok(out)
+        };
+
+        // 1. Cluster count exceeding CONTEXTS.
+        let bad_nc = pack_freq((CONTEXTS + 1) as u16, [&[], &[], &[], &[], &[]], &[])?;
+        assert!(Reader::new_with(&mut dec_buf, &bad_nc).is_err());
+
+        // 2. Cluster alphabet size < 2.
+        let bad_k = pack_freq(1, [&[0], &[0], &[1], &[0], &[]], &[])?;
+        assert!(Reader::new_with(&mut dec_buf, &bad_k).is_err());
+
+        // 3. Symbol delta overflowing 255.
+        let bad_sym = pack_freq(1, [&[0], &[0], &[2], &[250, 10], &[2048]], &[])?;
+        assert!(Reader::new_with(&mut dec_buf, &bad_sym).is_err());
+
+        // 4. Constant symbol mapping >= n_clusters + 256.
+        let bad_const = pack_freq(0, [&[0], &[256], &[], &[], &[]], &[])?;
+        assert!(Reader::new_with(&mut dec_buf, &bad_const).is_err());
+
+        // 5. Active context delta exceeding CONTEXTS.
+        let bad_id = pack_freq(0, [&[CONTEXTS as u16], &[0], &[], &[], &[]], &[])?;
+        assert!(Reader::new_with(&mut dec_buf, &bad_id).is_err());
+
+        // 6. Trailing byte inside frequency table blob.
+        let trailing = pack_freq(0, [&[0], &[0], &[], &[], &[]], &[0xAA])?;
+        assert!(Reader::new_with(&mut dec_buf, &trailing).is_err());
+
+        // 7. Valid zero-cluster constant context succeeds after all errors.
+        let valid = pack_freq(0, [&[0], &[7], &[], &[], &[]], &[])?;
+        let mut rdr = Reader::new_with(&mut dec_buf, &valid)?;
+        assert_eq!(index_price(Ctx(0, 0, 128)), 0);
+        assert_eq!(rdr.price_code(Ctx(0, 0, 128), 0)?, 7);
+        rdr.finish()?;
         Ok(())
     }
 }

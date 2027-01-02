@@ -47,6 +47,7 @@
 
 #![forbid(unsafe_code)]
 
+mod cluster;
 mod codec;
 mod error;
 mod levels;

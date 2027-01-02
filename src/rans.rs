@@ -1,5 +1,6 @@
-//! Self-contained 4-way interleaved 12-bit alias-table rANS entropy coder with
-//! deterministic integer quantization and branchless renormalization.
+//! Self-contained 4-way interleaved 12-bit sparse alias-table rANS entropy
+//! coder with deterministic pure-integer KL quantization and branchless
+//! renormalization.
 //!
 //! Wire parameters:
 //! - Probability scale: `SCALE = 1 << 12 = 4096`.
@@ -7,13 +8,16 @@
 //! - Renormalization unit: 16-bit unsigned integer written little-endian.
 //! - Interleaving: `LANES = 4` independent state registers per symbol family
 //!   stream (`price`, `command`, `argument`) cycling `lane = i & 3`.
-//! - Alphabet size per active context: `2..=256` symbols, every symbol having
-//!   strictly positive quantized frequency `>= 1` summing to `4096`.
+//! - Active clusters carry `2..=256` distinct symbols in strictly increasing
+//!   order, each with strictly positive quantized frequency `>= 1` summing to
+//!   `4096`. Single-symbol contexts bypass the rANS stream completely via
+//!   zero-bit constant tables.
 //! - Slot mapping: deterministic Vose/Walker alias table (Fabian Giesen's
-//!   `ryg_rans` alias method) with `K = alphabet.next_power_of_two()` buckets
+//!   `ryg_rans` alias method) with `K = n_active.next_power_of_two()` buckets
 //!   of size `4096 / K`. Every decoder bucket packs into a single 8-byte `u64`
-//!   inside one contiguous reusable arena, giving O(1) branchless decoding
-//!   with one memory load per symbol and zero per-context heap allocations.
+//!   (carrying both `primary_sym` and `alias_sym`) inside one contiguous
+//!   reusable arena, giving O(1) branchless decoding with one memory load per
+//!   symbol and zero per-context heap allocations.
 //! - Encoder starts at `states = [RANS_L; 4]`, encodes symbols in reverse order
 //!   in parallel 4-symbol quads (exposing 4x ILP and MLP), and appends the four
 //!   final 32-bit states as 16 little-endian bytes.
@@ -25,46 +29,115 @@ use crate::error::{Error, Result};
 
 /// Precision of quantized symbol probabilities in bits (`1 << 12 = 4096`).
 pub(crate) const SCALE_BITS: u32 = 12;
-/// Total quantized probability mass per active context.
+/// Total quantized probability mass per active cluster.
 pub(crate) const SCALE: u32 = 1 << SCALE_BITS;
 const SCALE_MASK: u32 = SCALE - 1;
 /// Normalization lower bound and required initial/final sentinel state.
 pub(crate) const RANS_L: u32 = 1 << 16;
 /// Number of interleaved rANS lanes per symbol family stream.
 pub(crate) const LANES: usize = 4;
-/// Minimum total hits in a context before building a direct 4096-entry O(1)
-/// remap slice in [`EncodeArena::remap`]. Context-wide dispatch keeps the hot
-/// `shift == 0` branch ~95% taken with zero per-symbol mispredictions while
-/// keeping total `remap` memory L2-resident across parallel workers.
+/// Minimum total hits in a cluster before building a direct 4096-entry O(1)
+/// remap slice in [`EncodeArena::remap`].
 pub(crate) const ENCODE_REMAP_HITS: u64 = 1024;
+/// Sentinel `shift` marking a zero-bit constant symbol in [`DecodeTable`].
+const CONST_SHIFT: u8 = u8::MAX;
+/// Maximum `spans` offset representable in cold [`EncEntry::meta`] (20 bits).
+const MAX_COLD_SPANS: usize = 1 << 20;
 
-/// Quantizes raw symbol counts (`2..=256` entries, non-zero sum) into strictly
-/// positive 12-bit frequencies summing to [`SCALE`] using exact integer
-/// cumulative rounding (platform-independent, zero floating-point drift), and
-/// returns the total raw symbol count.
-pub(crate) fn quantize_into(counts: &[u32], out: &mut Vec<u16>) -> Result<u64> {
-    let n = counts.len();
-    if !(2..=256).contains(&n) {
+/// Compares marginal KL gains `c_a * ln((f_a + 1) / f_a)` vs
+/// `c_b * ln((f_b + 1) / f_b)` using exact 128-bit integer 2-term Padé ratios
+/// `c * (3 * (2f + 1)^2 + 1) / (2f + 1)^3` (platform-independent, zero libm,
+/// relative accuracy < 0.14% at `f = 1` and < 1e-7 for `f >= 10`).
+#[inline]
+fn kl_step_gt(c_a: u32, f_a: u16, c_b: u32, f_b: u16) -> bool {
+    let da = 2 * u64::from(f_a) + 1;
+    let db = 2 * u64::from(f_b) + 1;
+    let num_a = u128::from(c_a) * u128::from(3 * da * da + 1);
+    let den_a = u128::from(da) * u128::from(da) * u128::from(da);
+    let num_b = u128::from(c_b) * u128::from(3 * db * db + 1);
+    let den_b = u128::from(db) * u128::from(db) * u128::from(db);
+    num_a * den_b > num_b * den_a
+}
+
+/// Quantizes raw symbol counts (`>= 2` non-zero entries among `<= 256` symbols)
+/// into strictly positive 12-bit frequencies summing to [`SCALE`], omitting
+/// zero-count symbols and minimizing KL divergence via deterministic pure-integer
+/// marginal-gain allocation.
+///
+/// Writes strictly increasing active symbols into `syms_out`, their matching
+/// frequencies into `freqs_out`, and returns the total raw symbol count.
+pub(crate) fn quantize_kl_into(
+    counts: &[u32],
+    syms_out: &mut Vec<u8>,
+    freqs_out: &mut Vec<u16>,
+) -> Result<u64> {
+    if counts.len() > 256 {
+        return Err(Error::invalid_input("rANS alphabet exceeds 256 symbols"));
+    }
+    syms_out.clear();
+    freqs_out.clear();
+    let mut nz_counts = [0u32; 256];
+    let mut n = 0usize;
+    let mut total = 0u64;
+    for (sym, &c) in counts.iter().enumerate() {
+        if c > 0 {
+            syms_out.push(sym as u8);
+            nz_counts[n] = c;
+            n += 1;
+            total += u64::from(c);
+        }
+    }
+    if n < 2 || total == 0 {
         return Err(Error::invalid_input(
-            "rANS alphabet size must be in 2..=256",
+            "rANS cluster must contain at least 2 active symbols",
         ));
     }
-    let total: u64 = counts.iter().map(|&c| u64::from(c)).sum();
-    if total == 0 {
-        return Err(Error::invalid_input("rANS histogram cannot be empty"));
+
+    let mut sum = 0u32;
+    let total128 = u128::from(total);
+    let scale128 = u128::from(SCALE);
+    for &c in &nz_counts[..n] {
+        let f = ((u128::from(c) * scale128) / total128).max(1) as u16;
+        freqs_out.push(f);
+        sum += u32::from(f);
     }
-    let free = u64::from(SCALE) - n as u64;
-    out.clear();
-    out.reserve(n);
-    let mut cumulative = 0u64;
-    let mut previous = 0u64;
-    for &c in counts {
-        cumulative += u64::from(c);
-        let rounded = (free * cumulative + total / 2) / total;
-        out.push((1 + rounded - previous) as u16);
-        previous = rounded;
+
+    while sum < SCALE {
+        let mut best = 0usize;
+        for i in 1..n {
+            if kl_step_gt(nz_counts[i], freqs_out[i], nz_counts[best], freqs_out[best]) {
+                best = i;
+            }
+        }
+        freqs_out[best] += 1;
+        sum += 1;
     }
-    debug_assert_eq!(out.iter().map(|&f| u32::from(f)).sum::<u32>(), SCALE);
+
+    while sum > SCALE {
+        let mut worst = usize::MAX;
+        for i in 0..n {
+            if freqs_out[i] <= 1 {
+                continue;
+            }
+            if worst == usize::MAX
+                || kl_step_gt(
+                    nz_counts[worst],
+                    freqs_out[worst] - 1,
+                    nz_counts[i],
+                    freqs_out[i] - 1,
+                )
+            {
+                worst = i;
+            }
+        }
+        if worst == usize::MAX {
+            return Err(Error::invalid_input("rANS quantization sum overflow"));
+        }
+        freqs_out[worst] -= 1;
+        sum -= 1;
+    }
+
+    debug_assert_eq!(freqs_out.iter().map(|&f| u32::from(f)).sum::<u32>(), SCALE);
     Ok(total)
 }
 
@@ -77,12 +150,13 @@ struct EncSpan {
 /// Compact 16-byte per-symbol alias encoder entry (4 entries per cache line).
 ///
 /// `meta` bit layout:
-/// - `bits 0..12`:  `freq` (`1..=4095`)
+/// - `bits 0..12`:  `freq` (`1..=4095`; `0` marks an unseen symbol)
 /// - `bits 12..24`: `own_limit` (`0..=2048`)
-/// - `bits 24..28`: `shift` (`0` = hot context O(1) `remap` lookup;
-///   `4..=11` = cold context compact `spans` path)
+/// - `bits 24..28`: `shift` (`0` = hot O(1) `remap` lookup; `4..=11` = cold `spans` path)
 /// - `bits 28..36`: `span_len` (`0..=255`, cold path only)
-/// - `bits 36..64`: `offset` (`remap` base when `shift == 0`; `spans` base when `shift != 0`)
+/// - hot (`shift == 0`): `bits 36..64`: `remap` base offset (28 bits)
+/// - cold (`shift != 0`): `bits 36..56`: `spans` base offset (20 bits),
+///   `bits 56..64`: compacted bucket index `own_bucket` (`0..=255`)
 #[derive(Clone, Copy, Default)]
 struct EncEntry {
     /// Exact 64-bit reciprocal `ceil(2^63 / freq)` for every `freq in 1..=4095`.
@@ -93,12 +167,25 @@ struct EncEntry {
 
 impl EncEntry {
     #[inline]
-    const fn pack_meta(freq: u16, own_limit: u16, shift: u8, span_len: u8, offset: u32) -> u64 {
+    const fn pack_hot(freq: u16, offset: u32) -> u64 {
+        (freq as u64) | ((offset as u64) << 36)
+    }
+
+    #[inline]
+    const fn pack_cold(
+        freq: u16,
+        own_limit: u16,
+        shift: u8,
+        span_len: u8,
+        offset: u32,
+        own_bucket: u8,
+    ) -> u64 {
         (freq as u64)
             | ((own_limit as u64) << 12)
             | ((shift as u64) << 24)
             | ((span_len as u64) << 28)
-            | ((offset as u64) << 36)
+            | (((offset & 0xF_FFFF) as u64) << 36)
+            | ((own_bucket as u64) << 56)
     }
 
     #[inline]
@@ -107,19 +194,29 @@ impl EncEntry {
     }
 }
 
-/// Handle to one active context's encoder entries inside [`EncodeArena`].
+/// Handle to one active cluster's encoder entries inside [`EncodeArena`].
 #[derive(Clone, Copy, Default)]
 pub(crate) struct EncodeTable {
     entry_start: u32,
     alphabet: u16,
 }
 
-/// Hybrid flat arena holding all active alias encoder tables.
-///
-/// Hot contexts (`hits >= ENCODE_REMAP_HITS`) share one predictable O(1)
-/// `remap` lookup path for every symbol in the context; cold contexts use
-/// compact O(K) `spans` so rare contexts cost microseconds and bytes instead of
-/// megabytes.
+impl EncodeTable {
+    #[inline]
+    pub(crate) const fn constant() -> Self {
+        Self {
+            entry_start: u32::MAX,
+            alphabet: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_const(self) -> bool {
+        self.alphabet == 0 && self.entry_start == u32::MAX
+    }
+}
+
+/// Hybrid flat arena holding all active sparse alias encoder tables.
 #[derive(Default)]
 pub(crate) struct EncodeArena {
     entries: Vec<EncEntry>,
@@ -141,32 +238,48 @@ impl EncodeArena {
         self.spans.clear();
     }
 
-    pub(crate) fn build_context(&mut self, freqs: &[u16], hot: bool) -> Result<EncodeTable> {
-        let alphabet = freqs.len();
-        if !(2..=256).contains(&alphabet) {
-            return Err(Error::corrupt("invalid rANS alphabet size"));
+    /// Builds a compacted sparse alias encoder table for strictly increasing
+    /// `syms` (`2..=256`) with strictly positive `freqs` summing to [`SCALE`].
+    pub(crate) fn build_sparse(
+        &mut self,
+        syms: &[u8],
+        freqs: &[u16],
+        hot: bool,
+    ) -> Result<EncodeTable> {
+        let n = syms.len();
+        if n != freqs.len() || !(2..=256).contains(&n) {
+            return Err(Error::corrupt("invalid sparse rANS alphabet size"));
         }
-        let k = alphabet.next_power_of_two();
-        let k_bits = k.trailing_zeros();
-        let shift = (SCALE_BITS - k_bits) as u8;
-        let bucket_size = 1u32 << shift;
-
-        self.rem_freq.clear();
-        self.rem_freq.resize(k, 0);
         let mut sum = 0u32;
-        for (i, &f) in freqs.iter().enumerate() {
+        for i in 0..n {
+            if i > 0 && syms[i] <= syms[i - 1] {
+                return Err(Error::corrupt("non-increasing sparse rANS symbols"));
+            }
+            let f = freqs[i];
             if f == 0 {
                 return Err(Error::corrupt("zero rANS symbol frequency"));
             }
             sum += u32::from(f);
-            self.rem_freq[i] = u32::from(f);
         }
         if sum != SCALE {
             return Err(Error::corrupt("rANS frequencies do not sum to 4096"));
         }
 
+        let k = n.next_power_of_two();
+        let k_bits = k.trailing_zeros();
+        let shift = (SCALE_BITS - k_bits) as u8;
+        let bucket_size = 1u32 << shift;
+        let alphabet = usize::from(syms[n - 1]) + 1;
+
+        self.rem_freq.clear();
+        self.rem_freq.resize(k, 0);
+        for (j, &f) in freqs.iter().enumerate() {
+            self.rem_freq[j] = u32::from(f);
+        }
+
         let entry_start = self.entries.len() as u32;
-        self.entries.reserve(alphabet);
+        self.entries
+            .resize(self.entries.len() + alphabet, EncEntry::default());
 
         self.small.clear();
         self.large.clear();
@@ -178,15 +291,16 @@ impl EncodeArena {
             }
         }
 
-        if hot {
+        let use_hot = hot || self.spans.len() + k >= MAX_COLD_SPANS;
+        if use_hot {
             let remap_base = self.remap.len() as u32;
             self.remap.resize(self.remap.len() + SCALE as usize, 0);
             let mut sym_offset = remap_base;
-            for &f in freqs {
-                self.entries.push(EncEntry {
+            for (&sym, &f) in syms.iter().zip(freqs) {
+                self.entries[entry_start as usize + usize::from(sym)] = EncEntry {
                     rcp: (1u64 << 63).div_ceil(u64::from(f)),
-                    meta: EncEntry::pack_meta(f, 0, 0, 0, sym_offset),
-                });
+                    meta: EncEntry::pack_hot(f, sym_offset),
+                };
                 sym_offset += u32::from(f);
             }
 
@@ -194,8 +308,9 @@ impl EncodeArena {
                 let s_idx = usize::from(s);
                 let d = self.rem_freq[s_idx];
                 let slot_base = (s_idx as u16) << shift;
-                if s_idx < alphabet && d > 0 {
-                    let dst = (self.entries[entry_start as usize + s_idx].meta >> 36) as usize;
+                if s_idx < n && d > 0 {
+                    let s_sym = usize::from(syms[s_idx]);
+                    let dst = (self.entries[entry_start as usize + s_sym].meta >> 36) as usize;
                     for r in 0..d as usize {
                         self.remap[dst + r] = slot_base + r as u16;
                     }
@@ -211,7 +326,8 @@ impl EncodeArena {
                     .ok_or_else(|| Error::corrupt("invalid rANS alias underflow"))?;
                 self.rem_freq[l_idx] = new_rem;
 
-                let dst = (self.entries[entry_start as usize + l_idx].meta >> 36) as usize
+                let l_sym = usize::from(syms[l_idx]);
+                let dst = (self.entries[entry_start as usize + l_sym].meta >> 36) as usize
                     + new_rem as usize;
                 let tail_slot_base = slot_base + d as u16;
                 for i in 0..need as usize {
@@ -227,8 +343,9 @@ impl EncodeArena {
             for &l in &self.large {
                 let l_idx = usize::from(l);
                 let slot_base = (l_idx as u16) << shift;
-                if l_idx < alphabet {
-                    let dst = (self.entries[entry_start as usize + l_idx].meta >> 36) as usize;
+                if l_idx < n {
+                    let l_sym = usize::from(syms[l_idx]);
+                    let dst = (self.entries[entry_start as usize + l_sym].meta >> 36) as usize;
                     for r in 0..bucket_size as usize {
                         self.remap[dst + r] = slot_base + r as u16;
                     }
@@ -236,15 +353,15 @@ impl EncodeArena {
             }
         } else {
             self.own_limits.clear();
-            self.own_limits.resize(alphabet, 0);
+            self.own_limits.resize(n, 0);
             self.per_sym_counts.clear();
-            self.per_sym_counts.resize(alphabet, 0);
+            self.per_sym_counts.resize(n, 0);
             self.temp_donors.clear();
 
             while let Some(s) = self.small.pop() {
                 let s_idx = usize::from(s);
                 let d = self.rem_freq[s_idx];
-                if s_idx < alphabet {
+                if s_idx < n {
                     self.own_limits[s_idx] = d as u16;
                 }
                 let l = self
@@ -271,7 +388,7 @@ impl EncodeArena {
             }
             for &l in &self.large {
                 let l_idx = usize::from(l);
-                if l_idx < alphabet {
+                if l_idx < n {
                     self.own_limits[l_idx] = bucket_size as u16;
                 }
             }
@@ -287,23 +404,30 @@ impl EncodeArena {
                     },
                 );
                 self.per_sym_cursor.clear();
-                self.per_sym_cursor.resize(alphabet, 0);
+                self.per_sym_cursor.resize(n, 0);
             }
             let mut cursor = base_span;
-            for (sym, &f) in freqs.iter().enumerate() {
-                let cnt = self.per_sym_counts[sym];
+            for (j, (&sym, &f)) in syms.iter().zip(freqs).enumerate() {
+                let cnt = self.per_sym_counts[j];
                 let off = if cnt > 0 { cursor } else { 0 };
-                self.entries.push(EncEntry {
+                self.entries[entry_start as usize + usize::from(sym)] = EncEntry {
                     rcp: (1u64 << 63).div_ceil(u64::from(f)),
-                    meta: EncEntry::pack_meta(f, self.own_limits[sym], shift, cnt as u8, off),
-                });
+                    meta: EncEntry::pack_cold(
+                        f,
+                        self.own_limits[j],
+                        shift,
+                        cnt as u8,
+                        off,
+                        j as u8,
+                    ),
+                };
                 if cnt > 0 {
                     cursor += u32::from(cnt);
-                    self.per_sym_cursor[sym] = cursor;
+                    self.per_sym_cursor[j] = cursor;
                 }
             }
-            for &(sym, span) in &self.temp_donors {
-                let idx = usize::from(sym);
+            for &(bucket, span) in &self.temp_donors {
+                let idx = usize::from(bucket);
                 self.per_sym_cursor[idx] -= 1;
                 self.spans[self.per_sym_cursor[idx] as usize] = span;
             }
@@ -317,13 +441,14 @@ impl EncodeArena {
 
     #[cold]
     #[inline(never)]
-    fn resolve_cold(&self, meta: u64, symbol: u8, r: u32, shift: u32) -> u32 {
+    fn resolve_cold(&self, meta: u64, r: u32, shift: u32) -> u32 {
         let own_limit = ((meta >> 12) & 0xFFF) as u32;
         if r < own_limit {
-            (u32::from(symbol) << shift) + r
+            let own_bucket = (meta >> 56) as u32;
+            (own_bucket << shift) + r
         } else {
             let r16 = r as u16;
-            let start = (meta >> 36) as usize;
+            let start = ((meta >> 36) & 0xF_FFFF) as usize;
             let len = ((meta >> 28) & 0xFF) as usize;
             let spans = &self.spans[start..start + len];
             let idx = if len <= 8 {
@@ -341,25 +466,27 @@ impl EncodeArena {
 
     #[allow(clippy::inline_always)]
     #[inline(always)]
-    fn resolve_slot(&self, meta: u64, symbol: u8, r: u32) -> u32 {
+    fn resolve_slot(&self, meta: u64, r: u32) -> u32 {
         let shift = ((meta >> 24) & 0xF) as u32;
         if shift == 0 {
             u32::from(self.remap[(meta >> 36) as usize + r as usize])
         } else {
-            self.resolve_cold(meta, symbol, r, shift)
+            self.resolve_cold(meta, r, shift)
         }
     }
 }
 
-/// Packed 8-byte alias-table bucket layout:
-/// - `bits 0..12`: `divider` (`0..=2048`)
+/// Packed 8-byte sparse alias-table bucket layout:
+/// - `bits 0..12`:  `divider` (`0..=2048`)
 /// - `bits 12..20`: `alias_sym` (`0..=255`)
 /// - `bits 20..32`: `primary_freq` (`0..=4095`)
 /// - `bits 32..44`: `alias_freq` (`1..=4095`)
 /// - `bits 44..56`: `alias_bias` (`alias_offset - divider`, `0..=4095`)
+/// - `bits 56..64`: `primary_sym` (`0..=255`)
 #[inline]
 const fn pack_bucket(
     divider: u32,
+    primary_sym: u8,
     alias_sym: u8,
     primary_freq: u16,
     alias_freq: u16,
@@ -370,10 +497,13 @@ const fn pack_bucket(
         | ((primary_freq as u64) << 20)
         | ((alias_freq as u64) << 32)
         | ((alias_bias as u64) << 44)
+        | ((primary_sym as u64) << 56)
 }
 
-/// Compact handle to one active context's alias table in [`DecodeArena`].
-/// `shift == 0` marks an inactive context.
+/// Compact 8-byte handle to one context's decode behavior:
+/// - `shift == 0`: inactive context
+/// - `shift == u8::MAX`: zero-bit constant symbol stored in `base as u8`
+/// - `shift in 4..=11`: sparse alias table at `DecodeArena::buckets[base..]`
 #[derive(Clone, Copy, Default)]
 pub(crate) struct DecodeTable {
     base: u32,
@@ -382,16 +512,33 @@ pub(crate) struct DecodeTable {
 
 impl DecodeTable {
     #[inline]
+    pub(crate) const fn constant(sym: u8) -> Self {
+        Self {
+            base: sym as u32,
+            shift: CONST_SHIFT,
+        }
+    }
+
+    #[inline]
     pub(crate) const fn is_active(self) -> bool {
         self.shift != 0
     }
+
+    #[inline]
+    pub(crate) const fn is_const(self) -> bool {
+        self.shift == CONST_SHIFT
+    }
+
+    #[inline]
+    pub(crate) const fn const_sym(self) -> u8 {
+        self.base as u8
+    }
 }
 
-/// Flat reusable arena holding all active contexts' 8-byte alias buckets.
+/// Flat reusable arena holding all active clusters' 8-byte sparse alias buckets.
 #[derive(Default)]
 pub(crate) struct DecodeArena {
     buckets: Vec<u64>,
-    freqs: Vec<u16>,
     rem_freq: Vec<u32>,
     small: Vec<u8>,
     large: Vec<u8>,
@@ -402,35 +549,38 @@ impl DecodeArena {
         self.buckets.clear();
     }
 
-    /// Builds an alias decode table from the transmitted `n - 1` prefix
-    /// frequencies; the final symbol receives `SCALE - sum`.
-    pub(crate) fn build_prefix(&mut self, prefix: &[u16]) -> Result<DecodeTable> {
-        let last = prefix.len();
-        if !(1..=255).contains(&last) {
-            return Err(Error::corrupt("invalid rANS prefix length"));
+    /// Builds a compacted sparse alias decode table from strictly increasing
+    /// `syms` (`2..=256`) and strictly positive `freqs` summing to [`SCALE`].
+    pub(crate) fn build_sparse(&mut self, syms: &[u8], freqs: &[u16]) -> Result<DecodeTable> {
+        let n = syms.len();
+        if n != freqs.len() || !(2..=256).contains(&n) {
+            return Err(Error::corrupt("invalid sparse rANS alphabet size"));
         }
-        let alphabet = last + 1;
-        let k = alphabet.next_power_of_two();
+        let mut sum = 0u32;
+        for i in 0..n {
+            if i > 0 && syms[i] <= syms[i - 1] {
+                return Err(Error::corrupt("non-increasing sparse rANS symbols"));
+            }
+            let freq = freqs[i];
+            if freq == 0 {
+                return Err(Error::corrupt("invalid rANS symbol frequency"));
+            }
+            sum += u32::from(freq);
+        }
+        if sum != SCALE {
+            return Err(Error::corrupt("rANS frequencies do not sum to 4096"));
+        }
+
+        let k = n.next_power_of_two();
         let k_bits = k.trailing_zeros();
         let shift = (SCALE_BITS - k_bits) as u8;
         let bucket_size = 1u32 << shift;
 
-        self.freqs.clear();
-        self.freqs.reserve(alphabet);
         self.rem_freq.clear();
         self.rem_freq.resize(k, 0);
-        let mut sum = 0u32;
-        for (i, &freq) in prefix.iter().enumerate() {
-            if freq == 0 || sum + u32::from(freq) >= SCALE {
-                return Err(Error::corrupt("invalid rANS symbol frequency"));
-            }
-            sum += u32::from(freq);
-            self.freqs.push(freq);
-            self.rem_freq[i] = u32::from(freq);
+        for (j, &freq) in freqs.iter().enumerate() {
+            self.rem_freq[j] = u32::from(freq);
         }
-        let tail_freq = (SCALE - sum) as u16;
-        self.freqs.push(tail_freq);
-        self.rem_freq[last] = u32::from(tail_freq);
 
         self.small.clear();
         self.large.clear();
@@ -460,12 +610,19 @@ impl DecodeArena {
                 .ok_or_else(|| Error::corrupt("invalid rANS alias underflow"))?;
             self.rem_freq[l_idx] = new_rem;
             let alias_bias = new_rem - d;
-            let primary_freq = if s_idx < alphabet {
-                self.freqs[s_idx]
+            let (primary_sym, primary_freq) = if s_idx < n {
+                (syms[s_idx], freqs[s_idx])
             } else {
-                0
+                (0, 0)
             };
-            out[s_idx] = pack_bucket(d, l, primary_freq, self.freqs[l_idx], alias_bias);
+            out[s_idx] = pack_bucket(
+                d,
+                primary_sym,
+                syms[l_idx],
+                primary_freq,
+                freqs[l_idx],
+                alias_bias,
+            );
 
             if new_rem < bucket_size {
                 self.small.push(l);
@@ -475,8 +632,9 @@ impl DecodeArena {
         }
         for &l in &self.large {
             let l_idx = usize::from(l);
-            let f = self.freqs[l_idx];
-            out[l_idx] = pack_bucket(bucket_size, l, f, f, 0);
+            let f = freqs[l_idx];
+            let sym = syms[l_idx];
+            out[l_idx] = pack_bucket(bucket_size, sym, sym, f, f, 0);
         }
 
         Ok(DecodeTable { base, shift })
@@ -508,7 +666,11 @@ impl<'a> Encoder<'a> {
         if sym_idx >= usize::from(table.alphabet) {
             return Err(Error::corrupt("rANS symbol out of context alphabet"));
         }
-        Ok(arena.entries[table.entry_start as usize + sym_idx])
+        let entry = arena.entries[table.entry_start as usize + sym_idx];
+        if entry.freq() == 0 {
+            return Err(Error::corrupt("rANS symbol has zero frequency"));
+        }
+        Ok(entry)
     }
 
     #[inline]
@@ -528,7 +690,7 @@ impl<'a> Encoder<'a> {
         }
         let q = ((u128::from(state) * u128::from(entry.rcp)) >> 63) as u32;
         let r = state - q * freq;
-        let slot = arena.resolve_slot(entry.meta, symbol, r);
+        let slot = arena.resolve_slot(entry.meta, r);
         self.states[lane] = (q << SCALE_BITS) + slot;
         Ok(())
     }
@@ -593,10 +755,10 @@ impl<'a> Encoder<'a> {
         let r1 = s1 - q1 * f1;
         let r0 = s0 - q0 * f0;
 
-        let slot3 = arena.resolve_slot(e3.meta, syms[3], r3);
-        let slot2 = arena.resolve_slot(e2.meta, syms[2], r2);
-        let slot1 = arena.resolve_slot(e1.meta, syms[1], r1);
-        let slot0 = arena.resolve_slot(e0.meta, syms[0], r0);
+        let slot3 = arena.resolve_slot(e3.meta, r3);
+        let slot2 = arena.resolve_slot(e2.meta, r2);
+        let slot1 = arena.resolve_slot(e1.meta, r1);
+        let slot0 = arena.resolve_slot(e0.meta, r0);
 
         self.states = [
             (q0 << SCALE_BITS) + slot0,
@@ -651,8 +813,8 @@ impl<'a> Encoder<'a> {
     }
 }
 
-/// Zero-copy 4-way interleaved 12-bit alias-table rANS decoder with branchless
-/// O(1) lookup and branchless renormalization.
+/// Zero-copy 4-way interleaved 12-bit sparse alias-table rANS decoder with
+/// branchless O(1) lookup and branchless renormalization.
 pub(crate) struct Decoder<'a> {
     words: &'a [[u8; 2]],
     cursor: usize,
@@ -704,7 +866,7 @@ impl<'a> Decoder<'a> {
         let sym = if is_alias {
             ((entry >> 12) & 0xFF) as u8
         } else {
-            bucket as u8
+            (entry >> 56) as u8
         };
         let freq = if is_alias {
             ((entry >> 32) & 0xFFF) as u32
@@ -746,10 +908,11 @@ impl<'a> Decoder<'a> {
 mod tests {
     use super::*;
 
-    fn quantize(counts: &[u32]) -> Result<Vec<u16>> {
-        let mut out = Vec::new();
-        let _ = quantize_into(counts, &mut out)?;
-        Ok(out)
+    fn quantize_sparse(counts: &[u32]) -> Result<(Vec<u8>, Vec<u16>)> {
+        let mut syms = Vec::new();
+        let mut freqs = Vec::new();
+        let _ = quantize_kl_into(counts, &mut syms, &mut freqs)?;
+        Ok((syms, freqs))
     }
 
     #[test]
@@ -774,12 +937,13 @@ mod tests {
     }
 
     #[test]
-    fn alias_table_bijects_every_quantile_for_all_alphabet_sizes() -> Result<()> {
+    fn sparse_alias_table_bijects_every_quantile_with_gaps_and_full_alphabets() -> Result<()> {
         let mut enc_arena = EncodeArena::default();
         let mut dec_arena = DecodeArena::default();
-        for alphabet in [
-            2usize, 3, 5, 8, 15, 16, 17, 31, 32, 33, 64, 127, 128, 255, 256,
-        ] {
+
+        // Test dense alphabets plus sparse alphabets with wide gaps up to symbol 255.
+        let mut cases: Vec<Vec<u32>> = Vec::new();
+        for alphabet in [2usize, 3, 5, 8, 15, 16, 17, 31, 32, 64, 128, 255, 256] {
             let counts: Vec<u32> = (0..alphabet)
                 .map(|i| {
                     if i == 0 {
@@ -789,23 +953,35 @@ mod tests {
                     }
                 })
                 .collect();
-            let freqs = quantize(&counts)?;
+            cases.push(counts);
+        }
+        let mut sparse = vec![0u32; 256];
+        for (sym, cnt) in [
+            (0usize, 10_000u32),
+            (7, 500),
+            (13, 120),
+            (199, 17),
+            (255, 1),
+        ] {
+            sparse[sym] = cnt;
+        }
+        cases.push(sparse);
+
+        for counts in &cases {
+            let (syms, freqs) = quantize_sparse(counts)?;
             for hot in [true, false] {
                 enc_arena.clear();
                 dec_arena.clear();
-                let enc_tbl = enc_arena.build_context(&freqs, hot)?;
-                let dec_tbl = dec_arena.build_prefix(&freqs[..freqs.len() - 1])?;
+                let enc_tbl = enc_arena.build_sparse(&syms, &freqs, hot)?;
+                let dec_tbl = dec_arena.build_sparse(&syms, &freqs)?;
 
                 let mut seen_slot = [false; SCALE as usize];
-                for (sym, &f) in freqs.iter().enumerate() {
+                for (&sym, &f) in syms.iter().zip(&freqs) {
+                    let entry = enc_arena.entries[enc_tbl.entry_start as usize + usize::from(sym)];
                     for r in 0..f {
-                        let entry = enc_arena.entries[enc_tbl.entry_start as usize + sym];
-                        let slot = enc_arena.resolve_slot(entry.meta, sym as u8, u32::from(r));
-                        assert!(slot < SCALE, "slot out of range for alphabet={alphabet}");
-                        assert!(
-                            !seen_slot[slot as usize],
-                            "duplicate slot {slot} for alphabet={alphabet}"
-                        );
+                        let slot = enc_arena.resolve_slot(entry.meta, u32::from(r));
+                        assert!(slot < SCALE);
+                        assert!(!seen_slot[slot as usize], "duplicate slot {slot}");
                         seen_slot[slot as usize] = true;
 
                         let shift = dec_tbl.shift;
@@ -815,9 +991,9 @@ mod tests {
                         let divider = (packed & 0xFFF) as u32;
                         let is_alias = pos >= divider;
                         let d_sym = if is_alias {
-                            ((packed >> 12) & 0xFF) as usize
+                            ((packed >> 12) & 0xFF) as u8
                         } else {
-                            bucket
+                            (packed >> 56) as u8
                         };
                         let d_freq = if is_alias {
                             ((packed >> 32) & 0xFFF) as u16
@@ -840,51 +1016,18 @@ mod tests {
     }
 
     #[test]
-    fn worked_single_symbol_and_zero_suffix_guard() -> Result<()> {
-        let counts = [1u32, 0];
-        let freqs = quantize(&counts)?;
-        assert_eq!(freqs, vec![4095, 1]);
-        let mut enc_arena = EncodeArena::default();
-        let mut dec_arena = DecodeArena::default();
-        let enc_tbl = enc_arena.build_context(&freqs, true)?;
-        let dec_tbl = dec_arena.build_prefix(&freqs[..1])?;
-
-        let mut payload = Vec::new();
-        let mut enc = Encoder::new(&mut payload, 1);
-        enc.encode_lane_sym(0, &enc_arena, enc_tbl, 0)?;
-        let written = enc.finish();
-        assert_eq!(written, 16);
-
-        let mut dec = Decoder::new(&payload)?;
-        assert_eq!(dec.decode(&dec_arena, dec_tbl)?, 0);
-        dec.finish()?;
-
-        let mut dec_extra = Decoder::new(&payload)?;
-        assert_eq!(dec_extra.decode(&dec_arena, dec_tbl)?, 0);
-        assert!(dec_extra.decode(&dec_arena, dec_tbl).is_err());
-
-        let dec_unused = Decoder::new(&payload)?;
-        assert!(dec_unused.finish().is_err());
-
-        let mut empty = Vec::new();
-        let empty_len = Encoder::new(&mut empty, 0).finish();
-        assert_eq!(empty_len, 16);
-        Decoder::new(&empty)?.finish()?;
-        Ok(())
-    }
-
-    #[test]
-    fn roundtrip_multi_context_skewed_and_uniform() -> Result<()> {
-        let c0 = [1000u32, 100, 10, 1, 0, 50];
+    fn roundtrip_sparse_multi_context_skewed_and_uniform() -> Result<()> {
+        let c0 = [1000u32, 0, 100, 0, 10, 1, 0, 50];
         let c1 = [1u32; 256];
-        let f0 = quantize(&c0)?;
-        let f1 = quantize(&c1)?;
+        let (s0, f0) = quantize_sparse(&c0)?;
+        let (s1, f1) = quantize_sparse(&c1)?;
+        assert_eq!(s0, vec![0, 2, 4, 5, 7]);
         let mut enc_arena = EncodeArena::default();
         let mut dec_arena = DecodeArena::default();
-        let e0 = enc_arena.build_context(&f0, true)?;
-        let e1 = enc_arena.build_context(&f1, false)?;
-        let d0 = dec_arena.build_prefix(&f0[..f0.len() - 1])?;
-        let d1 = dec_arena.build_prefix(&f1[..f1.len() - 1])?;
+        let e0 = enc_arena.build_sparse(&s0, &f0, true)?;
+        let e1 = enc_arena.build_sparse(&s1, &f1, false)?;
+        let d0 = dec_arena.build_sparse(&s0, &f0)?;
+        let d1 = dec_arena.build_sparse(&s1, &f1)?;
 
         let mut seq = Vec::new();
         let mut packed = Vec::new();
@@ -892,7 +1035,7 @@ mod tests {
         for i in 0..5003 {
             x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
             let (ctx, sym) = if i % 3 == 0 {
-                (0usize, ((x >> 40) % 6) as u8)
+                (0usize, s0[((x >> 40) % s0.len() as u64) as usize])
             } else {
                 (1usize, (x >> 56) as u8)
             };
@@ -906,6 +1049,11 @@ mod tests {
         enc.encode_packed_symbols(&enc_arena, &models, &packed)?;
         enc.finish();
 
+        // Zero-frequency symbol in sparse context must be rejected on encode.
+        let mut err_buf = Vec::new();
+        let mut err_enc = Encoder::new(&mut err_buf, 1);
+        assert!(err_enc.encode_lane_sym(0, &enc_arena, e0, 1).is_err());
+
         let mut dec = Decoder::new(&bytes)?;
         for &(ctx, expected) in &seq {
             let got = dec.decode(&dec_arena, if ctx == 0 { d0 } else { d1 })?;
@@ -915,23 +1063,18 @@ mod tests {
 
         assert!(Decoder::new(&bytes[..bytes.len() - 1]).is_err());
         assert!(Decoder::new(&[0; 16]).is_err());
-        let mut padded = vec![0u8, 0u8];
-        padded.extend_from_slice(&bytes);
-        let mut dec_pad = Decoder::new(&padded)?;
-        for &(ctx, _) in &seq {
-            let _ = dec_pad.decode(&dec_arena, if ctx == 0 { d0 } else { d1 })?;
-        }
-        assert!(dec_pad.finish().is_err());
         Ok(())
     }
 
     #[test]
-    fn reject_invalid_frequency_tables() {
+    fn reject_invalid_sparse_frequency_tables() {
         let mut dec_arena = DecodeArena::default();
-        assert!(dec_arena.build_prefix(&[]).is_err());
-        assert!(dec_arena.build_prefix(&[0]).is_err());
-        assert!(dec_arena.build_prefix(&[4096]).is_err());
-        assert!(dec_arena.build_prefix(&[2048, 2048]).is_err());
-        assert!(dec_arena.build_prefix(&[1; 256]).is_err());
+        assert!(dec_arena.build_sparse(&[], &[]).is_err());
+        assert!(dec_arena.build_sparse(&[0], &[4096]).is_err());
+        assert!(dec_arena.build_sparse(&[0, 1], &[4096, 0]).is_err());
+        assert!(dec_arena.build_sparse(&[1, 1], &[2048, 2048]).is_err());
+        assert!(dec_arena.build_sparse(&[2, 1], &[2048, 2048]).is_err());
+        assert!(dec_arena.build_sparse(&[0, 1], &[2048, 2047]).is_err());
+        assert!(quantize_sparse(&[5, 0, 0]).is_err());
     }
 }

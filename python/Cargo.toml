@@ -1,8 +1,6 @@
-[workspace]
-
 [package]
 name = "lobz-py"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.101"
 license = "MIT OR Apache-2.0"
@@ -20,7 +18,7 @@ default = ["extension-module"]
 extension-module = ["pyo3/extension-module"]
 
 [dependencies]
-lobz = { path = "..", default-features = false, features = ["arrow"] }
+lobz = { version = "1.0.0", path = "..", default-features = false, features = ["arrow"] }
 arrow-array = { version = "60.2.0", features = ["ffi"] }
 arrow-buffer = "60.2.0"
 arrow-schema = { version = "60.2.0", features = ["ffi"] }
@@ -39,7 +37,3 @@ undocumented_unsafe_blocks = "deny"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 module_name_repetitions = "allow"
-
-[profile.release]
-lto = "thin"
-codegen-units = 1

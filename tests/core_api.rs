@@ -3,10 +3,12 @@
 use lobz::{
     Error, Result,
     core::{
-        BookBbo, BookEvent, BookSlice, CORE_MAGIC, CORE_VERSION, EncodeMode, Frame, MAX_SCALE,
-        MAX_TICKS, Scratch, TicksBookSlice, decode_book, decode_book_with, decode_events,
-        decode_events_with, decode_events_with_bbo, decode_meta, decode_ticks, encode_book,
-        encode_book_with_mode, encode_ticks, encode_ticks_with_mode,
+        BookBbo, BookEvent, BookSeed, BookSeedLevel, BookSeedSlice, BookSlice, CORE_MAGIC,
+        CORE_VERSION, EncodeMode, Frame, MAX_SCALE, MAX_SEED_LEVELS, MAX_TICKS, Scratch,
+        TicksBookSlice, decode_book, decode_book_seed, decode_book_with, decode_events,
+        decode_events_with, decode_events_with_bbo, decode_events_with_seed, decode_meta,
+        decode_ticks, encode_book, encode_book_seeded, encode_book_with_mode, encode_ticks,
+        encode_ticks_seeded, encode_ticks_with_mode,
     },
 };
 use proptest::prelude::*;
@@ -253,8 +255,8 @@ fn decode_events_with_bbo_matches_independent_book_dense_and_sparse() -> Result<
         })?;
 
         let mut scratch = Scratch::default();
-        let mut bids_book: BTreeMap<u64, u64> = BTreeMap::new();
-        let mut asks_book: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut bids_book: BTreeMap<i64, u64> = BTreeMap::new();
+        let mut asks_book: BTreeMap<i64, u64> = BTreeMap::new();
         let mut observed: Vec<(BookEvent, BookBbo)> = Vec::new();
         let hdr = decode_events_with_bbo(&encoded, ts.len(), &mut scratch, |ev, bbo| {
             observed.push((ev, bbo));
@@ -286,7 +288,7 @@ fn decode_events_with_bbo_matches_independent_book_dense_and_sparse() -> Result<
                 exp_ask.map(|t| hdr.price_f64(t).to_bits())
             );
             let exp_spread = match (exp_bid, exp_ask) {
-                (Some(b), Some(a)) => Some(a as i64 - b as i64),
+                (Some(b), Some(a)) => Some(a - b),
                 _ => None,
             };
             assert_eq!(bbo.spread_ticks(), exp_spread);
@@ -628,8 +630,10 @@ proptest! {
     fn prop_arbitrary_bytes_never_panic_core_decoder(data in prop::collection::vec(any::<u8>(), 0..512)) {
         let _ = decode_book(&data, 4096);
         let _ = decode_ticks(&data, 4096);
+        let _ = decode_book_seed(&data, 4096, MAX_SEED_LEVELS);
         let _ = decode_events(&data, 4096, |_| Ok(()));
         let _ = decode_events_with_bbo(&data, 4096, &mut Scratch::default(), |_, _| Ok(()));
+        let _ = decode_events_with_seed(&data, 4096, &mut Scratch::default(), |_| Ok(()), |_, _| Ok(()));
         let _ = decode_meta(&data, 4096);
     }
 }
@@ -751,20 +755,23 @@ fn snapshot_diff_auto_activates_roundtrips_and_rejects_corruption() -> Result<()
         }
     }
 
-    // Mutate reserved bit in body_flags (byte 12 |= 2) + recompute CRC -> must fail closed.
+    // Mutate mutually exclusive (SNAPSHOT_DIFF | BOOK_SEED) and reserved (1 << 3) bits in
+    // body_flags (byte 12) + recompute CRC -> both must fail closed.
     let encoded = encode_book(&slice)?;
-    let mut bad_flag = encoded[..encoded.len() - 4].to_vec();
-    bad_flag[12] |= 2;
-    let crc = crc32fast::hash(&bad_flag);
-    bad_flag.extend_from_slice(&crc.to_le_bytes());
-    assert!(matches!(
-        decode_book(&bad_flag, ts.len()),
-        Err(Error::CorruptData(_))
-    ));
-    assert!(matches!(
-        decode_meta(&bad_flag, ts.len()),
-        Err(Error::CorruptData(_))
-    ));
+    for flag_mask in [1u8 << 1, 1u8 << 3] {
+        let mut bad_flag = encoded[..encoded.len() - 4].to_vec();
+        bad_flag[12] |= flag_mask;
+        let crc = crc32fast::hash(&bad_flag);
+        bad_flag.extend_from_slice(&crc.to_le_bytes());
+        assert!(matches!(
+            decode_book(&bad_flag, ts.len()),
+            Err(Error::CorruptData(_))
+        ));
+        assert!(matches!(
+            decode_meta(&bad_flag, ts.len()),
+            Err(Error::CorruptData(_))
+        ));
+    }
     Ok(())
 }
 
@@ -834,7 +841,7 @@ fn high_precision_scales_and_exact_ticks_api_roundtrip() -> Result<()> {
 
     // 2. Exact integer TicksBookSlice with scale = 18 and values exceeding 2^53 (impossible in f64).
     let big_prices = [
-        900_000_000_000_000_001u64,
+        900_000_000_000_000_001i64,
         900_000_000_000_000_003,
         900_000_000_000_000_002,
         900_000_000_000_000_007,
@@ -901,5 +908,1351 @@ fn high_precision_scales_and_exact_ticks_api_roundtrip() -> Result<()> {
         decode_ticks(&bad_wire, 16),
         Err(Error::CorruptData(_))
     ));
+    Ok(())
+}
+
+fn resign_lobc(body_without_crc: &[u8]) -> Vec<u8> {
+    let mut out = body_without_crc.to_vec();
+    let crc = crc32fast::hash(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out
+}
+
+#[test]
+fn price_table_wide_outlier_spans_optimal_fast_and_snapshot_diff() -> Result<()> {
+    // 1. Delta feed with an outlier span = 10^8 ticks (> MAX_PRICE_SPAN = 2^20)
+    //    plus enough distinct prices to exercise Pcodec Tag 0x02 inside ptable_bytes.
+    let mut ts = Vec::new();
+    let mut is_bid = Vec::new();
+    let mut price = Vec::new();
+    let mut qty = Vec::new();
+    for i in 0..80usize {
+        let t = 1_700_000_000_000 + (i as i64) * 10;
+        ts.push(t);
+        is_bid.push(true);
+        // Tight cluster near 100.00 plus extreme far-away outlier at 1_000_001.00 (span = 10^8 ticks at scale 2).
+        let p = if i == 0 {
+            1.00
+        } else if i == 79 {
+            1_000_001.00
+        } else {
+            (10_000 + i) as f64 / 100.0
+        };
+        price.push(p);
+        qty.push(if i % 7 == 0 {
+            0.0
+        } else {
+            1.5 + (i % 5) as f64
+        });
+        ts.push(t);
+        is_bid.push(false);
+        price.push((10_100 + i) as f64 / 100.0);
+        qty.push(2.25 + (i % 3) as f64);
+    }
+
+    let slice = BookSlice {
+        ts: &ts,
+        cts: None,
+        u: None,
+        seq: None,
+        is_snapshot: None,
+        is_bid: &is_bid,
+        price: &price,
+        qty: &qty,
+    };
+
+    let mut scratch = Scratch::default();
+    for mode in [EncodeMode::Optimal, EncodeMode::Fast] {
+        let enc = encode_book_with_mode(&slice, mode, &mut scratch)?;
+        assert_eq!(
+            enc[12],
+            1 << 2,
+            "expected BODY_FLAG_PRICE_TABLE on wide span"
+        );
+        let meta = decode_meta(&enc, ts.len())?;
+        assert!(meta.has_price_table);
+        assert!(!meta.has_seed);
+        assert_eq!(meta.price_step, 1);
+        assert_eq!(meta.price_lo, 100);
+        assert_eq!(decode_book_seed(&enc, ts.len(), MAX_SEED_LEVELS)?, None);
+
+        let dec = decode_book(&enc, ts.len())?;
+        assert_eq!(dec.ts, ts);
+        assert_eq!(dec.is_bid, is_bid);
+        assert_f64_bits_eq(&dec.price, &price);
+        assert_f64_bits_eq(&dec.qty, &qty);
+
+        let dec_ticks = decode_ticks(&enc, ts.len())?;
+        assert_eq!(dec_ticks.price_ticks[0], 100);
+        assert_eq!(dec_ticks.price_ticks[79 * 2], 100_000_100);
+
+        let mut ev_prices = Vec::with_capacity(ts.len());
+        let hdr = decode_events_with(&enc, ts.len(), &mut scratch, |ev| {
+            ev_prices.push(ev.price_f64());
+            Ok(())
+        })?;
+        assert_eq!(hdr, meta.header());
+        assert_f64_bits_eq(&ev_prices, &price);
+    }
+
+    // 2. Periodic Top-12 snapshot stream with an extreme far-away level (span = 10^8 ticks):
+    //    must activate BOTH BODY_FLAG_SNAPSHOT_DIFF (1<<0) and BODY_FLAG_PRICE_TABLE (1<<2).
+    let mut s_ts = Vec::new();
+    let mut s_bid = Vec::new();
+    let mut s_snap = Vec::new();
+    let mut s_price = Vec::new();
+    let mut s_qty = Vec::new();
+    for f in 0..40usize {
+        let t = 2_000_000 + (f as i64) * 50;
+        for lvl in 0..12usize {
+            s_ts.push(t);
+            s_bid.push(true);
+            s_snap.push(true);
+            let p = if lvl == 11 {
+                0.01 // far-out deep stub bid -> span = 10^8 ticks
+            } else {
+                (5_000_000 - lvl) as f64 / 100.0
+            };
+            s_price.push(p);
+            s_qty.push(if lvl == 0 && f % 4 == 0 {
+                3.5 + (f % 3) as f64
+            } else {
+                10.0 + lvl as f64
+            });
+        }
+        for lvl in 0..12usize {
+            s_ts.push(t);
+            s_bid.push(false);
+            s_snap.push(true);
+            let p = if lvl == 11 {
+                1_000_000.01 // far-out deep stub ask -> span = 10^8 ticks
+            } else {
+                (5_000_001 + lvl) as f64 / 100.0
+            };
+            s_price.push(p);
+            s_qty.push(8.0 + lvl as f64);
+        }
+    }
+    let snap_slice = BookSlice {
+        ts: &s_ts,
+        cts: None,
+        u: None,
+        seq: None,
+        is_snapshot: Some(&s_snap),
+        is_bid: &s_bid,
+        price: &s_price,
+        qty: &s_qty,
+    };
+    for mode in [EncodeMode::Optimal, EncodeMode::Fast] {
+        let enc = encode_book_with_mode(&snap_slice, mode, &mut scratch)?;
+        assert_eq!(
+            enc[12],
+            (1 << 0) | (1 << 2),
+            "expected SNAPSHOT_DIFF | PRICE_TABLE flags"
+        );
+        let dec = decode_book(&enc, s_ts.len())?;
+        assert_f64_bits_eq(&dec.price, &s_price);
+        assert_f64_bits_eq(&dec.qty, &s_qty);
+        let meta = decode_meta(&enc, s_ts.len())?;
+        assert!(meta.has_price_table);
+        assert!(!meta.has_seed);
+    }
+    Ok(())
+}
+
+#[test]
+fn negative_prices_calendar_spreads_single_price_and_rejects_neg_zero() -> Result<()> {
+    let mut scratch = Scratch::default();
+
+    // 1. Calendar spread crossing zero in BookSlice (Optimal & Fast) + live BBO verification.
+    let ts = [100i64, 100, 200, 200, 300, 300, 400, 400, 500];
+    let is_bid = [true, false, true, false, true, false, true, false, true];
+    let price = [-12.50, -0.25, -0.50, 0.0, 0.0, 0.75, -12.50, 12.25, -0.50];
+    let qty = [5.0, 4.0, 3.0, 6.0, 2.0, 7.0, 0.0, 8.0, 0.0];
+    let slice = BookSlice {
+        ts: &ts,
+        cts: None,
+        u: None,
+        seq: None,
+        is_snapshot: None,
+        is_bid: &is_bid,
+        price: &price,
+        qty: &qty,
+    };
+    for mode in [EncodeMode::Optimal, EncodeMode::Fast] {
+        let enc = encode_book_with_mode(&slice, mode, &mut scratch)?;
+        assert_eq!(enc[12], 1 << 2, "negative prices must enable PRICE_TABLE");
+        let dec = decode_book(&enc, ts.len())?;
+        assert_f64_bits_eq(&dec.price, &price);
+        assert_f64_bits_eq(&dec.qty, &qty);
+
+        let mut bids = BTreeMap::<i64, u64>::new();
+        let mut asks = BTreeMap::<i64, u64>::new();
+        let hdr = decode_events_with_bbo(&enc, ts.len(), &mut scratch, |ev, bbo| {
+            let m = if ev.is_bid { &mut bids } else { &mut asks };
+            if ev.qty_lots == 0 {
+                m.remove(&ev.price_ticks);
+            } else {
+                m.insert(ev.price_ticks, ev.qty_lots);
+            }
+            let eb = bids.keys().next_back().copied();
+            let ea = asks.keys().next().copied();
+            assert_eq!(bbo.best_bid_ticks, eb);
+            assert_eq!(bbo.best_ask_ticks, ea);
+            assert_eq!(bbo.spread_ticks(), eb.zip(ea).map(|(b, a)| a - b));
+            Ok(())
+        })?;
+        assert!(hdr.has_price_table);
+        assert_eq!(hdr.price_lo, -1250);
+    }
+
+    // 2. Single negative price (price_span == 1, ptable_len == 0).
+    let single_neg = BookSlice {
+        ts: &[10, 20, 30],
+        cts: None,
+        u: None,
+        seq: None,
+        is_snapshot: None,
+        is_bid: &[true, true, true],
+        price: &[-42.25, -42.25, -42.25],
+        qty: &[1.0, 2.0, 0.0],
+    };
+    let enc_single = encode_book(&single_neg)?;
+    assert_eq!(enc_single[12], 1 << 2);
+    // ptable_len is immediately after body_flags(1)+p_scale(1)+q_scale(1)+lo(8)+step(8)+span(4) = offset 12+23 = 35.
+    assert_eq!(
+        u32::from_le_bytes(enc_single[35..39].try_into().unwrap()),
+        0,
+        "price_span == 1 must write ptable_len == 0"
+    );
+    let dec_single = decode_book(&enc_single, 8)?;
+    assert_f64_bits_eq(&dec_single.price, single_neg.price);
+    let meta_single = decode_meta(&enc_single, 8)?;
+    assert_eq!(meta_single.price_span, 1);
+    assert_eq!(meta_single.price_lo, -4225);
+    assert!(meta_single.has_price_table);
+
+    // 3. Extreme signed i64 ticks near ±(MAX_TICKS - 1) via TicksBookSlice.
+    let extreme_prices = [
+        -((MAX_TICKS - 1) as i64),
+        -1_000_000_000_000_000,
+        0,
+        (MAX_TICKS - 1) as i64,
+    ];
+    let extreme_qtys = [10u64, 20, 0, MAX_TICKS - 1];
+    let ticks_in = TicksBookSlice {
+        ts: &[1, 1, 2, 2],
+        cts: None,
+        u: None,
+        seq: None,
+        is_snapshot: None,
+        is_bid: &[true, false, true, false],
+        p_scale: MAX_SCALE,
+        q_scale: MAX_SCALE,
+        price_ticks: &extreme_prices,
+        qty_lots: &extreme_qtys,
+    };
+    let enc_ext = encode_ticks(&ticks_in)?;
+    let dec_ext = decode_ticks(&enc_ext, 8)?;
+    assert_eq!(dec_ext.price_ticks, extreme_prices);
+    assert_eq!(dec_ext.qty_lots, extreme_qtys);
+
+    // Reject |price_ticks| >= MAX_TICKS (including i64::MIN).
+    for bad_tick in [MAX_TICKS as i64, -(MAX_TICKS as i64), i64::MIN, i64::MAX] {
+        let bad = TicksBookSlice {
+            ts: &[1],
+            cts: None,
+            u: None,
+            seq: None,
+            is_snapshot: None,
+            is_bid: &[true],
+            p_scale: 0,
+            q_scale: 0,
+            price_ticks: &[bad_tick],
+            qty_lots: &[1],
+        };
+        assert!(matches!(encode_ticks(&bad), Err(Error::InvalidInput(_))));
+    }
+
+    // 4. Explicit -0.0 rejection on signed f64 prices across EVERY SIMD lane AND scalar remainder!
+    for pos in 0..9usize {
+        let mut p = vec![-1.5, 0.0, 2.5, -3.0, 4.0, -5.25, 6.0, -7.5, 8.0];
+        p[pos] = -0.0;
+        let bad = BookSlice {
+            ts: &[1; 9],
+            cts: None,
+            u: None,
+            seq: None,
+            is_snapshot: None,
+            is_bid: &[true; 9],
+            price: &p,
+            qty: &[1.0; 9],
+        };
+        assert!(
+            matches!(encode_book(&bad), Err(Error::InvalidInput(_))),
+            "failed to reject -0.0 at index {pos}"
+        );
+    }
+    for bad_f in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e18, -1e18] {
+        let bad = BookSlice {
+            ts: &[1, 2, 3, 4, 5],
+            cts: None,
+            u: None,
+            seq: None,
+            is_snapshot: None,
+            is_bid: &[true; 5],
+            price: &[1.0, -2.0, bad_f, 3.0, -4.0],
+            qty: &[1.0; 5],
+        };
+        assert!(matches!(encode_book(&bad), Err(Error::InvalidInput(_))));
+    }
+    Ok(())
+}
+
+#[test]
+fn book_seed_roundtrip_live_bbo_scale_alignment_and_price_table() -> Result<()> {
+    let mut enc_scratch = Scratch::default();
+    let mut dec_scratch = Scratch::default();
+
+    // 1. Dense + Sparse (span > 16384 -> exercises sparse Level.last in Pass 2 + Dictionary)
+    //    seeded LOBC roundtrip in BOTH Optimal and Fast modes, verifying exact untouched seed BBO!
+    for (label, far_ask_ticks) in [("dense", 10_050i64), ("sparse", 10_000 + 25_000)] {
+        let seed_bids = vec![
+            BookSeedLevel {
+                price_ticks: 9_980,
+                qty_lots: 150,
+            },
+            BookSeedLevel {
+                price_ticks: 9_990,
+                qty_lots: 200,
+            },
+            BookSeedLevel {
+                price_ticks: 10_000,
+                qty_lots: 300,
+            },
+        ];
+        let seed_asks = vec![
+            BookSeedLevel {
+                price_ticks: 10_010,
+                qty_lots: 120,
+            },
+            BookSeedLevel {
+                price_ticks: 10_020,
+                qty_lots: 240,
+            },
+            BookSeedLevel {
+                price_ticks: far_ask_ticks,
+                qty_lots: 500,
+            },
+        ];
+        let seed = BookSeed {
+            p_scale: 2,
+            q_scale: 1,
+            continues_snapshot: true,
+            bids: seed_bids.clone(),
+            asks: seed_asks.clone(),
+        };
+        assert!(!seed.is_empty());
+        assert_eq!(
+            seed.best_bbo(),
+            BookBbo {
+                best_bid_ticks: Some(10_000),
+                best_ask_ticks: Some(10_010),
+            }
+        );
+        assert_eq!(seed_bids[0].price_f64(2), 99.80);
+        assert_eq!(seed_bids[0].qty_f64(1), 15.0);
+
+        // Event 0 modifies a DEEPER bid (99.80) leaving best bid (100.00) and best ask (100.10) untouched!
+        // Event 1 removes best bid (100.00 -> 0) so BBO must fall back to untouched seed bid (99.90)!
+        // Event 2 updates best ask (100.10 -> unchanged qty 120) -> exercises command 2 against seed!
+        // Event 3 removes best ask (100.10 -> 0) so BBO falls back to untouched seed ask (100.20)!
+        // Event 4 partially fills untouched seed bid (99.90 -> 150, delta -50 from seed qty 200)!
+        let ts = [100i64, 200, 200, 300, 400];
+        let is_bid = [true, true, false, false, true];
+        let price_ticks = [9_980i64, 10_000, 10_010, 10_010, 9_990];
+        let qty_lots = [180u64, 0, 120, 0, 150];
+        let ticks_slice = TicksBookSlice {
+            ts: &ts,
+            cts: None,
+            u: None,
+            seq: None,
+            is_snapshot: None,
+            is_bid: &is_bid,
+            p_scale: 2,
+            q_scale: 1,
+            price_ticks: &price_ticks,
+            qty_lots: &qty_lots,
+        };
+
+        for mode in [EncodeMode::Optimal, EncodeMode::Fast] {
+            let enc =
+                encode_ticks_seeded(&ticks_slice, Some(&seed.as_slice()), mode, &mut enc_scratch)?;
+            assert_eq!(
+                enc[12] & (1 << 1),
+                1 << 1,
+                "{label}: BOOK_SEED flag missing"
+            );
+            assert_eq!(enc[12] & (1 << 0), 0, "{label}: SNAPSHOT_DIFF must be off");
+
+            let decoded_seed = decode_book_seed(&enc, ts.len(), MAX_SEED_LEVELS)?;
+            assert_eq!(decoded_seed.as_ref(), Some(&seed), "{label}");
+
+            let dec_ticks = decode_ticks(&enc, ts.len())?;
+            assert_eq!(dec_ticks.price_ticks, price_ticks);
+            assert_eq!(dec_ticks.qty_lots, qty_lots);
+
+            let meta = decode_meta(&enc, ts.len())?;
+            assert!(meta.has_seed);
+            assert!(!meta.has_price_table);
+
+            let order_log = std::cell::RefCell::new(Vec::<&'static str>::new());
+            let mut got_seed: Option<BookSeed> = None;
+            let mut got_bbos: Vec<BookBbo> = Vec::new();
+            let hdr = decode_events_with_seed(
+                &enc,
+                ts.len(),
+                &mut dec_scratch,
+                |s| {
+                    order_log.borrow_mut().push("seed");
+                    got_seed = s;
+                    Ok(())
+                },
+                |ev, bbo| {
+                    order_log.borrow_mut().push("event");
+                    got_bbos.push(bbo);
+                    assert_eq!(ev.p_scale, 2);
+                    assert_eq!(ev.q_scale, 1);
+                    Ok(())
+                },
+            )?;
+            assert_eq!(hdr, meta.header());
+            assert_eq!(got_seed.as_ref(), Some(&seed));
+            assert_eq!(
+                order_log.into_inner(),
+                vec!["seed", "event", "event", "event", "event", "event"]
+            );
+            // Verify live BBO on every single event (including event 0 from untouched seed!).
+            assert_eq!(
+                got_bbos,
+                vec![
+                    BookBbo {
+                        best_bid_ticks: Some(10_000),
+                        best_ask_ticks: Some(10_010),
+                    },
+                    BookBbo {
+                        best_bid_ticks: Some(9_990),
+                        best_ask_ticks: Some(10_010),
+                    },
+                    BookBbo {
+                        best_bid_ticks: Some(9_990),
+                        best_ask_ticks: Some(10_010),
+                    },
+                    BookBbo {
+                        best_bid_ticks: Some(9_990),
+                        best_ask_ticks: Some(10_020),
+                    },
+                    BookBbo {
+                        best_bid_ticks: Some(9_990),
+                        best_ask_ticks: Some(10_020),
+                    },
+                ],
+                "{label}"
+            );
+        }
+    }
+
+    // 2. Empty seed canonicalizes to None (no flag set), and on_seed error aborts before events.
+    let empty_seed = BookSeed::default();
+    assert!(empty_seed.is_empty());
+    let plain_slice = BookSlice {
+        ts: &[1, 1],
+        cts: None,
+        u: None,
+        seq: None,
+        is_snapshot: None,
+        is_bid: &[true, false],
+        price: &[100.0, 100.5],
+        qty: &[1.0, 2.0],
+    };
+    let enc_empty_seed = encode_book_seeded(
+        &plain_slice,
+        Some(&empty_seed.as_slice()),
+        EncodeMode::Optimal,
+        &mut enc_scratch,
+    )?;
+    let enc_no_seed = encode_book_with_mode(&plain_slice, EncodeMode::Optimal, &mut enc_scratch)?;
+    assert_eq!(enc_empty_seed, enc_no_seed);
+    assert_eq!(
+        decode_book_seed(&enc_empty_seed, 16, MAX_SEED_LEVELS)?,
+        None
+    );
+
+    let mut events_after_err = 0usize;
+    let err = decode_events_with_seed(
+        &enc_empty_seed,
+        16,
+        &mut dec_scratch,
+        |s| {
+            assert!(s.is_none());
+            Err(Error::InvalidOptions("abort_on_seed"))
+        },
+        |_, _| {
+            events_after_err += 1;
+            Ok(())
+        },
+    );
+    assert!(matches!(err, Err(Error::InvalidOptions("abort_on_seed"))));
+    assert_eq!(events_after_err, 0);
+
+    // 3. Scale alignment in encode_book_seeded:
+    //    3a. row_scale (3) > seed_scale (1) -> upscales seed to scale 3.
+    let seed_lo_scale = BookSeedSlice {
+        p_scale: 1,
+        q_scale: 0,
+        continues_snapshot: false,
+        bids: &[BookSeedLevel {
+            price_ticks: 995, // 99.5
+            qty_lots: 10,     // 10
+        }],
+        asks: &[BookSeedLevel {
+            price_ticks: 1005, // 100.5
+            qty_lots: 20,      // 20
+        }],
+    };
+    let hi_scale_rows = BookSlice {
+        ts: &[10, 10],
+        cts: None,
+        u: None,
+        seq: None,
+        is_snapshot: None,
+        is_bid: &[true, false],
+        price: &[99.625, 100.125], // p_scale = 3
+        qty: &[1.25, 2.50],        // q_scale = 2
+    };
+    let enc_aligned_up = encode_book_seeded(
+        &hi_scale_rows,
+        Some(&seed_lo_scale),
+        EncodeMode::Optimal,
+        &mut enc_scratch,
+    )?;
+    let dec_aligned_up = decode_book(&enc_aligned_up, 16)?;
+    assert_f64_bits_eq(&dec_aligned_up.price, hi_scale_rows.price);
+    assert_f64_bits_eq(&dec_aligned_up.qty, hi_scale_rows.qty);
+    let restored_seed_up = decode_book_seed(&enc_aligned_up, 16, MAX_SEED_LEVELS)?.unwrap();
+    assert_eq!(restored_seed_up.p_scale, 3);
+    assert_eq!(restored_seed_up.q_scale, 2);
+    assert_eq!(
+        restored_seed_up.bids,
+        vec![BookSeedLevel {
+            price_ticks: 99_500,
+            qty_lots: 1_000,
+        }]
+    );
+    assert_eq!(
+        restored_seed_up.asks,
+        vec![BookSeedLevel {
+            price_ticks: 100_500,
+            qty_lots: 2_000,
+        }]
+    );
+
+    //    3b. seed_scale (4) > row_scale (0) -> aligns rows up to seed_scale 4.
+    let seed_hi_scale = BookSeedSlice {
+        p_scale: 4,
+        q_scale: 3,
+        continues_snapshot: false,
+        bids: &[BookSeedLevel {
+            price_ticks: 995_001, // 99.5001
+            qty_lots: 1_234,      // 1.234
+        }],
+        asks: &[],
+    };
+    let lo_scale_rows = BookSlice {
+        ts: &[10, 20],
+        cts: None,
+        u: None,
+        seq: None,
+        is_snapshot: None,
+        is_bid: &[true, false],
+        price: &[100.0, 101.0],
+        qty: &[5.0, 6.0],
+    };
+    let enc_aligned_dn = encode_book_seeded(
+        &lo_scale_rows,
+        Some(&seed_hi_scale),
+        EncodeMode::Fast,
+        &mut enc_scratch,
+    )?;
+    let dec_aligned_dn = decode_book(&enc_aligned_dn, 16)?;
+    assert_f64_bits_eq(&dec_aligned_dn.price, lo_scale_rows.price);
+    assert_f64_bits_eq(&dec_aligned_dn.qty, lo_scale_rows.qty);
+    let restored_seed_dn = decode_book_seed(&enc_aligned_dn, 16, MAX_SEED_LEVELS)?.unwrap();
+    assert_eq!(restored_seed_dn.p_scale, 4);
+    assert_eq!(restored_seed_dn.q_scale, 3);
+    assert_eq!(restored_seed_dn.bids, seed_hi_scale.bids);
+    assert_eq!(restored_seed_dn.asks, []);
+
+    // 4. Combined BOOK_SEED + PRICE_TABLE (negative seed prices + huge outlier + Pcodec seed levels).
+    let big_seed_bids: Vec<BookSeedLevel> = (0..40i64)
+        .map(|i| BookSeedLevel {
+            price_ticks: -500 + i * 7 + (i % 3),
+            qty_lots: 100_000 + (i as u64) * 1_337,
+        })
+        .collect();
+    let big_seed_asks: Vec<BookSeedLevel> = (0..40i64)
+        .map(|i| BookSeedLevel {
+            price_ticks: 10 + i * 11 + (i % 5),
+            qty_lots: 200_000 + (i as u64) * 2_501,
+        })
+        .collect();
+    let combo_seed = BookSeed {
+        p_scale: 2,
+        q_scale: 2,
+        continues_snapshot: true,
+        bids: big_seed_bids,
+        asks: big_seed_asks,
+    };
+    let combo_rows = BookSlice {
+        ts: &[100, 100, 200, 200],
+        cts: None,
+        u: None,
+        seq: None,
+        is_snapshot: None,
+        is_bid: &[true, false, true, false],
+        price: &[-5.00, 1_000_000.00, -4.93, 0.10],
+        qty: &[0.0, 50.0, 123.45, 0.0],
+    };
+    for mode in [EncodeMode::Optimal, EncodeMode::Fast] {
+        let enc_combo = encode_book_seeded(
+            &combo_rows,
+            Some(&combo_seed.as_slice()),
+            mode,
+            &mut enc_scratch,
+        )?;
+        assert_eq!(
+            enc_combo[12],
+            (1 << 1) | (1 << 2),
+            "expected BOOK_SEED | PRICE_TABLE"
+        );
+        let dec_combo = decode_book(&enc_combo, 16)?;
+        assert_f64_bits_eq(&dec_combo.price, combo_rows.price);
+        assert_f64_bits_eq(&dec_combo.qty, combo_rows.qty);
+        let got_combo_seed = decode_book_seed(&enc_combo, 16, MAX_SEED_LEVELS)?.unwrap();
+        assert_eq!(got_combo_seed, combo_seed);
+    }
+    Ok(())
+}
+
+#[test]
+fn fail_closed_validation_for_price_table_and_book_seed() -> Result<()> {
+    let mut scratch = Scratch::default();
+
+    // 1. Encoder input validation: mismatched ticks scales, unsorted/duplicate seed prices,
+    //    qty == 0, qty >= MAX_TICKS, |price| >= MAX_TICKS, scale > 18, upscale overflow.
+    let valid_ticks = TicksBookSlice {
+        ts: &[10],
+        cts: None,
+        u: None,
+        seq: None,
+        is_snapshot: None,
+        is_bid: &[true],
+        p_scale: 2,
+        q_scale: 2,
+        price_ticks: &[100],
+        qty_lots: &[10],
+    };
+    let bad_seeds = [
+        // scale mismatch with TicksBookSlice
+        BookSeedSlice {
+            p_scale: 3,
+            q_scale: 2,
+            continues_snapshot: false,
+            bids: &[BookSeedLevel {
+                price_ticks: 90,
+                qty_lots: 1,
+            }],
+            asks: &[],
+        },
+        // scale > MAX_SCALE
+        BookSeedSlice {
+            p_scale: 19,
+            q_scale: 2,
+            continues_snapshot: false,
+            bids: &[],
+            asks: &[],
+        },
+        // duplicate prices
+        BookSeedSlice {
+            p_scale: 2,
+            q_scale: 2,
+            continues_snapshot: false,
+            bids: &[
+                BookSeedLevel {
+                    price_ticks: 90,
+                    qty_lots: 1,
+                },
+                BookSeedLevel {
+                    price_ticks: 90,
+                    qty_lots: 2,
+                },
+            ],
+            asks: &[],
+        },
+        // decreasing prices
+        BookSeedSlice {
+            p_scale: 2,
+            q_scale: 2,
+            continues_snapshot: false,
+            bids: &[],
+            asks: &[
+                BookSeedLevel {
+                    price_ticks: 110,
+                    qty_lots: 1,
+                },
+                BookSeedLevel {
+                    price_ticks: 105,
+                    qty_lots: 2,
+                },
+            ],
+        },
+        // qty_lots == 0
+        BookSeedSlice {
+            p_scale: 2,
+            q_scale: 2,
+            continues_snapshot: false,
+            bids: &[BookSeedLevel {
+                price_ticks: 90,
+                qty_lots: 0,
+            }],
+            asks: &[],
+        },
+        // qty_lots >= MAX_TICKS
+        BookSeedSlice {
+            p_scale: 2,
+            q_scale: 2,
+            continues_snapshot: false,
+            bids: &[BookSeedLevel {
+                price_ticks: 90,
+                qty_lots: MAX_TICKS,
+            }],
+            asks: &[],
+        },
+        // |price_ticks| >= MAX_TICKS
+        BookSeedSlice {
+            p_scale: 2,
+            q_scale: 2,
+            continues_snapshot: false,
+            bids: &[BookSeedLevel {
+                price_ticks: -(MAX_TICKS as i64),
+                qty_lots: 1,
+            }],
+            asks: &[],
+        },
+    ];
+    for s in &bad_seeds {
+        assert!(matches!(
+            encode_ticks_seeded(&valid_ticks, Some(s), EncodeMode::Optimal, &mut scratch),
+            Err(Error::InvalidInput(_))
+        ));
+    }
+
+    // Upscale overflow in encode_book_seeded (seed price 1_000_000 at scale 0 + row at scale 12 -> 10^18).
+    let overflow_seed = BookSeedSlice {
+        p_scale: 0,
+        q_scale: 0,
+        continues_snapshot: false,
+        bids: &[BookSeedLevel {
+            price_ticks: 1_000_000,
+            qty_lots: 1,
+        }],
+        asks: &[],
+    };
+    let tiny_row = BookSlice {
+        ts: &[1],
+        cts: None,
+        u: None,
+        seq: None,
+        is_snapshot: None,
+        is_bid: &[true],
+        price: &[0.000_000_000_001],
+        qty: &[1.0],
+    };
+    assert!(matches!(
+        encode_book_seeded(
+            &tiny_row,
+            Some(&overflow_seed),
+            EncodeMode::Optimal,
+            &mut scratch
+        ),
+        Err(Error::InvalidInput(_))
+    ));
+
+    // 2. Wire-level fail-closed mutations on a valid seeded + PRICE_TABLE block.
+    let base_seed = BookSeedSlice {
+        p_scale: 2,
+        q_scale: 2,
+        continues_snapshot: false,
+        bids: &[
+            BookSeedLevel {
+                price_ticks: -50,
+                qty_lots: 100,
+            },
+            BookSeedLevel {
+                price_ticks: -25,
+                qty_lots: 200,
+            },
+            BookSeedLevel {
+                price_ticks: 0,
+                qty_lots: 300,
+            },
+        ],
+        asks: &[
+            BookSeedLevel {
+                price_ticks: 25,
+                qty_lots: 400,
+            },
+            BookSeedLevel {
+                price_ticks: 50,
+                qty_lots: 500,
+            },
+        ],
+    };
+    let base_rows = TicksBookSlice {
+        ts: &[100, 100],
+        cts: None,
+        u: None,
+        seq: None,
+        is_snapshot: None,
+        is_bid: &[true, false],
+        p_scale: 2,
+        q_scale: 2,
+        price_ticks: &[0, 25],
+        qty_lots: &[150, 350],
+    };
+    let valid_enc = encode_ticks_seeded(
+        &base_rows,
+        Some(&base_seed),
+        EncodeMode::Optimal,
+        &mut scratch,
+    )?;
+
+    // Locate wire offsets inside `valid_enc`:
+    // [0..12] LOBC header | [12] body_flags | [13] p_scale | [14] q_scale
+    // [15..23] price_lo | [23..31] price_step | [31..35] price_span
+    // [35..39] ptable_len | [39..39+ptable_len] ptable_bytes
+    // [meta_len_pos..meta_len_pos+4] meta_len | meta_bytes
+    // [seed_len_pos..seed_len_pos+4] seed_len | seed_bytes | vocab+model | crc(4)
+    let ptable_len = u32::from_le_bytes(valid_enc[35..39].try_into().unwrap()) as usize;
+    let meta_len_pos = 39 + ptable_len;
+    let meta_len = u32::from_le_bytes(
+        valid_enc[meta_len_pos..meta_len_pos + 4]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let seed_len_pos = meta_len_pos + 4 + meta_len;
+    let seed_len = u32::from_le_bytes(
+        valid_enc[seed_len_pos..seed_len_pos + 4]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let seed_start = seed_len_pos + 4;
+    let after_seed = seed_start + seed_len;
+    let body_no_crc = &valid_enc[..valid_enc.len() - 4];
+
+    // 2a. Enforce max_seed_levels DoS bound on decode_book_seed (seed has 5 levels -> limit 4 fails).
+    assert!(matches!(
+        decode_book_seed(&valid_enc, 16, 4),
+        Err(Error::LimitExceeded(_))
+    ));
+    // Also test limit 2 so pre-seed price_span (5) > rows (2) + max_seed_levels (2) fails before ptable!
+    assert!(matches!(
+        decode_book_seed(&valid_enc, 16, 2),
+        Err(Error::LimitExceeded(_))
+    ));
+    assert!(decode_book_seed(&valid_enc, 16, 5)?.is_some());
+
+    // 2b. Reserved body_flags bit (1 << 3) rejected.
+    let mut bad_res_flag = body_no_crc.to_vec();
+    bad_res_flag[12] |= 1 << 3;
+    let bad_res_flag = resign_lobc(&bad_res_flag);
+    assert!(matches!(
+        decode_book(&bad_res_flag, 16),
+        Err(Error::CorruptData(_))
+    ));
+    assert!(matches!(
+        decode_book_seed(&bad_res_flag, 16, MAX_SEED_LEVELS),
+        Err(Error::CorruptData(_))
+    ));
+
+    // 2c. Mutually exclusive SNAPSHOT_DIFF | BOOK_SEED rejected.
+    let mut bad_mutex = body_no_crc.to_vec();
+    bad_mutex[12] |= 1 << 0;
+    let bad_mutex = resign_lobc(&bad_mutex);
+    assert!(matches!(
+        decode_book(&bad_mutex, 16),
+        Err(Error::CorruptData(_))
+    ));
+    assert!(matches!(
+        decode_book_seed(&bad_mutex, 16, MAX_SEED_LEVELS),
+        Err(Error::CorruptData(_))
+    ));
+
+    // 2d. PRICE_TABLE with price_step != 1 rejected.
+    let mut bad_step = body_no_crc.to_vec();
+    bad_step[23..31].copy_from_slice(&2u64.to_le_bytes());
+    let bad_step = resign_lobc(&bad_step);
+    assert!(matches!(
+        decode_book(&bad_step, 16),
+        Err(Error::CorruptData(_))
+    ));
+
+    // 2e. seed_flags reserved bit (1 << 1) rejected.
+    let mut bad_sflag = body_no_crc.to_vec();
+    bad_sflag[seed_start] |= 1 << 1;
+    let bad_sflag = resign_lobc(&bad_sflag);
+    assert!(matches!(
+        decode_book(&bad_sflag, 16),
+        Err(Error::CorruptData(_))
+    ));
+    assert!(matches!(
+        decode_meta(&bad_sflag, 16),
+        Err(Error::CorruptData(_))
+    ));
+    assert!(matches!(
+        decode_book_seed(&bad_sflag, 16, MAX_SEED_LEVELS),
+        Err(Error::CorruptData(_))
+    ));
+
+    // 2f. Empty seed (bid_count = 0, ask_count = 0) with BOOK_SEED flag set rejected.
+    let mut empty_wire_seed = body_no_crc[..seed_len_pos].to_vec();
+    empty_wire_seed.extend_from_slice(&3u32.to_le_bytes());
+    empty_wire_seed.extend_from_slice(&[0u8, 0, 0]); // flags=0, bids=0, asks=0
+    empty_wire_seed.extend_from_slice(&body_no_crc[after_seed..]);
+    let empty_wire_seed = resign_lobc(&empty_wire_seed);
+    assert!(matches!(
+        decode_book(&empty_wire_seed, 16),
+        Err(Error::CorruptData(_))
+    ));
+    assert!(matches!(
+        decode_book_seed(&empty_wire_seed, 16, MAX_SEED_LEVELS),
+        Err(Error::CorruptData(_))
+    ));
+
+    // 2g. Zero-length seed_len == 0 with BOOK_SEED flag set rejected.
+    let mut zero_seed_len = body_no_crc[..seed_len_pos].to_vec();
+    zero_seed_len.extend_from_slice(&0u32.to_le_bytes());
+    zero_seed_len.extend_from_slice(&body_no_crc[after_seed..]);
+    let zero_seed_len = resign_lobc(&zero_seed_len);
+    assert!(matches!(
+        decode_book(&zero_seed_len, 16),
+        Err(Error::CorruptData(_))
+    ));
+
+    // 2h. Trailing byte appended inside seed_bytes rejected.
+    let mut trail_seed = body_no_crc[..seed_len_pos].to_vec();
+    trail_seed.extend_from_slice(&((seed_len + 1) as u32).to_le_bytes());
+    trail_seed.extend_from_slice(&body_no_crc[seed_start..after_seed]);
+    trail_seed.push(0x00);
+    trail_seed.extend_from_slice(&body_no_crc[after_seed..]);
+    let trail_seed = resign_lobc(&trail_seed);
+    assert!(matches!(
+        decode_book(&trail_seed, 16),
+        Err(Error::CorruptData(_))
+    ));
+    assert!(matches!(
+        decode_meta(&trail_seed, 16),
+        Err(Error::CorruptData(_))
+    ));
+    assert!(matches!(
+        decode_book_seed(&trail_seed, 16, MAX_SEED_LEVELS),
+        Err(Error::CorruptData(_))
+    ));
+
+    // 2i. Trailing byte appended inside ptable_bytes rejected.
+    let mut trail_ptable = body_no_crc[..35].to_vec();
+    trail_ptable.extend_from_slice(&((ptable_len + 1) as u32).to_le_bytes());
+    trail_ptable.extend_from_slice(&body_no_crc[39..meta_len_pos]);
+    trail_ptable.push(0x00);
+    trail_ptable.extend_from_slice(&body_no_crc[meta_len_pos..]);
+    let trail_ptable = resign_lobc(&trail_ptable);
+    assert!(matches!(
+        decode_book(&trail_ptable, 16),
+        Err(Error::CorruptData(_))
+    ));
+    assert!(matches!(
+        decode_meta(&trail_ptable, 16),
+        Err(Error::CorruptData(_))
+    ));
+
+    // 2j. Tag 0x00 constant gap overflow in ptable_bytes rejected.
+    let mut overflow_ptable = body_no_crc[..35].to_vec();
+    let mut huge_const = vec![0x00u8]; // Tag 0x00
+    let mut v = 500_000_000_000_000_000u64; // 5e17 * 4 > 10^18
+    while v >= 0x80 {
+        huge_const.push((v as u8) | 0x80);
+        v >>= 7;
+    }
+    huge_const.push(v as u8);
+    overflow_ptable.extend_from_slice(&(huge_const.len() as u32).to_le_bytes());
+    overflow_ptable.extend_from_slice(&huge_const);
+    overflow_ptable.extend_from_slice(&body_no_crc[meta_len_pos..]);
+    let overflow_ptable = resign_lobc(&overflow_ptable);
+    assert!(matches!(
+        decode_book(&overflow_ptable, 16),
+        Err(Error::CorruptData(_))
+    ));
+    assert!(matches!(
+        decode_meta(&overflow_ptable, 16),
+        Err(Error::CorruptData(_))
+    ));
+
+    // 2k. Corrupt rANS header: decode_events_with_seed MUST NOT call on_seed!
+    let vocab_len =
+        u32::from_le_bytes(body_no_crc[after_seed..after_seed + 4].try_into().unwrap()) as usize;
+    let model_pos = after_seed + 4 + vocab_len;
+    let mut bad_rans = body_no_crc.to_vec();
+    bad_rans[model_pos] ^= 0xFF;
+    let bad_rans = resign_lobc(&bad_rans);
+    let mut on_seed_called = false;
+    assert!(matches!(
+        decode_events_with_seed(
+            &bad_rans,
+            16,
+            &mut scratch,
+            |_| {
+                on_seed_called = true;
+                Ok(())
+            },
+            |_, _| Ok(()),
+        ),
+        Err(Error::CorruptData(_))
+    ));
+    assert!(
+        !on_seed_called,
+        "on_seed must not run when pre-decode validation fails"
+    );
+
+    // 2l. !PRICE_TABLE with negative price_lo rejected.
+    let plain_enc = encode_ticks(&valid_ticks)?;
+    let mut neg_affine = plain_enc[..plain_enc.len() - 4].to_vec();
+    neg_affine[15..23].copy_from_slice(&(-1i64).to_le_bytes());
+    let neg_affine = resign_lobc(&neg_affine);
+    assert!(matches!(
+        decode_ticks(&neg_affine, 16),
+        Err(Error::CorruptData(_))
+    ));
+
+    // 2m. !has_seed && PRICE_TABLE with price_span > rows rejected.
+    let wide_2row = encode_ticks(&TicksBookSlice {
+        ts: &[1, 2],
+        cts: None,
+        u: None,
+        seq: None,
+        is_snapshot: None,
+        is_bid: &[true, false],
+        p_scale: 0,
+        q_scale: 0,
+        price_ticks: &[-10, 10],
+        qty_lots: &[1, 2],
+    })?;
+    let mut bad_span = wide_2row[..wide_2row.len() - 4].to_vec();
+    bad_span[31..35].copy_from_slice(&3u32.to_le_bytes()); // rows = 2, price_span = 3 -> corrupt!
+    let bad_span = resign_lobc(&bad_span);
+    assert!(matches!(
+        decode_ticks(&bad_span, 16),
+        Err(Error::CorruptData(_))
+    ));
+    assert!(matches!(
+        decode_meta(&bad_span, 16),
+        Err(Error::CorruptData(_))
+    ));
+
+    // 2n. Post-seed PRICE_TABLE DoS bound: rows=2, seed has 1 bid + 0 asks, but price_span=5 > 2+1+0.
+    let mut post_seed_bad = body_no_crc[..seed_len_pos].to_vec();
+    let one_bid_seed = [0u8, 1, 0, 0, 0, 10]; // flags=0, bids=1, asks=0, first_slot=0, tag=0, qty=10
+    post_seed_bad.extend_from_slice(&(one_bid_seed.len() as u32).to_le_bytes());
+    post_seed_bad.extend_from_slice(&one_bid_seed);
+    post_seed_bad.extend_from_slice(&body_no_crc[after_seed..]);
+    let post_seed_bad = resign_lobc(&post_seed_bad);
+    assert!(matches!(
+        decode_book(&post_seed_bad, 16),
+        Err(Error::CorruptData(_))
+    ));
+    assert!(matches!(
+        decode_book_seed(&post_seed_bad, 16, MAX_SEED_LEVELS),
+        Err(Error::CorruptData(_))
+    ));
+    assert!(matches!(
+        decode_meta(&post_seed_bad, 16),
+        Err(Error::CorruptData(_))
+    ));
+
+    // 2o. Seed slot exceeding price_span (e.g. first_slot=4, count=2 => second slot >= 5 == price_span).
+    let mut oob_slot_seed = body_no_crc[..seed_len_pos].to_vec();
+    let bad_slots = [0u8, 2, 0, 4, 0, 0, 0, 10]; // flags=0, bids=2, asks=0, first=4, gap_tag=0, gap=0 -> slot 5 >= 5!
+    oob_slot_seed.extend_from_slice(&(bad_slots.len() as u32).to_le_bytes());
+    oob_slot_seed.extend_from_slice(&bad_slots);
+    oob_slot_seed.extend_from_slice(&body_no_crc[after_seed..]);
+    let oob_slot_seed = resign_lobc(&oob_slot_seed);
+    assert!(matches!(
+        decode_book(&oob_slot_seed, 16),
+        Err(Error::CorruptData(_))
+    ));
+    assert!(matches!(
+        decode_book_seed(&oob_slot_seed, 16, MAX_SEED_LEVELS),
+        Err(Error::CorruptData(_))
+    ));
+
+    // 2p. PRICE_TABLE with price_span == 1 and ptable_len > 0 rejected.
+    let single_neg_enc = encode_ticks(&TicksBookSlice {
+        ts: &[1],
+        cts: None,
+        u: None,
+        seq: None,
+        is_snapshot: None,
+        is_bid: &[true],
+        p_scale: 0,
+        q_scale: 0,
+        price_ticks: &[-7],
+        qty_lots: &[3],
+    })?;
+    let sn = &single_neg_enc[..single_neg_enc.len() - 4];
+    let mut bad_span1 = sn[..35].to_vec();
+    bad_span1.extend_from_slice(&1u32.to_le_bytes());
+    bad_span1.push(0);
+    bad_span1.extend_from_slice(&sn[39..]);
+    let bad_span1 = resign_lobc(&bad_span1);
+    assert!(matches!(
+        decode_ticks(&bad_span1, 16),
+        Err(Error::CorruptData(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn truncated_compact_dict_and_freq_streams_fail_closed_without_oom() -> Result<()> {
+    fn resign_lobc(body_no_crc: &[u8]) -> Vec<u8> {
+        let mut out = body_no_crc.to_vec();
+        let crc = crc32fast::hash(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    fn push_varint(out: &mut Vec<u8>, mut v: u64) {
+        while v >= 0x80 {
+            out.push((v as u8) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+
+    // Build a small valid LOBC block with 64 rows so dict_budget = 8 and freq_bytes exist.
+    let n = 64usize;
+    let ts = vec![1000i64; n];
+    let is_bid: Vec<bool> = (0..n).map(|i| i < 32).collect();
+    let price_ticks: Vec<i64> = (0..n).map(|i| 100 + (i as i64 % 32)).collect();
+    let qty_lots: Vec<u64> = (0..n).map(|i| 10 + (i as u64 % 4)).collect();
+    let valid = encode_ticks(&TicksBookSlice {
+        ts: &ts,
+        cts: None,
+        u: None,
+        seq: None,
+        is_snapshot: None,
+        is_bid: &is_bid,
+        p_scale: 0,
+        q_scale: 0,
+        price_ticks: &price_ticks,
+        qty_lots: &qty_lots,
+    })?;
+    let body = &valid[..valid.len() - 4];
+    // Locate dict_len: 12 header + 1 body_flags + 2 scales + 8 lo + 8 step + 4 span = 35 -> meta_len
+    let meta_len = u32::from_le_bytes(body[35..39].try_into().unwrap()) as usize;
+    let dict_pos = 39 + meta_len;
+    let dict_len = u32::from_le_bytes(body[dict_pos..dict_pos + 4].try_into().unwrap()) as usize;
+    let freq_pos = dict_pos + 4 + dict_len;
+
+    // 1. Corrupt `dict_bytes` (decode_compact_u32 mode 1): claim `len = 8` (within dict_budget=8)
+    //    with only 1 trailing byte instead of 8 varints -> immediate CorruptData before alloc!
+    let mut bad_dict_payload = vec![1u8];
+    push_varint(&mut bad_dict_payload, 8);
+    bad_dict_payload.push(0x01); // only 1 byte for 8 varints
+    let mut bad_dict = Vec::new();
+    bad_dict.extend_from_slice(&body[..dict_pos]);
+    bad_dict.extend_from_slice(&(bad_dict_payload.len() as u32).to_le_bytes());
+    bad_dict.extend_from_slice(&bad_dict_payload);
+    bad_dict.extend_from_slice(&body[freq_pos..]);
+    let bad_dict = resign_lobc(&bad_dict);
+    assert!(matches!(
+        decode_ticks(&bad_dict, n),
+        Err(Error::CorruptData(_))
+    ));
+
+    // 2. Corrupt `freq_bytes` (read_compact_u16 mode 1): valid 8-byte header (n_clusters=0,
+    //    default_clusters=[u16::MAX; 3]) followed by active_deltas mode=1 claiming 17_376 entries
+    //    with only 2 bytes remaining -> immediate CorruptData before Vec::with_capacity(17_376)!
+    let freq_len = u32::from_le_bytes(body[freq_pos..freq_pos + 4].try_into().unwrap()) as usize;
+    let after_freq = freq_pos + 4 + freq_len;
+    let mut bad_freq_payload = Vec::new();
+    bad_freq_payload.extend_from_slice(&0u16.to_le_bytes()); // n_clusters = 0
+    bad_freq_payload.extend_from_slice(&u16::MAX.to_le_bytes());
+    bad_freq_payload.extend_from_slice(&u16::MAX.to_le_bytes());
+    bad_freq_payload.extend_from_slice(&u16::MAX.to_le_bytes());
+    bad_freq_payload.push(1); // mode 1 (varints)
+    push_varint(&mut bad_freq_payload, 17_376); // max valid active_deltas length
+    bad_freq_payload.extend_from_slice(&[0x00, 0x01]); // severely truncated
+    let mut bad_freq = Vec::new();
+    bad_freq.extend_from_slice(&body[..freq_pos]);
+    bad_freq.extend_from_slice(&(bad_freq_payload.len() as u32).to_le_bytes());
+    bad_freq.extend_from_slice(&bad_freq_payload);
+    bad_freq.extend_from_slice(&body[after_freq..]);
+    let bad_freq = resign_lobc(&bad_freq);
+    assert!(matches!(
+        decode_ticks(&bad_freq, n),
+        Err(Error::CorruptData(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn seeded_v2_history_decimal_tails_and_sparse_dense_roundtrip() -> Result<()> {
+    // Exercise seeded levels across (1) dense affine grid, (2) sparse affine grid
+    // (span > 4096 and span > 4 * rows), and (3) signed wide-span BODY_FLAG_PRICE_TABLE,
+    // driving v2 history (first decrease from seed, reversals, absolute returns to seeded
+    // quantity, repeats, removals, recreations) and v2 0xd1 decimal tails in both Optimal (v2)
+    // and Fast (v1) on a reused Scratch.
+    let cases: [(&str, i64, i64); 3] = [
+        ("dense_affine", 10_000, 2),
+        ("sparse_affine", 10_000, 50_000),
+        ("signed_wide_ptable", -50_000, 2_000_000),
+    ];
+    let mut scratch = Scratch::default();
+
+    for (label, base_p, spread) in cases {
+        let seed_bids = vec![
+            BookSeedLevel {
+                price_ticks: base_p - 2,
+                qty_lots: 100_000,
+            },
+            BookSeedLevel {
+                price_ticks: base_p,
+                qty_lots: 120_000,
+            },
+        ];
+        let seed_asks = vec![
+            BookSeedLevel {
+                price_ticks: base_p + 1,
+                qty_lots: 150_000,
+            },
+            BookSeedLevel {
+                price_ticks: base_p + spread,
+                qty_lots: 180_000,
+            },
+        ];
+        let seed = BookSeedSlice {
+            p_scale: 2,
+            q_scale: 3,
+            continues_snapshot: false,
+            bids: &seed_bids,
+            asks: &seed_asks,
+        };
+
+        let mut ts = Vec::new();
+        let mut is_bid = Vec::new();
+        let mut price_ticks = Vec::new();
+        let mut qty_lots = Vec::new();
+
+        // 48 frames x 4 rows = 192 rows: seeded levels immediately decrease, repeat,
+        // reverse, return to the seeded quantity, clear to 0, and recreate on a
+        // multiple-of-10 lot grid (with occasional non-10 exceptions).
+        for f in 0..48u64 {
+            let t = 1_760_000_000_000 + (f as i64) * 50;
+            let q_bid0 = match f % 8 {
+                0 | 1 => 90_000, // immediate decrease from seeded 120_000, then repeat
+                2 => 140_000,    // increase (+50_000)
+                3 => 170_000,    // +30_000
+                4 => 120_000,    // absolute return to seeded 120_000
+                5 => 100_000 + 790 * f,
+                6 => 0, // clear level
+                _ => 120_000 + u64::from(f == 7),
+            };
+            let q_ask0 = match f % 8 {
+                0 => 130_000, // immediate decrease from seeded 150_000
+                1 => 165_000,
+                2 => 145_000,     // reverse -20_000
+                3 | 4 => 150_000, // absolute return to seeded 150_000, then repeat
+                5 => 180_000 + 310 * f,
+                6 => 0,
+                _ => 150_000 + u64::from(f == 7),
+            };
+            for (bid, p, q) in [
+                (true, base_p, q_bid0),
+                (true, base_p - 2, 100_000 + 10 * (f % 5)),
+                (false, base_p + 1, q_ask0),
+                (false, base_p + spread, 180_000 + 20 * (f % 4)),
+            ] {
+                ts.push(t);
+                is_bid.push(bid);
+                price_ticks.push(p);
+                qty_lots.push(q);
+            }
+        }
+
+        let input = TicksBookSlice {
+            ts: &ts,
+            cts: None,
+            u: None,
+            seq: None,
+            is_snapshot: None,
+            is_bid: &is_bid,
+            p_scale: 2,
+            q_scale: 3,
+            price_ticks: &price_ticks,
+            qty_lots: &qty_lots,
+        };
+
+        let v2 = encode_ticks_seeded(&input, Some(&seed), EncodeMode::Optimal, &mut scratch)?;
+        let v1 = encode_ticks_seeded(&input, Some(&seed), EncodeMode::Fast, &mut scratch)?;
+        assert_eq!(v2[4..8], [2, 0x80, 0, 0], "{label}: expected v2 header");
+        assert_eq!(v1[4..8], [1, 0, 0, 0], "{label}: expected v1 header");
+        assert_eq!(v2[12] & 0x02, 0x02, "{label}: expected BOOK_SEED in v2");
+        assert_eq!(v1[12] & 0x02, 0x02, "{label}: expected BOOK_SEED in v1");
+
+        // Alternate v2 -> v1 -> v2 on the same reused Scratch!
+        for block in [v2.as_slice(), v1.as_slice(), v2.as_slice()] {
+            let dec = lobz::core::decode_ticks_with(block, ts.len(), &mut scratch)?;
+            assert_eq!(dec.ts, ts, "{label}");
+            assert_eq!(dec.is_bid, is_bid, "{label}");
+            assert_eq!(dec.price_ticks, price_ticks, "{label}");
+            assert_eq!(dec.qty_lots, qty_lots, "{label}");
+
+            let got_seed = decode_book_seed(block, ts.len(), MAX_SEED_LEVELS)?
+                .expect("seeded block must decode seed");
+            assert_eq!(got_seed.bids, seed_bids, "{label}");
+            assert_eq!(got_seed.asks, seed_asks, "{label}");
+
+            let mut ev_idx = 0usize;
+            let mut saw_seed = false;
+            decode_events_with_seed(
+                block,
+                ts.len(),
+                &mut scratch,
+                |s| {
+                    let s = s.expect("expected BookSeed");
+                    assert_eq!(s.bids, seed_bids, "{label}");
+                    assert_eq!(s.asks, seed_asks, "{label}");
+                    saw_seed = true;
+                    Ok(())
+                },
+                |ev, _bbo| {
+                    assert_eq!(ev.price_ticks, price_ticks[ev_idx], "{label}");
+                    assert_eq!(ev.qty_lots, qty_lots[ev_idx], "{label}");
+                    ev_idx += 1;
+                    Ok(())
+                },
+            )?;
+            assert!(saw_seed && ev_idx == ts.len(), "{label}");
+        }
+    }
     Ok(())
 }

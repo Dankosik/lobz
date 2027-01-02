@@ -955,6 +955,7 @@ impl Dictionary {
         p: &[u32],
         q: &[u64],
         span: usize,
+        seed: Option<SeedSlots<'_>>,
     ) {
         if q.is_empty() {
             return;
@@ -968,6 +969,14 @@ impl Dictionary {
         if span <= DENSE_DICT_LAST {
             state.dict_last.clear();
             state.dict_last.resize(2 * span, 0);
+            if let Some(seed) = seed {
+                for &(slot, qty) in seed.bids {
+                    state.dict_last[slot as usize] = qty;
+                }
+                for &(slot, qty) in seed.asks {
+                    state.dict_last[span + slot as usize] = qty;
+                }
+            }
             for frame in rows {
                 for (side, count) in [frame.bids, frame.asks].into_iter().enumerate() {
                     for _ in 0..count {
@@ -999,6 +1008,22 @@ impl Dictionary {
                 state.slot.resize(2 * span, u32::MAX);
             }
             state.dict_last.clear();
+            if let Some(seed) = seed {
+                for &(slot, qty) in seed.bids {
+                    let key = slot as usize;
+                    let next_id = state.dict_last.len() as u32;
+                    state.slot[key] = next_id;
+                    state.touched.push(key as u32);
+                    state.dict_last.push(qty);
+                }
+                for &(slot, qty) in seed.asks {
+                    let key = span + slot as usize;
+                    let next_id = state.dict_last.len() as u32;
+                    state.slot[key] = next_id;
+                    state.touched.push(key as u32);
+                    state.dict_last.push(qty);
+                }
+            }
             for frame in rows {
                 for (side, count) in [frame.bids, frame.asks].into_iter().enumerate() {
                     for _ in 0..count {
@@ -1101,6 +1126,7 @@ impl Dictionary {
         p: &[u32],
         q: &[u64],
         span: usize,
+        seed: Option<SeedSlots<'_>>,
     ) -> Self {
         if 2 * q.len() < MIN_HITS as usize {
             return Self {
@@ -1109,7 +1135,7 @@ impl Dictionary {
             };
         }
         let mut max_seen = 0usize;
-        Self::accumulate(state, &mut max_seen, rows, p, q, span);
+        Self::accumulate(state, &mut max_seen, rows, p, q, span, seed);
         Self::finish(state, max_seen)
     }
 
@@ -1255,6 +1281,13 @@ impl LevelAccess for SparseLevels<'_> {
     }
 }
 
+/// Pre-validated resting L2 book state indexed into ascending price slots `0..span`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SeedSlots<'a> {
+    pub(crate) bids: &'a [(u32, u64)],
+    pub(crate) asks: &'a [(u32, u64)],
+}
+
 /// Reusable predictor working state owned by [`crate::Scratch`].
 #[derive(Default)]
 pub(crate) struct State {
@@ -1297,6 +1330,62 @@ impl State {
         self.snap_books[1].clear();
         self.snap_deltas.clear();
         self.snap_next.clear();
+    }
+
+    fn seed(&mut self, span: usize, dense: bool, need_grids: bool, seed: SeedSlots<'_>) {
+        if need_grids {
+            for &(slot, _) in seed.bids {
+                debug_assert!((slot as usize) < span);
+                self.grids[0].set(span - 1 - slot as usize, true);
+            }
+            for &(slot, _) in seed.asks {
+                debug_assert!((slot as usize) < span);
+                self.grids[1].set(slot as usize, true);
+            }
+        }
+        if dense {
+            for &(slot, qty) in seed.bids {
+                debug_assert!((slot as usize) < span && qty > 0);
+                let level = &mut self.dense[slot as usize];
+                level.last = qty;
+                // A resting seeded level is already live (equivalent to 0 -> qty);
+                // setting len = 1 preserves the v2 command-band invariant when it
+                // first decreases (len > 1 => older decreasing band) and is
+                // ignored by v1.
+                level.len = 1;
+            }
+            for &(slot, qty) in seed.asks {
+                debug_assert!((slot as usize) < span && qty > 0);
+                let level = &mut self.dense[span + slot as usize];
+                level.last = qty;
+                level.len = 1;
+            }
+        } else {
+            for &(slot, qty) in seed.bids {
+                let key = slot as usize;
+                debug_assert!(key < span && qty > 0 && self.slot[key] == u32::MAX);
+                let id = self.pool.len() as u32;
+                self.slot[key] = id;
+                self.touched.push(key as u32);
+                self.pool.push(Level {
+                    last: qty,
+                    len: 1,
+                    ..Level::default()
+                });
+            }
+            for &(slot, qty) in seed.asks {
+                let key = span + slot as usize;
+                debug_assert!((slot as usize) < span && qty > 0 && self.slot[key] == u32::MAX);
+                let id = self.pool.len() as u32;
+                self.slot[key] = id;
+                self.touched.push(key as u32);
+                self.pool.push(Level {
+                    last: qty,
+                    len: 1,
+                    ..Level::default()
+                });
+            }
+        }
     }
 }
 
@@ -1484,11 +1573,15 @@ pub(crate) fn transfer<C: Stream, S: RowSink>(
     in_qs: &[u64],
     span: usize,
     dict: &Dictionary,
+    seed: Option<SeedSlots<'_>>,
     sink: &mut S,
 ) -> Result<()> {
     debug_assert!(!C::WRITE || (in_ps.len() == rows && in_qs.len() == rows));
     let dense = use_dense(span, rows);
     state.reset(span, dense, C::WRITE, !C::OPTIMIZE);
+    if let Some(seed) = seed {
+        state.seed(span, dense, !C::OPTIMIZE, seed);
+    }
     if C::TRAIN_ONLY {
         io.prepare_price_plan(rows);
     }

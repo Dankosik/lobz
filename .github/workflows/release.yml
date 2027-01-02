@@ -150,7 +150,7 @@ jobs:
           fi
 
           "$venv_py" -m pip install --upgrade pip
-          "$venv_py" -m pip install "$wheel_path" polars pyarrow duckdb pytest
+          "$venv_py" -m pip install "$wheel_path" polars pyarrow duckdb pytest tzdata pytz
 
           cd "$tmp_dir"
           "$venv_py" -c 'import duckdb, lobz, polars, pyarrow; print("Smoke-testing wheel:", lobz.__file__, lobz.__version__, "polars", polars.__version__, "pyarrow", pyarrow.__version__, "duckdb", duckdb.__version__)'
@@ -200,7 +200,7 @@ jobs:
 
           wheels=("$tmp_dir"/wheels/lobz-*.whl)
           test "${#wheels[@]}" -eq 1
-          "$tmp_dir/venv/bin/python" -m pip install "${wheels[0]}" polars pyarrow duckdb pytest
+          "$tmp_dir/venv/bin/python" -m pip install "${wheels[0]}" polars pyarrow duckdb pytest tzdata pytz
 
           test_file="$GITHUB_WORKSPACE/python/tests/test_lobz_py.py"
           cd "$tmp_dir"

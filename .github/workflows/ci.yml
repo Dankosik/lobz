@@ -76,7 +76,7 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install --upgrade pip
-          python -m pip install "maturin>=1.9,<2.0" polars pyarrow duckdb pytest
+          python -m pip install "maturin>=1.9,<2.0" polars pyarrow duckdb pytest tzdata pytz
       - name: Build and install Python extension
         run: maturin develop --release
       - name: Verify test dependencies and run Python test suite
@@ -126,7 +126,7 @@ jobs:
 
           wheels=("$tmp_dir"/wheels/lobz-*.whl)
           test "${#wheels[@]}" -eq 1
-          "$tmp_dir/venv/bin/python" -m pip install "${wheels[0]}" polars pyarrow duckdb pytest
+          "$tmp_dir/venv/bin/python" -m pip install "${wheels[0]}" polars pyarrow duckdb pytest tzdata pytz
 
           test_file="$GITHUB_WORKSPACE/python/tests/test_lobz_py.py"
           cd "$tmp_dir"

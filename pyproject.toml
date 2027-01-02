@@ -38,6 +38,8 @@ dev = [
     "pyarrow>=16.0",
     "duckdb>=1.1",
     "pytest>=8.0",
+    "tzdata",
+    "pytz; python_version < '3.11'",
 ]
 
 [tool.maturin]

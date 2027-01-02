@@ -509,3 +509,33 @@ def test_real_t03_ipc_roundtrip_and_slice(tmp_path: Path) -> None:
     assert (
         sliced["qty"].reinterpret(signed=True) == expected_slice["qty"].reinterpret(signed=True)
     ).all()
+
+
+def test_string_view_and_large_utf8_fast_paths_and_slices(tmp_path: Path) -> None:
+    # Exercise inline constant (<=12B), buffered constant (>12B), 3-byte inline `side`,
+    # and sliced StringViewArray / LargeStringArray with non-zero base offsets.
+    n = 600
+    base = make_synthetic_l2(n, with_constants=True).with_columns(
+        pl.lit("hyperliquid-perpetual-exchange").alias("venue_long")
+    )
+    sliced_df = base.slice(17, 250)
+
+    p_view = tmp_path / "sliced_view.lobz"
+    lobz.pack(sliced_df, p_view, rows=100, workers=2)
+    got_view = pl.DataFrame(lobz.scan(p_view, workers=2))
+    assert got_view.equals(sliced_df)
+    assert lobz.verify(p_view, workers=2)["total_rows"] == len(sliced_df)
+
+    if pa is not None:
+        tbl = base.to_arrow()
+        large_fields = [
+            pa.field(f.name, pa.large_string(), nullable=f.nullable)
+            if (pa.types.is_string_view(f.type) or pa.types.is_string(f.type))
+            else f
+            for f in tbl.schema
+        ]
+        sliced_large = tbl.cast(pa.schema(large_fields)).slice(17, 250)
+        p_large = tmp_path / "sliced_large.lobz"
+        lobz.pack(sliced_large, p_large, rows=100, workers=2)
+        got_large = pl.DataFrame(lobz.scan(p_large, workers=2))
+        assert got_large.equals(sliced_df)

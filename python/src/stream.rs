@@ -3,8 +3,9 @@
 
 use arrow_array::{
     Array, ArrayRef, LargeStringArray, RecordBatch, RecordBatchOptions, RecordBatchReader,
-    StringViewArray, builder::StringBuilder,
+    StringArray, StringViewArray, builder::StringBuilder,
 };
+use arrow_buffer::{Buffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use lobz::Options;
 use std::{
@@ -290,7 +291,124 @@ fn normalize_batch(batch: &RecordBatch, target_schema: &SchemaRef) -> lobz::Resu
     )?)
 }
 
+fn build_constant_utf8(value: &str, rows: usize) -> lobz::Result<ArrayRef> {
+    let step = value.len();
+    let total = rows.checked_mul(step).ok_or(lobz::Error::LimitExceeded(
+        "string column byte length overflow",
+    ))?;
+    if i32::try_from(total).is_err() {
+        return Err(lobz::Error::LimitExceeded(
+            "string column exceeds i32::MAX bytes for Arrow Utf8",
+        ));
+    }
+    let rows_i32 = i32::try_from(rows)
+        .map_err(|_| lobz::Error::LimitExceeded("row count exceeds i32::MAX for Arrow Utf8"))?;
+    let step_i32 = i32::try_from(step).map_err(|_| {
+        lobz::Error::LimitExceeded("string column exceeds i32::MAX bytes for Arrow Utf8")
+    })?;
+    let offsets: Vec<i32> = (0..=rows_i32).map(|i| i * step_i32).collect();
+    let mut values = vec![0u8; total];
+    if step > 0 && rows > 0 {
+        values[..step].copy_from_slice(value.as_bytes());
+        let mut filled = step;
+        while filled < total {
+            let copy = filled.min(total - filled);
+            values.copy_within(..copy, filled);
+            filled += copy;
+        }
+    }
+    Ok(Arc::new(StringArray::try_new(
+        OffsetBuffer::new(ScalarBuffer::from(offsets)),
+        Buffer::from_vec(values),
+        None,
+    )?))
+}
+
+#[inline]
+fn view_len(view: u128) -> usize {
+    let b = view.to_le_bytes();
+    u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize
+}
+
 fn string_view_to_utf8(arr: &StringViewArray) -> lobz::Result<ArrayRef> {
+    let rows = arr.len();
+    if arr.null_count() == 0 {
+        if rows == 0 {
+            return Ok(Arc::new(StringBuilder::new().finish()));
+        }
+        let views = arr.views();
+        let first_view = views[0];
+        // Fast path 1: constant column (e.g. `exchange`, `symbol`) — identical u128 views
+        // guarantee identical strings for both inline (<=12 B) and buffered (>12 B) views.
+        if views.iter().all(|&v| v == first_view) {
+            return build_constant_utf8(arr.value(0), rows);
+        }
+
+        let mut total_bytes: usize = 0;
+        let mut all_inline = true;
+        let mut all_len3 = true;
+        for &v in views {
+            let len = view_len(v);
+            total_bytes = total_bytes
+                .checked_add(len)
+                .ok_or(lobz::Error::LimitExceeded(
+                    "string column byte length overflow",
+                ))?;
+            all_inline &= len <= 12;
+            all_len3 &= len == 3;
+        }
+        if i32::try_from(total_bytes).is_err() {
+            return Err(lobz::Error::LimitExceeded(
+                "string column exceeds i32::MAX bytes for Arrow Utf8",
+            ));
+        }
+
+        // Fast path 2: fixed 3-byte inline strings (e.g. `side` = "bid" / "ask").
+        if all_len3 {
+            let rows_i32 = i32::try_from(rows).map_err(|_| {
+                lobz::Error::LimitExceeded("row count exceeds i32::MAX for Arrow Utf8")
+            })?;
+            let offsets: Vec<i32> = (0..=rows_i32).map(|i| i * 3).collect();
+            let mut values = vec![0u8; total_bytes];
+            for (dst, &v) in values.as_chunks_mut::<3>().0.iter_mut().zip(views.iter()) {
+                let b = v.to_le_bytes();
+                *dst = [b[4], b[5], b[6]];
+            }
+            return Ok(Arc::new(StringArray::try_new(
+                OffsetBuffer::new(ScalarBuffer::from(offsets)),
+                Buffer::from_vec(values),
+                None,
+            )?));
+        }
+
+        // Fast path 3: variable-length inline strings (<= 12 B), zero data-buffer lookups.
+        if all_inline {
+            let mut offsets = Vec::with_capacity(rows + 1);
+            let mut values = Vec::with_capacity(total_bytes);
+            offsets.push(0i32);
+            let mut off = 0i32;
+            for &v in views {
+                let b = v.to_le_bytes();
+                let len = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                let len_usize = len as usize;
+                values.extend_from_slice(&b[4..4 + len_usize]);
+                off += i32::try_from(len).unwrap_or(0);
+                offsets.push(off);
+            }
+            return Ok(Arc::new(StringArray::try_new(
+                OffsetBuffer::new(ScalarBuffer::from(offsets)),
+                Buffer::from_vec(values),
+                None,
+            )?));
+        }
+
+        let mut builder = StringBuilder::with_capacity(rows, total_bytes);
+        for i in 0..rows {
+            builder.append_value(arr.value(i));
+        }
+        return Ok(Arc::new(builder.finish()));
+    }
+
     let mut total_bytes: usize = 0;
     for s in arr.iter().flatten() {
         total_bytes = total_bytes
@@ -304,37 +422,44 @@ fn string_view_to_utf8(arr: &StringViewArray) -> lobz::Result<ArrayRef> {
             "string column exceeds i32::MAX bytes for Arrow Utf8",
         ));
     }
-    let mut builder = StringBuilder::with_capacity(arr.len(), total_bytes);
-    if arr.null_count() == 0 {
-        for i in 0..arr.len() {
-            builder.append_value(arr.value(i));
-        }
-    } else {
-        for opt in arr {
-            builder.append_option(opt);
-        }
+    let mut builder = StringBuilder::with_capacity(rows, total_bytes);
+    for opt in arr {
+        builder.append_option(opt);
     }
     Ok(Arc::new(builder.finish()))
 }
 
 fn large_string_to_utf8(arr: &LargeStringArray) -> lobz::Result<ArrayRef> {
+    let rows = arr.len();
     let offsets = arr.value_offsets();
-    let total_bytes = usize::try_from(offsets[arr.len()] - offsets[0])
+    let base = offsets[0];
+    let total_bytes = usize::try_from(offsets[rows] - base)
         .map_err(|_| lobz::Error::LimitExceeded("string column byte length overflow"))?;
     if i32::try_from(total_bytes).is_err() {
         return Err(lobz::Error::LimitExceeded(
             "string column exceeds i32::MAX bytes for Arrow Utf8",
         ));
     }
-    let mut builder = StringBuilder::with_capacity(arr.len(), total_bytes);
     if arr.null_count() == 0 {
-        for i in 0..arr.len() {
-            builder.append_value(arr.value(i));
+        let base_usize = usize::try_from(base)
+            .map_err(|_| lobz::Error::LimitExceeded("string column byte length overflow"))?;
+        let mut out_offsets = Vec::with_capacity(rows + 1);
+        for &o in offsets {
+            let rel = i32::try_from(o - base).map_err(|_| {
+                lobz::Error::LimitExceeded("string column exceeds i32::MAX bytes for Arrow Utf8")
+            })?;
+            out_offsets.push(rel);
         }
-    } else {
-        for opt in arr {
-            builder.append_option(opt);
-        }
+        let values = arr.values().slice_with_length(base_usize, total_bytes);
+        return Ok(Arc::new(StringArray::try_new(
+            OffsetBuffer::new(ScalarBuffer::from(out_offsets)),
+            values,
+            None,
+        )?));
+    }
+    let mut builder = StringBuilder::with_capacity(rows, total_bytes);
+    for opt in arr {
+        builder.append_option(opt);
     }
     Ok(Arc::new(builder.finish()))
 }

@@ -10,7 +10,7 @@ use std::{collections::BTreeMap, thread};
 
 /// Processes independent work items in parallel across `workers` threads while
 /// preserving exact input order on `emit`, bounding peak in-flight memory to
-/// `workers` items, and reusing byte buffers without static slot affinity.
+/// `workers` items, and reusing `Vec<u8>` buffers without static slot affinity.
 pub(crate) fn ordered<In, Out>(
     workers: usize,
     mut next: impl FnMut(&mut Vec<u8>) -> Result<Option<In>>,
@@ -21,20 +21,42 @@ where
     In: Send,
     Out: Send,
 {
+    ordered_with_buf(
+        workers,
+        |buf: &mut Vec<u8>| next(buf),
+        |input, scratch, buf| work(input, scratch, buf),
+        |output, buf| emit(output, buf),
+    )
+}
+
+/// Generalization of [`ordered`] recycling an arbitrary caller-selected per-slot
+/// buffer `Buf` (such as `(Vec<u8>, Vec<BookEvent>)`) across producer, workers,
+/// and ordered consumer without per-part heap reallocations.
+pub(crate) fn ordered_with_buf<Buf, In, Out>(
+    workers: usize,
+    mut next: impl FnMut(&mut Buf) -> Result<Option<In>>,
+    work: impl Fn(In, &mut Scratch, &mut Buf) -> Result<Out> + Sync,
+    mut emit: impl FnMut(Out, &mut Buf) -> Result<()>,
+) -> Result<()>
+where
+    Buf: Default + Send,
+    In: Send,
+    Out: Send,
+{
     if workers == 1 {
         let mut scratch = Scratch::default();
-        let mut bytes = Vec::new();
-        while let Some(input) = next(&mut bytes)? {
-            let output = work(input, &mut scratch, &mut bytes)?;
-            emit(output, &bytes)?;
+        let mut buf = Buf::default();
+        while let Some(input) = next(&mut buf)? {
+            let output = work(input, &mut scratch, &mut buf)?;
+            emit(output, &mut buf)?;
         }
         return Ok(());
     }
 
     let work = &work;
     thread::scope(|scope| -> Result<()> {
-        let (work_tx, work_rx) = bounded::<(usize, In, Vec<u8>)>(workers);
-        let (done_tx, done_rx) = bounded::<(usize, Result<(Out, Vec<u8>)>)>(workers);
+        let (work_tx, work_rx) = bounded::<(usize, In, Buf)>(workers);
+        let (done_tx, done_rx) = bounded::<(usize, Result<(Out, Buf)>)>(workers);
         let mut work_tx = Some(work_tx);
 
         for _ in 0..workers {
@@ -42,8 +64,8 @@ where
             let tx = done_tx.clone();
             scope.spawn(move || {
                 let mut scratch = Scratch::default();
-                while let Ok((seq, input, mut bytes)) = rx.recv() {
-                    let result = work(input, &mut scratch, &mut bytes).map(|out| (out, bytes));
+                while let Ok((seq, input, mut buf)) = rx.recv() {
+                    let result = work(input, &mut scratch, &mut buf).map(|out| (out, buf));
                     let ok = result.is_ok();
                     if tx.send((seq, result)).is_err() || !ok {
                         break;
@@ -54,8 +76,8 @@ where
         drop(work_rx);
         drop(done_tx);
 
-        let mut free_bufs: Vec<Vec<u8>> = (0..workers).map(|_| Vec::new()).collect();
-        let mut pending: BTreeMap<usize, (Out, Vec<u8>)> = BTreeMap::new();
+        let mut free_bufs: Vec<Buf> = (0..workers).map(|_| Buf::default()).collect();
+        let mut pending: BTreeMap<usize, (Out, Buf)> = BTreeMap::new();
         let mut next_seq = 0usize;
         let mut emit_seq = 0usize;
         let mut in_flight = 0usize;
@@ -105,8 +127,8 @@ where
             };
             pending.insert(seq, item);
 
-            while let Some((output, buf)) = pending.remove(&emit_seq) {
-                if let Err(err) = emit(output, &buf) {
+            while let Some((output, mut buf)) = pending.remove(&emit_seq) {
+                if let Err(err) = emit(output, &mut buf) {
                     drop(work_tx);
                     drop(done_rx);
                     return Err(err);

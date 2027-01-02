@@ -11,6 +11,8 @@ use crate::{
     error::{Error, Result},
     model::{ARG_TAG_STRIDE, Ctx, Stream, arg_context_base, index_command},
 };
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+use fearless_simd::{Level as SimdLevel, dispatch};
 
 #[inline]
 fn zig(d: i64) -> u64 {
@@ -1231,7 +1233,7 @@ pub(crate) fn transfer<C: Stream, S: RowSink>(
     }
     if dense {
         let mut levels = DenseLevels(&mut state.dense);
-        transfer_with(
+        dispatch_transfer(
             io,
             &mut state.grids,
             &mut state.history,
@@ -1250,7 +1252,7 @@ pub(crate) fn transfer<C: Stream, S: RowSink>(
             touched: &mut state.touched,
             pool: &mut state.pool,
         };
-        transfer_with(
+        dispatch_transfer(
             io,
             &mut state.grids,
             &mut state.history,
@@ -1266,11 +1268,16 @@ pub(crate) fn transfer<C: Stream, S: RowSink>(
     }
 }
 
+/// On `x86`/`x86_64`, dispatches the hot predictor loop through `fearless_simd` so
+/// portable builds (`-C target-cpu=x86-64`) execute `count_ones`, `trailing_zeros`,
+/// `leading_zeros`, and inner loops with hardware `popcnt`/`bmi1`/`bmi2`/`lzcnt`/`avx2`
+/// without leaving `#![forbid(unsafe_code)]`. On targets whose baseline already
+/// provides these instructions (such as `aarch64`), invokes `transfer_with` directly.
 #[expect(
     clippy::too_many_arguments,
-    reason = "hot inner loop avoids bundling disjoint mutable borrows into a wrapper struct"
+    reason = "forwards disjoint mutable borrows into the hot inner loop"
 )]
-fn transfer_with<C: Stream, L: LevelAccess, S: RowSink>(
+fn dispatch_transfer<C: Stream, L: LevelAccess, R: RowSink>(
     io: &mut C,
     grids: &mut [Grid; 2],
     history: &mut [History; 2],
@@ -1281,7 +1288,44 @@ fn transfer_with<C: Stream, L: LevelAccess, S: RowSink>(
     in_qs: &[u64],
     span: usize,
     dict: &Dictionary,
-    sink: &mut S,
+    sink: &mut R,
+) -> Result<()> {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        let simd_level = SimdLevel::new();
+        dispatch!(simd_level, _ => transfer_with(
+            io, grids, history, levels, lots, frames, in_ps, in_qs, span, dict, sink,
+        ))
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        transfer_with(
+            io, grids, history, levels, lots, frames, in_ps, in_qs, span, dict, sink,
+        )
+    }
+}
+
+#[cfg_attr(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    allow(clippy::inline_always),
+    inline(always)
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hot inner loop avoids bundling disjoint mutable borrows into a wrapper struct"
+)]
+fn transfer_with<C: Stream, L: LevelAccess, R: RowSink>(
+    io: &mut C,
+    grids: &mut [Grid; 2],
+    history: &mut [History; 2],
+    levels: &mut L,
+    lots: &mut Lots,
+    frames: &[Frame],
+    in_ps: &[u32],
+    in_qs: &[u64],
+    span: usize,
+    dict: &Dictionary,
+    sink: &mut R,
 ) -> Result<()> {
     let mut pos = 0usize;
     for frame in frames {
@@ -1579,7 +1623,7 @@ fn transfer_with<C: Stream, L: LevelAccess, S: RowSink>(
                 hist.gap = gap;
                 hist.tag = tag as u32;
                 if !C::WRITE {
-                    let (best_bid_idx, best_ask_idx) = if S::TRACK_BBO {
+                    let (best_bid_idx, best_ask_idx) = if R::TRACK_BBO {
                         let bid = (grids[0].min < span).then(|| span - 1 - grids[0].min);
                         let ask = (grids[1].min < span).then_some(grids[1].min);
                         (bid, ask)

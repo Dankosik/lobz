@@ -297,7 +297,6 @@ fn scale_and_validate_simd<S: Simd>(simd: S, items: &[f64], factor: f64, out: &m
     let n = S::f64s::LEN;
     let mut in_chunks = items.chunks_exact(n);
     let mut out_chunks = out.chunks_exact_mut(n);
-    let mut tmp = [0.0f64; 8];
     for (ic, oc) in (&mut in_chunks).zip(&mut out_chunks) {
         let x = S::f64s::from_slice(simd, ic);
         let scaled = x * vf;
@@ -309,10 +308,7 @@ fn scale_and_validate_simd<S: Simd>(simd: S, items: &[f64], factor: f64, out: &m
         if ok.to_bitmask() != all_mask {
             return false;
         }
-        rounded.store_slice(&mut tmp[..n]);
-        for (dst, &val) in oc.iter_mut().zip(&tmp[..n]) {
-            *dst = val as u64;
-        }
+        rounded.to_int::<S::u64s>().store_slice(oc);
     }
     for (dst, &x) in out_chunks
         .into_remainder()
@@ -384,12 +380,8 @@ fn decode_qtys_simd<S: Simd>(simd: S, qtys: &[u64], qf: f64, out: &mut [f64]) {
     let n = S::f64s::LEN;
     let mut in_chunks = qtys.chunks_exact(n);
     let mut out_chunks = out.chunks_exact_mut(n);
-    let mut tmp = [0.0f64; 8];
     for (ic, oc) in (&mut in_chunks).zip(&mut out_chunks) {
-        for (dst, &q) in tmp[..n].iter_mut().zip(ic) {
-            *dst = q as f64;
-        }
-        (S::f64s::from_slice(simd, &tmp[..n]) / vqf).store_slice(oc);
+        (S::u64s::from_slice(simd, ic).to_float::<S::f64s>() / vqf).store_slice(oc);
     }
     for (dst, &q) in out_chunks
         .into_remainder()

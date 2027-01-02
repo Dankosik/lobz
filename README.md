@@ -17,10 +17,10 @@
 > seekable `LOBZ` container stays at **v1** in both modes. See
 > [SPEC.md](https://github.com/Dankosik/lobz/blob/main/SPEC.md).
 
-- **~3.3× smaller than Parquet + Zstd-12** and **~1.6× smaller than Pcodec** (and **13.0% smaller than Aura 1.1.0**) on real multi-million-row exchange L2 feeds (pre-merge v1 `Optimal` baseline; history-aware v2 compresses further) — bit-exact down to IEEE-754 `f64` bit patterns, exact signed integer ticks (`TicksBookSlice`), Arrow `Int64`/`UInt64`/`Decimal128` (`0..=18` decimals), and `Utf8View`/`LargeUtf8` columns.
+- **~3.4× smaller than Parquet + Zstd-12**, **~1.67× smaller than Pcodec**, and **15.1% smaller than Aura 1.1.0** on real multi-million-row exchange L2 feeds (**29.07 MB** / **1.84 B/row** on 15.8M rows, 835.7 MB Arrow IPC) — bit-exact down to IEEE-754 `f64` bit patterns, exact signed integer ticks (`TicksBookSlice`), Arrow `Int64`/`UInt64`/`Decimal128` (`0..=18` decimals), and `Utf8View`/`LargeUtf8` columns.
 - **Universal L2 coverage:** automatically detects periodic Top-N snapshots (`BODY_FLAG_SNAPSHOT_DIFF`, up to **522×** on synthetic Top-20 and **2.1×–4.0× smaller than Parquet** on real exchange snapshots), handles **negative calendar-spread prices and wide outlier spans `> 2^20` ticks** via automatic sorted price tables (`BODY_FLAG_PRICE_TABLE`), preserves **arbitrary typed & nullable side columns** (`PART_FLAG_SIDE_COLUMNS` — CME `orders`, `flags`, `Decimal128`, `Float32/64`, strings, binary) and nullable optional core columns (`cts`/`u`/`seq`/`is_snapshot`), and packs multi-symbol / multi-exchange tables into seekable `LOBP`/`LOBZ` archives.
 - **O(1) mid-file resting book & BBO seeking (`--seed`):** embeds compact per-part resting L2 book seeds (`BODY_FLAG_BOOK_SEED` / `CONTAINER_FLAG_SEEDED`) at only **+0.11% (+33 KB across 15.8M rows)** overhead for instant mid-stream `seed` and exact live `bbo` replay (`5.0 ms` in-memory 1% BBO seek via `lobz_py`).
-- **Fast parallel packing, low RSS & crash-safe recovery:** packs 15.8M rows in **1.38 s** (`1.08 s` `--fast`, **0.85 s** zero-copy `lobz_py` at 4t) with **187 / 114 MiB** 1t CLI peak RSS, supports O(1) `LOBX` time & symbol slicing and metadata-only `decode_meta` / `lobz meta` scans, and recovers intact prefixes of truncated or partially corrupted `.lobz` files via `salvage`.
+- **Fast parallel packing, low RSS & crash-safe recovery:** packs 15.8M rows in **0.55 s** (`0.45 s` `--fast`, **0.49 s** zero-copy `lobz_py` at 4t) and unpacks in **0.34 s** (`0.26 s` / **60.1M rows/s** via `lobz_py` at 4t) with **174 / 97 MiB** 1t CLI peak RSS, supports O(1) `LOBX` time & symbol slicing and metadata-only `decode_meta` / `lobz meta` scans, and recovers intact prefixes of truncated or partially corrupted `.lobz` files via `salvage`.
 - **Zero `unsafe` code (`#![forbid(unsafe_code)]`)** in the Rust crate (PyCapsule C-FFI is isolated to [`python/`](https://github.com/Dankosik/lobz/blob/main/python/README.md)), minimal permissive core dependencies (`pco`, `crc32fast`, `fearless_simd`, `strength_reduce` with `--no-default-features`), and dual-licensed under `MIT OR Apache-2.0`.
 
 ---
@@ -56,9 +56,7 @@ Or build from source (requires Rust `1.101+` and `maturin`): `maturin develop --
 
 ## Benchmarks
 
-> **Measurement baseline:** The tables below and [`bench/RESULTS.md`](https://github.com/Dankosik/lobz/blob/main/bench/RESULTS.md) were measured on pre-merge commit `190e3ed` (v1 `Optimal` baseline, before merging upstream `81cc29d`'s history-aware v2 compression for `Optimal`).
-
-Measured on **Apple M5 Pro** (`macOS-26.6-arm64`, 15 logical cores, 48 GiB RAM, Rust `1.101.0`, Python `3.15.3`, PyArrow `27.0.0`, Polars `2.2.0`, DuckDB `2.0.1`, Aura `1.1.0`) using [`bench/run_bench.py`](https://github.com/Dankosik/lobz/blob/main/bench/README.md). Every codec passed strict pre-timing bit-exact roundtrip verification (schema, row order, exact IEEE-754 `f64` bit patterns, null bitmaps, 1% time slices, and reference BBO checks).
+Measured on **Apple M5 Pro** (`macOS-26.6-arm64`, 15 logical cores, 48 GiB RAM, Rust `1.101.0`, Python `3.15.3`, PyArrow `27.0.0`, Polars `2.2.0`, DuckDB `2.0.1`, Aura `1.1.0`) using [`bench/run_bench.py`](https://github.com/Dankosik/lobz/blob/main/bench/README.md). All `lobz 1.0.0` real-dataset rows below reflect the merged history-aware v2 `Optimal` / v1 `Fast` build (`15c722e`); every codec passed strict pre-timing bit-exact roundtrip verification (schema, row order, exact IEEE-754 `f64` bit patterns, null bitmaps, 1% time slices, and reference BBO checks).
 
 Full per-dataset tables, all 7 synthetic stress scenarios, RSS breakdowns, and caveats are published in **[`bench/RESULTS.md`](https://github.com/Dankosik/lobz/blob/main/bench/RESULTS.md)**; exact download scripts and SHA-256 checksums live in **[`bench/README.md`](https://github.com/Dankosik/lobz/blob/main/bench/README.md)**.
 
@@ -79,16 +77,16 @@ Aggregated across three public single-instrument feeds (`524,288` rows/part, sum
 | Pcodec raw `f64` *(prior ref., 1t)*¹ | 51.26 MB | 3.25 | 16.30× | 1.96 s / — | 0.50 s / — | — | 788 / 65 MiB |
 | Pcodec scaled `i64` *(prior ref., 1t)*¹ | 48.48 MB | 3.07 | 17.24× | 1.81 s / — | **0.43 s** / — | — | 783 / 64 MiB |
 | Aura 1.1.0 | 34.23 MB | 2.17 | 24.41× | 3.54 s / 4.31 s | 1.01 s / 0.60 s | **0.04 s / 0.03 s** | 1,065 / 522 MiB |
-| **lobz (`524k`)** | **29.78 MB** | **1.89** | **28.06×** | 4.22 s / 1.38 s | 1.97 s / 0.77 s | 0.20 s / 0.24 s | **187 / 114 MiB** |
-| **lobz (`524k --fast`)** | 30.07 MB | 1.90 | 27.79× | 2.71 s / 1.08 s | 1.73 s / 0.65 s | 0.21 s / 0.21 s | **185 / 113 MiB** |
-| **lobz (`524k --seed`)** | **29.82 MB** | **1.89** | **28.03×** | 3.65 s / 1.28 s | 1.35 s / **0.52 s** | 0.16 s / 0.17 s | **185 / 112 MiB** |
-| **lobz (`--single`, 1t)** | **29.31 MB** | **1.86** | **28.51×** | 3.53 s / — | 1.74 s / — | 1.41 s / — | 911 / 624 MiB |
-| **lobz (`lobz_py` PyCapsule)**² | **29.78 MB** | **1.89** | **28.06×** | **2.50 s / 0.85 s** | 1.22 s / 0.53 s | 0.12 s / 0.12 s | 536 / 454 MiB |
+| **lobz (`524k`, v2)** | **29.07 MB** | **1.84** | **28.74×** | 1.66 s / 0.55 s | 1.10 s / 0.34 s | 0.11 s / 0.11 s | **174 / 97 MiB** |
+| **lobz (`524k --fast`, v1)** | 30.07 MB | 1.90 | 27.79× | **1.27 s / 0.45 s** | 0.92 s / 0.33 s | 0.11 s / 0.11 s | **170 / 97 MiB** |
+| **lobz (`524k --seed`, v2)** | **29.11 MB** | **1.84** | **28.71×** | 2.31 s / 0.91 s | 0.99 s / 0.44 s | 0.12 s / 0.12 s | 183 / 100 MiB |
+| **lobz (`--single`, 1t, v2)** | **28.78 MB** | **1.82** | **29.04×** | 2.51 s / — | 1.30 s / — | 1.15 s / — | 921 / 567 MiB |
+| **lobz (`lobz_py` PyCapsule, v2)**² | **29.07 MB** | **1.84** | **28.74×** | 1.71 s / 0.49 s | 0.92 s / **0.26 s** | 0.10 s / 0.10 s | 540 / 448 MiB |
 
-*¹ `Parquet + Zstd-19` and `Pcodec` rows are reference measurements from the prior identical-dataset benchmark on the same Apple M5 Pro (`e10c782`, exact same three Arrow IPC inputs); `pcodec` was not installed in the `3.15.3` venv used for the `1.0.0` run. All `lobz 1.0.0`, `Aura 1.1.0`, and `Parquet + Zstd-3/12` rows were measured freshly via `bench/run_bench.py --inputs`; exact 3-decimal totals (`29.783`, `29.816` [+33 KB / +0.11%], `29.314`, `34.232`, `101.048`, `99.006 MB`) and per-feed breakdowns are in [`bench/RESULTS.md`](https://github.com/Dankosik/lobz/blob/main/bench/RESULTS.md).*
+*¹ `Parquet + Zstd-19` and `Pcodec` rows are reference measurements from the prior identical-dataset benchmark on the same Apple M5 Pro (`e10c782`, exact same three Arrow IPC inputs); `pcodec` was not installed in the `3.15.3` venv used for the `1.0.0` run. All `lobz 1.0.0` (`15c722e` v2 `Optimal` / v1 `Fast`), `Aura 1.1.0`, and `Parquet + Zstd-3/12` rows were measured via `bench/run_bench.py --inputs`; exact 3-decimal totals (`29.074`, `29.107` [+33 KB / +0.11%], `28.779`, `34.232`, `101.048`, `99.006 MB`) and per-feed breakdowns are in [`bench/RESULTS.md`](https://github.com/Dankosik/lobz/blob/main/bench/RESULTS.md).*
 *² `lobz_py` measures zero-copy in-memory Arrow PyCapsule `Table <-> .lobz` without intermediate IPC file serialization; all other rows time full file-to-file `Arrow IPC <-> archive` roundtrips.*
 
-**Why `lobz` beats scaled Pcodec by ~39%:** even after scaling floats to integer ticks/lots, column-wise Pcodec spends **35.83 MB (74% of its entire file)** on `price` and `qty` alone because it does not track active book levels or level histories. `lobz` stores the entire 6–8-column table in **29.31–29.78 MB** (or **29.82 MB** with per-part resting book seeds).
+**Why `lobz` beats scaled Pcodec by ~40%:** even after scaling floats to integer ticks/lots, column-wise Pcodec spends **35.83 MB (74% of its entire file)** on `price` and `qty` alone because it does not track active book levels or level histories. `lobz` stores the entire 6–8-column table in **28.78–29.07 MB** (or **29.11 MB** with per-part resting book seeds).
 
 ### 2. Extra side columns (`book_main`, 1.65M rows) & 7-scenario stress suite
 
@@ -96,7 +94,7 @@ Measured with `lobz 1.0.0`, `Aura 1.1.0`, and `Parquet + Zstd-3/12` via `bench/r
 
 | Workload | Rows (Cols) | Raw IPC | `lobz` (Ratio) | `lobz_seed` (Ratio) | `Aura 1.1.0` (Ratio) | `Parquet Zstd-12` | Key takeaway |
 |---|---:|---:|---:|---:|---:|---:|---|
-| **`book_main`** *(real, incl. `orders: Int64`)* | 1.65M (7) | 77.56 MB | 4.956 MB (15.65×) | 4.958 MB (15.64×) | **4.657 MB (16.66×)** | 10.601 MB (7.32×) | `lobz_py` 4t: pack **0.077 s** (`21.44 M/s`), unpack **0.035 s** (`46.53 M/s`) vs Aura `0.509 s` / `0.160 s` |
+| **`book_main`** *(real, incl. `orders: Int64`)* | 1.65M (7) | 77.56 MB | 4.966 MB (15.62×) | 4.968 MB (15.61×) | **4.657 MB (16.66×)** | 10.601 MB (7.32×) | `lobz_py` 4t: pack **0.067 s** (`24.61 M/s`), unpack **0.036 s** (`46.17 M/s`) vs Aura `0.509 s` / `0.160 s` |
 | `deep_deltas` | 250k (8) | 13.78 MB | 0.451 MB (30.59×) | 0.451 MB (30.59×) | **0.398 MB (34.66×)** | 1.760 MB (7.83×) | Aura smaller; `lobz_py` packs 5.6–7.0× faster |
 | `topn_snapshots` | 250k (7) | 11.78 MB | **0.023 MB (522.19×)** | **0.023 MB (522.19×)** | 0.031 MB (383.91×) | 0.110 MB (106.88×) | Auto Snapshot-Diff: `lobz` **1.35× smaller than Aura**, **4.78× smaller than Parquet** |
 | `multi_symbol_50` | 250k (7) | 13.89 MB | **0.176 MB (78.75×)** | **0.176 MB (78.75×)** | 0.219 MB (63.43×) | 0.660 MB (21.05×) | `lobz` **1.24× smaller**; symbol seek `lobz_py` **5.3 ms** (1t) vs Aura `7.3 ms` (1t) / `134.6 ms` (4t) |

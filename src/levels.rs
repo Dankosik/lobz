@@ -1,10 +1,11 @@
 //! Stateful L2 order-book predictor for price indices and integer quantities.
 //!
-//! Ordered prices are encoded as active-level ranks on the current side of the
-//! book or signed offsets from the best price, outer edge, or preceding update.
-//! Each price level remembers its last two quantities, 12 recent signed
-//! quantity deltas (order lifetimes), and shares a 4,096-entry recent-lot ring
-//! plus a frequency-ordered group vocabulary.
+//! Ordered prices are encoded as active-level ranks, inactive-level ranks
+//! (`select_inactive`), or signed offsets from the best price, outer edge, or
+//! preceding update. Each price level remembers its last two quantities, 12
+//! recent signed quantity deltas (order lifetimes), and shares a 4,096-entry
+//! recent-lot ring plus a frequency-ordered, equal-code-length bucket-sorted
+//! group vocabulary.
 
 use crate::{
     codec::{Frame, table},

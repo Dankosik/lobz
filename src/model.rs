@@ -1,11 +1,13 @@
-//! Contextual 3-stream 12-bit alias-table rANS model and split literal-bit
-//! stream for lobz.
+//! Contextual 3-stream 12-bit sparse alias-table rANS model with deterministic
+//! MDL context clustering and split literal-bit stream for lobz.
 //!
 //! Each symbol belongs to one of 17,376 sparse contexts spanning price, command,
-//! and argument families, coded into three independent rANS streams so
+//! and argument families, partitioned per family into shared clusters plus
+//! zero-bit constant contexts and coded into three independent rANS streams so
 //! renormalization of one family runs off the critical path of the others.
-//! Small values (`< 32`) map directly to single symbols; larger values split
-//! into a coarse log-bucket symbol (preserving protected low flag bits) plus
+//! Small values (`< 64` for price codes, `< 32` for quantity arguments) map
+//! directly to single symbols; larger values split into a coarse log-bucket
+//! symbol (preserving protected low flag bits and leading mantissa bits) plus
 //! exact raw mid-bits written to a separate packed bit tape.
 
 use crate::{

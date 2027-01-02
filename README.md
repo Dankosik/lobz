@@ -4,10 +4,10 @@
 
 `lobz` models the live state of an order book — active price levels, best-price anchors, per-level quantity history, short-lived order cancellations, and recent lot sizes — then entropy-codes the residuals with a self-contained, deterministic 12-bit rANS coder and Pcodec metadata lanes.
 
-- **~3.3× smaller than Parquet + Zstd-12** and **~1.6× smaller than Pcodec** on real multi-million-row exchange L2 feeds — bit-exact down to IEEE-754 `f64` bit patterns.
-- **Fast multi-threaded I/O and low memory:** **~0.74 s** (`Optimal`) or **~0.56 s** (`--fast`, 28.2M rows/s) to pack and **~0.49–0.56 s** to unpack 15.8M rows (836 MB Arrow IPC → 31.2 MB) on 4 threads; low streaming RAM (~107–215 MiB peak RSS at 1t).
-- **O(1) inspection, indexed time slices & metadata-only scans:** `LOBZ` containers append a `LOBX` per-part `[min_ts, max_ts]` footer index (~1 KiB for 32 parts) for **~0.14–0.15 s** 1% time-window reads, while `decode_meta` / `lobz meta` skips rANS decoding completely (**12–22× faster**).
-- **Streaming replay & zero-copy Python interop:** `decode_events` replays integer ticks directly with zero output-column allocation (`decode_events_with_bbo` adds live BBO); separate [`python/`](python/README.md) bindings expose the Arrow PyCapsule Interface for direct **Polars (53.8M rows/s), PyArrow, and DuckDB** reads/writes without intermediate IPC files.
+- **~3.4× smaller than Parquet + Zstd-12** and **~1.6× smaller than Pcodec** on real multi-million-row exchange L2 feeds — bit-exact down to IEEE-754 `f64` bit patterns.
+- **Fast multi-threaded I/O and low memory:** **~0.65 s** (`Optimal`) or **~0.55 s** (`--fast`, 29.0M rows/s) to pack and **~0.41–0.42 s** to unpack 15.8M rows (836 MB Arrow IPC → 29.8 MB) on 4 threads; low streaming RAM (~105–168 MiB peak RSS at 1t).
+- **O(1) inspection, indexed time slices & metadata-only scans:** `LOBZ` containers append a `LOBX` per-part `[min_ts, max_ts]` footer index (~1 KiB for 32 parts) for **~0.12 s** 1% time-window reads, while `decode_meta` / `lobz meta` skips rANS decoding completely (**8–21× faster**).
+- **Streaming replay & zero-copy Python interop:** `decode_events` replays integer ticks directly with zero output-column allocation (`decode_events_with_bbo` adds live BBO); separate [`python/`](python/README.md) bindings expose the Arrow PyCapsule Interface for direct **Polars (44.2M rows/s), PyArrow, and DuckDB** reads/writes without intermediate IPC files.
 - **Zero `unsafe` code (`#![forbid(unsafe_code)]`)** in the Rust crate (PyCapsule C-FFI is isolated to [`python/`](python/README.md)), and minimal permissive dependencies: the core slice API (`--no-default-features`) depends only on `pco`, `crc32fast`, `fearless_simd`, and `strength_reduce`.
 - **Dual-licensed** under `MIT OR Apache-2.0`.
 
@@ -38,23 +38,23 @@ Every codec below passed exact lossless roundtrip verification (schema, row orde
 | Pcodec raw `f64` (524k, 1t) | 51.26 MB | 3.25 | 1.96 s | 0.50 s | — | 788 / 65 MiB |
 | Pcodec scaled `i64` (524k, 1t) | 48.48 MB | 3.07 | 1.81 s | **0.43 s** | — | 783 / 64 MiB |
 | Aura 1.1.0 *(ref., 4t)*¹ | 34.23 MB | 2.17 | 2.79 s | 0.95 s | 0.52 s | 524 / 586 MiB |
-| **lobz (`524k`, 1t)** | **31.20 MB** | **1.98** | 2.32 s | 1.44 s | **0.15 s** | **215 / 107 MiB** |
-| **lobz (`524k --fast`, 1t)** | 31.52 MB | 2.00 | 1.77 s | 1.47 s | — | 218 / 107 MiB |
-| **lobz (`524k`, 4t)** | **31.20 MB** | **1.98** | 0.74 s | 0.56 s | **0.14 s** | 414 / 248 MiB |
-| **lobz (`524k --fast`, 4t)** | 31.52 MB | 2.00 | **0.56 s** | **0.49 s** | — | 396 / 258 MiB |
-| **lobz (`--single`, 1t)** | **29.96 MB** | **1.90** | 2.28 s | 1.54 s | — | 962 / 590 MiB |
+| **lobz (`524k`, 1t)** | **29.78 MB** | **1.89** | 2.00 s | 1.25 s | **0.12 s** | **168 / 105 MiB** |
+| **lobz (`524k --fast`, 1t)** | 30.07 MB | 1.90 | 1.48 s | 1.11 s | — | 171 / 108 MiB |
+| **lobz (`524k`, 4t)** | **29.78 MB** | **1.89** | 0.65 s | 0.42 s | **0.12 s** | 357 / 251 MiB |
+| **lobz (`524k --fast`, 4t)** | 30.07 MB | 1.90 | **0.55 s** | **0.41 s** | — | 351 / 248 MiB |
+| **lobz (`--single`, 1t)** | **29.32 MB** | **1.86** | 2.12 s | 1.45 s | — | 883 / 579 MiB |
 
-*¹Aura 1.1.0 sizes and file-to-file 4-thread timings measured on the same machine and identical three tables. All `lobz` rows (`524k`, `--fast`, `--single`, 1% time-slice, and `wait4` peak RSS) are sums of 5-trial per-table medians on `a85263d` with exact `f64::to_bits()` roundtrip verification.*
+*¹Aura 1.1.0 sizes and file-to-file 4-thread timings measured on the same machine and identical three tables. All `lobz` rows (`524k`, `--fast`, `--single`, 1% time-slice, and `wait4` peak RSS) are sums of 5-trial per-table medians on `e10c782` with exact `f64::to_bits()` roundtrip verification.*
 
 #### Specialized workflows (metadata skip, streaming replay, Python zero-copy, wide grids)
 
-- **`--fast` (`EncodeMode::Fast`, wire-compatible v1):** `31.52 MB` (`1.996 B/row`, **+1.03%** vs `31.20 MB` default), packing **1.31× faster** at 1t (`2.32 s → 1.77 s`, `8.93M rows/s`) and **1.32× faster** at 4t (`0.74 s → 0.56 s`, `28.2M rows/s`).
-- **Metadata-only decode (`decode_meta` / `lobz meta`, skips vocabulary & rANS):** CLI on 15.8M rows (`3,105,005` frames) runs in **`0.094 s`** vs `1.437 s` unpack (**15.4×** at 1t) and **`0.045 s`** vs `0.558 s` (**12.4×** at 4t); in-process `LOBZ` on 5.85M `LTCUSDT` runs **21.8×** faster at 1t (`14.1 ms` vs `305.8 ms`) and **18.5×** at 4t (`5.1 ms` vs `94.6 ms`, `61.9M rows/s` full decode); core `LOBC` runs **22.1×** faster (`1.13 ms` vs `24.94 ms` on a real 524k slice).
-- **Streaming integer-tick replay (`decode_events`):** zero output-column allocation and no per-row `f64` division — **`21.82M rows/s`** (`24.03 ms` vs `decode_book` `24.94 ms` / `21.02M rows/s`, **1.04×**; **`22.11M rows/s`** with live `BookBbo`) on a real 524k `LOBC` slice, **`19.9M rows/s`** median (`17.8M–20.5M rows/s`) on 500k synthetic rows, and **`21.13M rows/s`** (**1.06×** at 1t) on the full 5.85M-row container.
-- **Python Arrow C Data Interface (`python/`, Polars 2.2 on 5.85M `LTCUSDT`):** `pl.DataFrame(lobz.scan(..., workers=4))` loads all 5.85M rows in **`0.109 s`** (`53.8M rows/s`, **1.91×** faster than CLI `unpack` + `pl.read_ipc` `0.208 s`; `0.338 s` vs `0.407 s` at 1t, **1.20×**); 1% time-range slices (`40,365` rows) run in **`28.9 ms`** (`1.60×`, 1t) / **`32.5 ms`** (`1.34×`, 4t); `lobz.pack` writes 5.85M rows from Polars in `0.198 s` (`29.6M rows/s`, optimal) / **`0.159 s`** (`36.9M rows/s`, `fast=True`, 4t).
-- **Wide sparse price grids (`span = 500,000` ticks, 100k rows, 4 parts):** adaptive sparse level storage + 2-tier bitmap summary cuts pack time **−73.3%** (`165 → 23 MiB` RSS, **−86%**) and unpack time **−62.0%** (`126 → 16 MiB` RSS, **−87%**) vs dense grid scans.
+- **`--fast` (`EncodeMode::Fast`, wire-compatible v1):** `30.07 MB` (`1.903 B/row`, **+0.96%** vs `29.78 MB` default), packing **1.35× faster** at 1t (`2.00 s → 1.48 s`, `10.7M rows/s`) and **1.20× faster** at 4t (`0.65 s → 0.55 s`, `29.0M rows/s`).
+- **Metadata-only decode (`decode_meta` / `lobz meta`, skips vocabulary & rANS):** CLI on 15.8M rows (`3,105,005` frames) runs in **`0.099 s`** vs `1.245 s` unpack (**12.6×** at 1t) and **`0.050 s`** vs `0.415 s` (**8.3×** at 4t); in-process `LOBZ` on 5.85M `LTCUSDT` runs **21.2×** faster at 1t (`18.6 ms` vs `394.0 ms`) and **17.2×** at 4t (`6.2 ms` vs `107.4 ms`, `54.5M rows/s` full decode); core `LOBC` runs **21.2×** faster (`1.44 ms` vs `30.6 ms` on a real 524k slice).
+- **Streaming integer-tick replay (`decode_events`):** zero output-column allocation and no per-row `f64` division — **`17.9M rows/s`** (`29.3 ms` vs `decode_book` `30.6 ms` / `17.2M rows/s`, **1.04×**; **`18.0M rows/s`** with live `BookBbo`) on a real 524k `LOBC` slice, **`18.2M rows/s`** median (`17.4M–18.4M rows/s`) on 500k synthetic rows, and **`16.7M rows/s`** (**1.12×** at 1t) / **`53.5M rows/s`** (4t) on the full 5.85M-row container.
+- **Python Arrow C Data Interface (`python/`, Polars 2.2 on 5.85M `LTCUSDT`):** `pl.DataFrame(lobz.scan(..., workers=4))` loads all 5.85M rows in **`0.132 s`** (`44.2M rows/s`, **2.41×** faster than CLI `unpack` + `pl.read_ipc` `0.319 s`; `0.523 s` vs `0.643 s` at 1t, **1.23×**); 1% time-range slices (`40,365` rows) run in **`36.7 ms`** (`1.68×`, 1t) / **`33.8 ms`** (`1.49×`, 4t); `lobz.pack` writes 5.85M rows from Polars in `0.282 s` (`20.7M rows/s`, optimal) / **`0.213 s`** (`27.5M rows/s`, `fast=True`, 4t).
+- **Wide sparse price grids (`span = 500,000` ticks, 100k rows, 4 parts):** adaptive sparse level storage + 3-tier bitmap summary compresses to `147 KB` (`1.47 B/row`) and cuts pack time **−69%** (`165 → 24 MiB` RSS, **−85%**) and unpack time **−61%** (`126 → 15 MiB` RSS, **−88%**) vs dense grid scans.
 
-**Why `lobz` beats scaled Pcodec by ~36%:** even after scaling floats to integer ticks/lots, Pcodec spends **35.83 MB (74% of its entire file)** on `price` and `qty` alone because column-wise codecs do not track active book levels or level histories. `lobz` stores the entire 6–8-column table in **29.96–31.20 MB**.
+**Why `lobz` beats scaled Pcodec by ~39%:** even after scaling floats to integer ticks/lots, Pcodec spends **35.83 MB (74% of its entire file)** on `price` and `qty` alone because column-wise codecs do not track active book levels or level histories. `lobz` stores the entire 6–8-column table in **29.32–29.78 MB**.
 
 ### 2. Core 5-column L2 stream `[ts, side, price, size, u]` vs Bookpack (`bk1` / `f3`)
 
@@ -66,16 +66,16 @@ Because [Bookpack](https://github.com/ndidichenko/bookpack)'s specialized order-
 | Pcodec scaled `i64` (524k) | 44.20 MB | 15.68 / 12.69 / 15.83 | 1.34 s / — | 0.62 s / — |
 | Bookpack `fast` (`f3`)² | 37.95 MB | 10.68 / 10.44 / 16.83 | 27.20 s / 21.15 s | **0.32 s / 0.12 s** *(in-mem)* |
 | Bookpack `balanced` (`bk1`/auto)² | 29.68 MB | **8.36** / 9.25 / 12.07 | 123.10 s / 64.44 s | 24.81 s / 11.20 s *(in-mem)* |
-| **lobz (`524k`)** | **28.26 MB** | 9.38 / **8.57** / **10.31** | **2.27 s / 0.93 s** | 2.40 s / 1.18 s *(to IPC)* |
-| **lobz (`--single`)** | **27.00 MB** | 8.98 / **8.25** / **9.77** | 2.59 s / — | 2.85 s / — *(to IPC)* |
+| **lobz (`524k`)** | **27.62 MB** | 9.08 / **8.37** / **10.17** | **2.16 s / 0.79 s** | 1.14 s / 0.56 s *(to IPC)* |
+| **lobz (`--single`)** | **27.14 MB** | 8.95 / **8.16** / **10.02** | 2.27 s / — | 1.22 s / — *(to IPC)* |
 
-*²Bookpack `pack` reads gzipped JSONL and runs its first-reader check (`--verify-later` disables only the second reader); Bookpack read times measure in-memory `read_records(check=False)` without rebuilding JSON or writing Arrow IPC. Table 2 `lobz` rows are from the dedicated 5-column Bookpack head-to-head run prior to `a85263d`. On `LTC` (`bk1`), Bookpack is 7% smaller than `lobz --single` at ~66× slower pack / ~17× slower read; on `AVAX` (`bk1`), `lobz` is 7–11% smaller and tens of times faster; on `BTC` (no exchange `u`), Bookpack's trial fell back from `bk1` to `xz`.*
+*²Bookpack `pack` reads gzipped JSONL and runs its first-reader check (`--verify-later` disables only the second reader); Bookpack read times measure in-memory `read_records(check=False)` without rebuilding JSON or writing Arrow IPC. Table 2 `lobz` rows are sums of 5-trial per-table medians on `e10c782` over the exact 5-column `[ts, side_is_bid, price, size, u]` Arrow IPC files. On `LTC` (`bk1`), Bookpack is 7% smaller than `lobz --single` at ~54× slower pack / ~20× slower read; on `AVAX` (`bk1`), `lobz` is 10–12% smaller and tens of times faster; on `BTC` (no exchange `u`), Bookpack's trial fell back from `bk1` to `xz`.*
 
 ### Honest trade-offs
 
 - **Where `lobz` shines:** long single-instrument L2 archives (hundreds of thousands to millions of updates), archival storage cost, fast ingestion/packing (including 1-pass `--fast`), low streaming RAM, indexed timestamp slicing (`decode_range`), metadata-only scans (`decode_meta`), zero-allocation tick replay (`decode_events`), and zero-copy Polars/PyArrow/DuckDB loading.
 - **Where another format is better:**
-  - If **maximum single-threaded full-table decode throughput** matters more than storage size, **Pcodec** decodes ~3.3× faster single-threaded (`0.43 s` vs `1.44 s`, at ~1.6× the size). Multi-threaded `lobz` nearly matches it (`0.49–0.56 s` on 4 threads for 15.8M rows, or `53.8M rows/s` directly into Polars).
+  - If **maximum single-threaded full-table decode throughput** matters more than storage size, **Pcodec** decodes ~2.9× faster single-threaded (`0.43 s` vs `1.25 s`, at ~1.6× the size). Multi-threaded `lobz` matches or beats it (`0.41–0.42 s` on 4 threads for 15.8M rows, or `44.2M rows/s` directly into Polars).
   - If you are archiving **thousands of tiny multi-symbol fragments** mixed in small groups (dozens of updates per book before resetting), static per-part rANS tables and headers add overhead — adaptive byte/context coders or general columnar formats can beat `lobz` there.
   - `lobz` targets **Level-2 (aggregated price-level)** books with exact decimal prices/quantities (`0..=9` decimal places, price span `<= 2^20` ticks per part); it is not designed for L3 order-by-order feeds or arbitrary floating-point scientific data.
 
@@ -89,7 +89,7 @@ No market data files required:
 cargo run --release --no-default-features --example bench_synthetic
 ```
 
-On Apple M5 Pro this compresses 500,000 synthetic L2 rows (20.5 MB raw) down to ~0.76 MB (`1.52 bytes/row`, 27× ratio) and reports bit-exact timings for `Optimal` (~10.3M–11.3M rows/s), `Fast` (~14.5M–15.6M rows/s at +0.9% size), `decode_book` (~14.4M–18.4M rows/s, median ~17.7M rows/s), `decode_events` (~17.8M–20.5M rows/s, median ~19.9M rows/s), and `decode_meta` (~1.2 ms, ~22–31× faster than full decode).
+On Apple M5 Pro this compresses 500,000 synthetic L2 rows (20.5 MB raw) down to ~0.71 MB (`1.41 bytes/row`, 29.0× ratio) and reports bit-exact timings for `Optimal` (~9.2M–10.6M rows/s, median ~10.0M rows/s), `Fast` (~11.6M–13.9M rows/s, median ~13.3M rows/s at +0.75% size), `decode_book` (~16.0M–16.6M rows/s, median ~16.3M rows/s), `decode_events` (~17.4M–18.4M rows/s, median ~18.2M rows/s), and `decode_meta` (~1.2 ms, ~24–25× faster than full decode).
 
 ---
 
@@ -252,17 +252,18 @@ See [`python/README.md`](python/README.md) for build instructions (`maturin` or 
 Arrow RecordBatch / BookSlice
   │
   ├──► Frame grouper (ts, cts, u, seq, snap, bid_count, ask_count)
-  │       └─► Pcodec metadata lanes (GCD time units, tick+phase clock,
-  │           conditioned side counts, lag buckets, linear seq rate forecast)
+  │       └─► Adaptive Pcodec metadata lanes (GCD time units, tick+phase / PLL clocks,
+  │           Hawkes/Markov side counts, dt-bucketed lag diffs, linear & count-residual seq)
   │
   └──► Decimal-to-integer scaling + GCD tick grid (price_lo, price_step, span)
           └─► Stateful L2 predictor (per side):
-                • Active-level bitmap (rank/select + best-bid/ask & edge offsets)
+                • Active-level bitmap (active & inactive rank/select + best-bid/ask & edge offsets)
                 • Per-level state (last, older, 12-slot signed lifetime FIFO)
-                • 4,096-entry recent-lot ring + frequency-ordered vocabulary
+                • 4,096-entry recent-lot ring + equal-code-length bucket-sorted vocabulary
                 └─► 2-pass cost-minimizing encoder (or 1-pass --fast)
-                      └─► 17,376 sparse contexts → 3-stream 4-way alias-table 12-bit rANS + split literal bit tape
-                            └─► CRC32-checked LOBP parts + LOBX seekable time index
+                      └─► 17,376 contexts → MDL clustering + zero-bit constants
+                            └─► 3-stream 4-way sparse alias-table 12-bit rANS + split literal bit tape
+                                  └─► CRC32-checked LOBP parts + LOBX seekable time index
 ```
 
 For the full bit-level wire format, see [SPEC.md](SPEC.md).

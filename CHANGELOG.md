@@ -73,4 +73,27 @@ All notable changes to this project will be documented in this file.
   `is_constant_utf8`, and a lock-free `crossbeam-channel` bounded MPMC worker
   pool preserving exact emit order and bounded in-flight memory.
 - Golden binary conformance fixtures in `tests/fixtures/` updated to match the
-  Draft v1 3-stream 4-way alias-table rANS wire specification (`SPEC.md`).
+  Draft v1 wire specification (`SPEC.md`).
+
+### Compression
+- **Deterministic MDL context clustering & zero-bit constant contexts (`src/cluster.rs`, `src/model.rs`, `src/rans.rs`, `SPEC.md`):**
+  merges sparse contexts per family (`price`, `command`, `argument`) using pure-integer
+  Q16 `log2` MDL cost criteria, routes single-symbol contexts to zero-bit constant
+  mappings outside the rANS streams, quantizes cluster frequencies with deterministic
+  128-bit Padé integer KL ratios (`quantize_kl_into`), and compacts sparse alias
+  tables to `n_active.next_power_of_two()` buckets by packing `primary_sym` into the
+  unused top 8 bits of each 8-byte decoder bucket — shrinking the decode table working
+  set and cutting total 15.8M-row archive size by **4.55%** (`31.20 MB → 29.78 MB` at
+  `524k`, `29.96 MB → 29.32 MB` with `--single`) while also speeding up decoding.
+- **Wider direct price symbols, inactive-level ranks & bucket-sorted vocabulary (`src/levels.rs`, `src/model.rs`):**
+  widens direct price codes to `SMALL_PRICE = 64` with 1 leading mantissa bit,
+  replaces positive price offsets (`code % 4 == 3`) with `Grid::select_inactive`
+  ranks across all three `Grid` tiers (`Flat`, `Blocked`, and `Fenwick` binary
+  lifting), and sorts vocabulary entries ascending within equal-code-length buckets
+  (`32..40, 40..48, ...`) for tighter Pcodec dictionary storage at identical symbol
+  code lengths.
+- **Adaptive frame metadata predictors (`src/meta.rs`):**
+  adds centered grid-PLL and step-PLL timestamp modes, separate snapshot + causal
+  Hawkes / 1-sided Markov side-count modes, `dt_group`-conditioned first-differenced
+  latency mode, and `dseq - (bids + asks)` sequence residual mode selected per block
+  via two-stage probing.

@@ -4,128 +4,151 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-### Added
-- Standalone `lobz` Rust crate and CLI (Edition 2024, `#![forbid(unsafe_code)]`, dual `MIT OR Apache-2.0`).
-- Self-contained 3-stream 4-way interleaved 12-bit alias-table rANS entropy coder
-  (`src/rans.rs`) with deterministic integer frequency quantization and exact
-  sentinel EOF validation.
-- Arrow-free core L2 codec (`lobz::core::{encode_book, decode_book}`) with
-  `LOBC` v1 checksummed framing (`--no-default-features` depends only on `pco`,
-  `crc32fast`, `fearless_simd`, and `strength_reduce`).
-- Versioned `LOBP` v1 parts and `LOBZ` v1 seekable containers with an embedded
-  `LOBX` per-part time-range footer index (`min_ts..=max_ts`) for O(1) metadata
-  inspection (`Options::inspect`) and indexed time-window decoding
-  (`Options::decode_range`).
-- Flexible role-based Arrow schema support covering Bybit, Binance, Tardis, and
-  minimal 4–5 column normalized L2 schemas.
-- `lobz` CLI with `pack` (including `--fast`), `unpack` (including `--from-ts` /
-  `--to-ts` slicing), `meta` (summary or `--output` Arrow IPC frame dump without
-  rANS decoding), `info`, and `verify` subcommands.
-- Streaming zero-allocation L2 event replay (`lobz::core::{decode_events,
-  decode_events_with, decode_events_with_bbo}`, `Options::{decode_events,
-  decode_events_range}`) emitting compact integer-tick `BookEvent`s (and optional
-  block-local `BookBbo`) directly from the predictor without output column arrays
-  or per-row `f64` divisions.
-- Metadata-only fast decode (`lobz::core::decode_meta`,
-  `Options::{decode_meta, decode_meta_range}`, `lobz meta`) validating headers,
-  CRC32, grid bounds, and `Pcodec` frame metadata while skipping vocabulary and
-  `rANS` decoding.
-- Single-pass fast encoding mode (`EncodeMode::Fast`,
-  `lobz::core::encode_book_with_mode`, `Options::encode_with_mode`,
-  `lobz pack --fast`) skipping Pass-1 training and Pass-2 candidate cost search
-  while emitting 100% wire-compatible `LOBC`/`LOBP`/`LOBZ` v1 bitstreams.
-- Zero-copy Python bindings (`python/`) implementing the Arrow C Data / PyCapsule
-  Interface (`__arrow_c_schema__`, `__arrow_c_stream__`) with `lobz.scan`,
-  `lobz.pack` (including `fast=True`), `lobz.info`, and `lobz.verify` for direct
-  interoperability with Polars, PyArrow, and DuckDB (standalone PyO3 `abi3-py310`
-  crate with GIL released during Rust I/O and codec work).
-- Draft wire specification (`SPEC.md`), golden binary conformance fixtures,
-  `proptest` decoder fuzzing, `cargo-fuzz` targets, and synthetic benchmark
-  example (`examples/bench_synthetic.rs`).
+## [1.0.0] - 2027-01-02
 
-### Performance
-- **Three-stream 4-way interleaved 12-bit alias-table rANS (`src/rans.rs`, `src/model.rs`, `SPEC.md`):**
-  splits symbols into independent `price`, `command`, and `argument` streams,
-  each carrying four interleaved state lanes (`lane = i & 3`) with Fabian
-  Giesen's deterministic Vose/Walker alias slot mapping (`ryg_rans`). Every
-  decoder bucket packs into one 8-byte `u64` inside a single reusable
-  `DecodeArena` for branchless O(1) decoding and branchless 16-bit
-  renormalization; encoding runs 4-wide `encode_quad` with `ceil(2^63 / freq)`
-  reciprocal multiplication, `u64`-packed renorm writes, and a hybrid
-  `EncodeArena` (direct O(1) remap for hot contexts `>= 1,024` hits, compact
-  sorted spans for cold contexts).
-- **Adaptive 3-tier `Grid` & broadword `select64` (`src/levels.rs`):**
-  Sebastiano Vigna's safe SWAR `select_in_word` plus a 3-tier active-level
-  bitmap (`Flat` `<= 512` ticks with zero summary overhead, cache-line-resident
-  8-word `Blocked` counts for `513..=16,384` ticks, and 2-level non-empty +
-  Fenwick binary-lifting tree for wide grids up to `2^20` ticks).
-- **Pass-1 → Pass-2 in-place `price_plan` & precomputed context indexing (`src/levels.rs`, `src/model.rs`):**
-  Pass 1 (`Trainer`) packs per-row price codes and grid flags into the unused
-  `EncodeBuffers::price_symbols` slot (0 extra RAM) so Pass 2 (`Writer<true>`)
-  skips all `Grid` maintenance while overwriting `price_symbols` in place; Pass 2
-  also precomputes `index_command` and `arg_context_base` once per row.
-- **SIMD scaling/decoding & fast Arrow/metadata paths (`src/codec.rs`, `src/meta.rs`, `src/part.rs`, `src/workers.rs`):**
-  `fearless_simd` fused single-pass decimal validation/scaling and float decode,
-  direct slice `.fill()` frame expansion, short-circuit `build_frames`,
-  `strength_reduce::StrengthReducedU64` clock period division, flat single-buffer
-  `meta::grouped` with two-stage probe-then-level-8 mode selection, direct
-  `arrow-buffer` `StringArray::try_new` + 3-byte `parse_side_utf8` + periodic
-  `is_constant_utf8`, and a lock-free `crossbeam-channel` bounded MPMC worker
-  pool preserving exact emit order and bounded in-flight memory.
-- Golden binary conformance fixtures in `tests/fixtures/` updated to match the
-  Draft v1 wire specification (`SPEC.md`).
+Initial stable `1.0.0` release with a **frozen v1.0 wire format** (`LOBZ` v1,
+`LOBX`, `LOBP` v1, and `LOBC` v1 — specified in `SPEC.md`).
+
+### Added
+- **Standalone `lobz` Rust crate & CLI** (Edition 2024, `#![forbid(unsafe_code)]`,
+  dual `MIT OR Apache-2.0`) with an Arrow-free core codec
+  (`--no-default-features`, depending only on `pco`, `crc32fast`,
+  `fearless_simd`, and `strength_reduce`) and a default Apache Arrow container
+  layer (`feature = "arrow"`, `feature = "cli"`).
+- **Wide price spans & signed prices (`BODY_FLAG_PRICE_TABLE`, `1 << 2`):**
+  automatically encodes a compact sorted distinct-price table (`ptable_bytes`)
+  whenever `price_lo < 0` or `(price_hi - price_lo) / price_step >= 2^20`,
+  supporting arbitrary wide/fat-finger price spans (up to `2^20` distinct
+  levels per book per part) and signed `i64` price ticks strictly in
+  `(-10^18, +10^18)` (e.g., negative calendar spreads) with strict `-0.0`
+  rejection across `Float64`, `Int64`, `Decimal128`, and `TicksBookSlice` APIs.
+- **Per-part resting L2 book seeds & O(1) mid-file BBO replay
+  (`BODY_FLAG_BOOK_SEED` `1 << 1`, `CONTAINER_FLAG_SEEDED` `1 << 0`):**
+  - Core API: `BookSeed`, `BookSeedSlice`, `BookSeedLevel`, `MAX_SEED_LEVELS`
+    (`65_536`), `encode_book_seeded`, `encode_ticks_seeded`,
+    `decode_book_seed`, `decode_events_with_seed`, and mid-snapshot
+    continuation (`SEED_FLAG_CONTINUES_SNAPSHOT`).
+  - Container API: `Options::seed` / `Options::with_seed`, `FileInfo::seeded`,
+    `BookState` (exact `10^-18` fixed-point live order book), `PartBookSeed`,
+    `BookSeedEntry`, `Options::decode_seed_filtered`,
+    `Options::decode_events_with_bbo_filtered`, and
+    `Options::decode_events_with_book_filtered`.
+  - CLI: `lobz pack --seed`, `lobz seed`, and `lobz bbo`.
+  - Python: `lobz.pack(..., seed=True)`, `lobz.seed(...)`,
+    `lobz.bbo(...)` (`LobzBboStream`), and `lobz.info(...)["seeded"]`.
+- **Arbitrary typed & nullable side columns + nullable optional core columns
+  (`PART_FLAG_SIDE_COLUMNS`, `1 << 1`, `src/side.rs`, `src/part.rs`):**
+  - Preserves arbitrary extra Arrow columns (`Int8`, `Int16`, `Int32`, `Int64`,
+    `UInt8`, `UInt16`, `UInt32`, `UInt64`, bit-exact `Float32`/`Float64`,
+    `Boolean`, `Timestamp`, `Decimal128`, `Utf8`, `LargeUtf8`, `Utf8View`, and
+    `Binary`) with per-column validity bitmaps (`AllValid`, `AllNull`,
+    `RawBitmap`, `RleBitmap`) and adaptive `Constant` / `Raw` / `Pcodec` /
+    `Dictionary` / `Plain` / `RleBitmap` value payloads.
+  - Supports nullable optional core columns (`cts`, `u`, `seq`, `is_snapshot`)
+    via `core_null_mask` with zero wire overhead when all values are non-null.
+  - Python bindings normalize `Utf8View`/`LargeUtf8` to `Utf8` and
+    `BinaryView`/`LargeBinary` to `Binary` while preserving null validity
+    bitmaps.
+- **Crash-safe prefix recovery (`salvage`):**
+  `Options::salvage` -> `SalvageReport`, CLI `lobz salvage`, and Python
+  `lobz.salvage` scan intact leading `LOBP` parts sequentially from byte 8,
+  run full `part::verify_part` and cross-part Arrow schema checks, propagate
+  `Error::LimitExceeded` instead of silently truncating valid parts under tight
+  caller budgets, fail with zero bytes written if no valid part is recovered,
+  and emit a freshly indexed `LOBZ` v1 archive with rebuilt `LOBX` (+
+  `LOBX_EXT_SYMBOLS`) and container CRC-32 preserving `CONTAINER_FLAG_SEEDED`.
+- **Seekable `LOBZ` v1 containers & multi-symbol indexing (`PART_FLAG_MULTI_BOOK`,
+  `LOBX_EXT_SYMBOLS`):**
+  self-contained CRC32-checked `LOBP` v1 parts with a trailing `LOBX` per-part
+  `[min_ts, max_ts]` and symbol index for O(1) `Options::inspect`,
+  `Options::{decode_range, decode_filtered, decode_events_range,
+  decode_events_filtered, decode_meta_range, decode_meta_filtered}`, CLI
+  `--from-ts`/`--to-ts`/`--symbol`, and Python `lobz.scan(..., symbol=...)`.
+- **Streaming replay, metadata-only scans & single-pass `--fast` mode:**
+  zero-allocation `decode_events*`, rANS-skipping `decode_meta*` / `lobz meta`,
+  and wire-compatible single-pass `EncodeMode::Fast` (`lobz pack --fast`,
+  `lobz.pack(..., fast=True)`).
+- **Zero-copy Python bindings (`python/`):**
+  Arrow PyCapsule Interface (`__arrow_c_schema__`, `__arrow_c_stream__`) for
+  Polars, PyArrow, and DuckDB (`lobz.scan`, `lobz.bbo`, `lobz.seed`,
+  `lobz.pack`, `lobz.info`, `lobz.verify`, `lobz.salvage`) built as a
+  standalone `abi3-py310` PyO3 crate with the GIL released during Rust I/O and
+  codec work.
+- **Packaging, CI & Reproducible Benchmarks:**
+  - Root Cargo workspace (`Cargo.toml` covering `.` and `python/`) and PEP 639
+    root `pyproject.toml` (`maturin` `abi3-py310` builds).
+  - Cross-platform Rust + Python + sdist CI workflow (`.github/workflows/ci.yml`)
+    and `crates.io` + PyPI Trusted Publishing release workflow
+    (`.github/workflows/release.yml`).
+  - Reproducible multi-dataset and 7-scenario deterministic stress benchmark
+    suite (`bench/run_bench.py`, `bench/README.md`, `bench/RESULTS.md`) plus
+    standalone core benchmark (`examples/bench_synthetic.rs`).
+
+### Security & Conformance
+- **Frozen wire specification & golden conformance suite (`SPEC.md`,
+  `tests/conformance.rs`, `tests/fixtures/`):**
+  froze `LOBZ` v1 / `LOBX` / `LOBP` v1 / `LOBC` v1 wire layouts backed by 7
+  committed binary conformance fixtures (`golden_core.lobc`,
+  `golden_snapshot_diff.lobc`, `golden_wide_signed.lobc`,
+  `golden_single.lobp`, `golden_blocked.lobz`, `golden_seeded.lobz`,
+  `golden_multi_side.lobz`) and negative fail-closed mutation conformance tests
+  (bad magic, version `2`, reserved flag bits, mutually exclusive
+  `SNAPSHOT_DIFF | BOOK_SEED`, bad CRC-32, trailing bytes, non-`RANS_L` EOF
+  sentinel, and `LOBX` symbol mismatch).
+- **Cumulative pre-allocation budgets & decompression-bomb hardening (`SECURITY.md`):**
+  every `LOBP` decode, verify, event, metadata, and seed path enforces a
+  cumulative `Options::max_bytes` auxiliary budget across single-book and
+  multi-book parts, charging each book's `price_table` (`price_span * 8`) and
+  `seed_bytes` (`(bid_count + ask_count) * 16`) before allocation; `Tag 0x00`
+  constant lanes validate bounds with zero allocation before reserving buffers;
+  symbol-filtered Arrow reads charge variable-width side columns strictly for
+  matching `out_rows`; and `Decimal128` precision/scale bounds are enforced on
+  both core and side columns.
+- **Expanded fuzzing & property testing:**
+  extended `proptest` suites (`tests/core_api.rs`, `tests/container_api.rs`)
+  and `cargo-fuzz` (`libFuzzer`) targets (`fuzz/fuzz_targets/decode_core.rs`,
+  `fuzz/fuzz_targets/decode_container.rs`) to cover `decode_ticks`,
+  `decode_book_seed`, `decode_events_with_seed`, `decode_seed_filtered`,
+  `decode_events_with_bbo_filtered`, `decode_events_with_book_filtered`,
+  side-column decoding, and `salvage`.
 
 ### Compression
-- **Deterministic MDL context clustering & zero-bit constant contexts (`src/cluster.rs`, `src/model.rs`, `src/rans.rs`, `SPEC.md`):**
-  merges sparse contexts per family (`price`, `command`, `argument`) using pure-integer
-  Q16 `log2` MDL cost criteria, routes single-symbol contexts to zero-bit constant
-  mappings outside the rANS streams, quantizes cluster frequencies with deterministic
-  128-bit Padé integer KL ratios (`quantize_kl_into`), and compacts sparse alias
-  tables to `n_active.next_power_of_two()` buckets by packing `primary_sym` into the
-  unused top 8 bits of each 8-byte decoder bucket — shrinking the decode table working
-  set and cutting total 15.8M-row archive size by **4.55%** (`31.20 MB → 29.78 MB` at
-  `524k`, `29.96 MB → 29.32 MB` with `--single`) while also speeding up decoding.
+- **Deterministic MDL context clustering & zero-bit constant contexts (`src/cluster.rs`, `src/model.rs`, `src/rans.rs`):**
+  merges sparse contexts across 17,376 fixed contexts using pure-integer Q16
+  `log2` MDL criteria, routes single-symbol contexts to zero-bit constants,
+  quantizes frequencies with deterministic 128-bit Padé KL ratios, compacts
+  sparse alias tables to `n_active.next_power_of_two()` buckets, and adds
+  per-family default clusters + compact LEB128 varint sub-tables and 0-byte
+  empty rANS lanes for compact short segments.
 - **Wider direct price symbols, inactive-level ranks & bucket-sorted vocabulary (`src/levels.rs`, `src/model.rs`):**
-  widens direct price codes to `SMALL_PRICE = 64` with 1 leading mantissa bit,
-  replaces positive price offsets (`code % 4 == 3`) with `Grid::select_inactive`
-  ranks across all three `Grid` tiers (`Flat`, `Blocked`, and `Fenwick` binary
-  lifting), and sorts vocabulary entries ascending within equal-code-length buckets
-  (`32..40, 40..48, ...`) for tighter Pcodec dictionary storage at identical symbol
-  code lengths.
+  `SMALL_PRICE = 64` with 1 leading mantissa bit, `Grid::select_inactive` ranks
+  across all three `Grid` tiers (`Flat`, `Blocked`, `Fenwick`), and ascending
+  vocabulary entries within equal-code-length rank buckets.
 - **Adaptive frame metadata predictors (`src/meta.rs`):**
-  adds centered grid-PLL and step-PLL timestamp modes, separate snapshot + causal
-  Hawkes / 1-sided Markov side-count modes, `dt_group`-conditioned first-differenced
-  latency mode, and `dseq - (bids + asks)` sequence residual mode selected per block
-  via two-stage probing.
-- **Automatic lossless Top-N Snapshot-Diff (`BODY_FLAG_SNAPSHOT_DIFF`, `src/codec.rs`, `src/levels.rs`, `src/meta.rs`, `SPEC.md`):**
-  automatically detects periodic Top-N snapshot feeds (e.g. Binance `depth20@100ms`,
-  Deribit `book.20.100ms`), encodes only changed levels between consecutive frames
-  while preserving exact row order, per-frame side counts, and live `BookBbo` — cutting
-  periodic snapshot archive sizes by **2.1×–4.0×** vs Parquet + Zstd-12 (**−75.0%**
-  on Binance spot `depth20@100ms`, **−52.5%** on Deribit `book.20.100ms`).
-- **Short-block MDL defaults, compact sub-tables & 0-byte empty rANS lanes (`src/cluster.rs`, `src/model.rs`, `src/rans.rs`, `src/meta.rs`):**
-  adds per-family default rANS clusters (`default_clusters: [u16; 3]`) with true-cost
-  MDL merging and rare singleton/context absorption, switches small `dict`/`freq`/`meta`
-  sub-tables to compact LEB128 varints when shorter than Pcodec, and omits empty rANS
-  lanes (0 bytes instead of 16 bytes) — shrinking short-segment `freq` tables **3.9×**
-  and total 76-segment multi-exchange size by **−60.1%** vs Parquet + Zstd-12.
-- **18-decimal precision, exact integer ticks & Arrow string/decimal types (`src/codec.rs`, `src/part.rs`, `src/lib.rs`):**
-  expands decimal scaling to `0..=18` (`MAX_TICKS = 10^18`), adds zero-float
-  `TicksBookSlice` / `DecodedTicksBook` / `encode_ticks*` / `decode_ticks*` core APIs,
-  and supports Arrow `Int64`, `UInt64`, `Decimal128(p, s)` (`s in 0..=18`), `Utf8View`,
-  and `LargeUtf8` columns natively across Rust, CLI, and Python.
-- **Multi-symbol / multi-exchange seekable `LOBP`/`LOBZ` archives (`PART_FLAG_MULTI_BOOK`, `LOBX_EXT_SYMBOLS`, `src/part.rs`, `src/lib.rs`, `src/main.rs`, `python/`):**
-  packs multi-symbol and multi-exchange tables in one pass with independent per-book
-  price grids, decimal scales, metadata predictors, and Snapshot-Diff selection sharing
-  one dictionary and clustered rANS model in O(1) RAM while preserving exact interleaved
-  row order; appends a `LOBX` symbol footer index for O(1) part skipping via
-  `Options::{decode_filtered, decode_events_filtered, decode_meta_filtered}`, CLI
-  `--symbol`, and Python `lobz.scan(..., symbol=...)` / `lobz.info(...)["symbols"]`.
-- **Single-pass container verification & SIMD/normalization optimizations (`src/lib.rs`, `src/part.rs`, `src/levels.rs`, `src/codec.rs`, `src/workers.rs`, `python/`):**
-  streams `Options::verify` in a single pass via `part::verify_part` + `Hasher::combine`
-  across both single-book and multi-book parts (including `Decimal128` bounds and
-  `LOBX` symbol-index verification), folds per-part CRC32 in O(1) during `encode_with_mode`,
-  recycles `Vec<BookEvent>` across workers in `decode_events`, dispatches `levels::transfer`
-  and `transfer_snapshot_diff` via `fearless_simd` on x86/x86_64, uses direct SIMD
-  `f64↔u64` conversions, zero-copy sorted `filter_time_range`, and fast Polars
-  `Utf8View`/`LargeUtf8` normalization.
+  centered grid-PLL and step-PLL timestamp modes, causal Hawkes / 1-sided
+  Markov side-count modes, `dt_group`-conditioned latency diffs, and
+  `dseq - (bids + asks)` sequence residual mode.
+- **Automatic lossless Top-N Snapshot-Diff (`BODY_FLAG_SNAPSHOT_DIFF`):**
+  detects periodic Top-N snapshot feeds and encodes only changed levels between
+  consecutive frames while preserving exact row order, per-frame side counts,
+  and live `BookBbo` (**522×** on synthetic Top-20; **2.1×–4.0× smaller than
+  Parquet Zstd-12** on real exchange snapshots).
+- **18-decimal precision & exact integer ticks (`MAX_SCALE = 18`, `MAX_TICKS = 10^18`):**
+  native support for Arrow `Int64`, `UInt64`, `Decimal128(p, s)` (`0..=18`),
+  `Utf8View`, `LargeUtf8`, and zero-float `TicksBookSlice` / `DecodedTicksBook`.
+
+### Performance
+- **Three-stream 4-way interleaved 12-bit sparse alias-table rANS (`src/rans.rs`, `src/model.rs`):**
+  independent `price`, `command`, and `argument` streams with 4 interleaved
+  lanes, 8-byte `u64` decoder buckets inside a reusable `DecodeArena`, 4-wide
+  `encode_quad` with reciprocal multiplication, and hybrid `EncodeArena`.
+- **Adaptive 3-tier `Grid` & broadword `select64` (`src/levels.rs`):**
+  safe SWAR `select_in_word` plus `Flat` / `Blocked` / `Fenwick` active-level
+  bitmaps, Pass-1 -> Pass-2 in-place `price_plan` reuse, and precomputed
+  context indexing.
+- **SIMD scaling/decoding & single-pass parallel verification (`src/codec.rs`, `src/part.rs`, `src/workers.rs`):**
+  `fearless_simd` fused decimal validation/scaling and float decode,
+  `StrengthReducedU64` clock period division, lock-free `crossbeam-channel`
+  bounded MPMC worker pool preserving exact emit order, recycled
+  `Vec<BookEvent>` buffers, and single-pass `Options::verify` via
+  `Hasher::combine`.

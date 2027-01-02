@@ -1,20 +1,19 @@
 [build-system]
-requires = ["maturin>=1.7,<2.0"]
+requires = ["maturin>=1.9,<2.0"]
 build-backend = "maturin"
 
 [project]
 name = "lobz"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Zero-copy Python Arrow C Data Interface bindings for the lobz L2 order-book codec and archive format"
-readme = "README.md"
+readme = "python/README.md"
 requires-python = ">=3.10"
-license = { text = "MIT OR Apache-2.0" }
+license = "MIT OR Apache-2.0"
+license-files = ["LICENSE-MIT", "LICENSE-APACHE"]
 keywords = ["compression", "orderbook", "lob", "market-data", "arrow", "polars"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Financial and Insurance Industry",
-    "License :: OSI Approved :: MIT License",
-    "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
@@ -29,6 +28,9 @@ classifiers = [
 [project.urls]
 Homepage = "https://github.com/Dankosik/lobz"
 Repository = "https://github.com/Dankosik/lobz"
+Documentation = "https://github.com/Dankosik/lobz/blob/main/SPEC.md"
+Changelog = "https://github.com/Dankosik/lobz/blob/main/CHANGELOG.md"
+Issues = "https://github.com/Dankosik/lobz/issues"
 
 [project.optional-dependencies]
 dev = [
@@ -39,7 +41,15 @@ dev = [
 ]
 
 [tool.maturin]
-python-source = "."
+manifest-path = "python/Cargo.toml"
+python-source = "python"
 module-name = "lobz._lobz"
 features = ["extension-module"]
-exclude = ["target/**", "tests/**"]
+exclude = [
+    "fuzz/**",
+    "bench/**",
+    "target/**",
+    "tests/**",
+    "python/tests/**",
+    ".github/**",
+]

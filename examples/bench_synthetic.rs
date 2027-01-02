@@ -195,7 +195,7 @@ fn main() -> lobz::Result<()> {
     let _hdr = decode_events(&encoded, rows, |ev| {
         ev_rows += 1;
         ev_checksum = ev_checksum
-            .wrapping_add(ev.price_ticks)
+            .wrapping_add(ev.price_ticks as u64)
             .wrapping_add(ev.qty_lots);
         Ok(())
     })?;

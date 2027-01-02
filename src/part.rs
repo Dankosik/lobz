@@ -2,21 +2,21 @@
 
 use crate::{
     codec::{
-        self, BookEvent, BookHeader, EncodeMode, Frame, MAX_SCALE, MAX_TICKS, MultiBookInput,
-        MultiNumericBuf, MultiNumericKind, NumericInput, RawInput, Scratch, decode_compact_u32,
-        encode_compact_u32, expand_frames, frames_ts_bounds, scale_book_prices_f64,
-        scale_book_prices_ticks, scale_book_qtys_f64, take,
+        self, BookEvent, BookHeader, BookSeed, EncodeMode, Frame, MAX_SCALE, MAX_SEED_LEVELS,
+        MAX_TICKS, MultiNumericBuf, MultiNumericKind, MultiPriceBuf, PriceInput, QtyInput,
+        RawInput, Scratch, build_multi_book_input, decode_compact_u32, encode_compact_u32,
+        expand_frames, frames_ts_bounds, take,
     },
     error::{Error, Result},
-    levels,
+    side::{self, CoreNullBuffers, CoreNullCols},
 };
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, Decimal128Array, Float64Array, Int64Array, LargeStringArray,
-    RecordBatch, StringArray, StringViewArray, TimestampMicrosecondArray,
+    Array, ArrayRef, BinaryArray, BooleanArray, Decimal128Array, Float64Array, Int64Array,
+    LargeStringArray, RecordBatch, StringArray, StringViewArray, TimestampMicrosecondArray,
     TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt64Array,
     builder::{BooleanBuilder, StringViewBuilder},
 };
-use arrow_buffer::{Buffer, OffsetBuffer, ScalarBuffer};
+use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_ipc::{
     MetadataVersion,
     convert::try_schema_from_ipc_buffer,
@@ -31,8 +31,29 @@ use std::{collections::HashMap, sync::Arc};
 pub const PART_MAGIC: &[u8; 4] = b"LOBP";
 /// Wire format version for `LOBP` parts.
 pub const PART_VERSION: u8 = 1;
-/// `LOBP` part flag indicating multi-book encoding (varying extra `Utf8` columns).
+/// `LOBP` part flag indicating multi-book encoding (varying book-key string columns).
 pub(crate) const PART_FLAG_MULTI_BOOK: u8 = 1 << 0;
+/// `LOBP` part flag indicating side columns and/or nullable optional core columns.
+pub(crate) const PART_FLAG_SIDE_COLUMNS: u8 = 1 << 1;
+const PART_FLAGS_KNOWN: u8 = PART_FLAG_MULTI_BOOK | PART_FLAG_SIDE_COLUMNS;
+
+const BOOK_KEY_NAMES: &[&str] = &["exchange", "symbol", "venue", "market", "instrument"];
+
+/// Per-book starting resting book seeds supplied by the container writer for one part.
+pub(crate) type PartSeedInput = HashMap<Vec<String>, BookSeed>;
+
+/// Metadata returned by [`decode_events_for_book`].
+pub(crate) struct BookPartMeta {
+    pub(crate) stats: PartStats,
+    pub(crate) schema: SchemaRef,
+    pub(crate) book_key: Option<Vec<String>>,
+}
+
+/// Streamed item emitted by [`decode_events_for_book`].
+pub(crate) enum BookPartItem {
+    Seed(Option<BookSeed>),
+    Event(BookEvent),
+}
 
 /// Metadata extracted from a `LOBP` v1 part header without decoding its payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,20 +138,39 @@ impl PartStrings<'_> {
 
 pub(crate) fn encode(
     batch: &RecordBatch,
+    seed_input: Option<&PartSeedInput>,
     mode: EncodeMode,
     scratch: &mut Scratch,
     out: &mut Vec<u8>,
 ) -> Result<PartStats> {
     out.clear();
     let rows = batch.num_rows();
-    if rows == 0 || rows > i32::MAX as usize || batch.columns().iter().any(|a| a.null_count() != 0)
-    {
+    if rows == 0 || rows > i32::MAX as usize {
         return Err(Error::invalid_input(
-            "LOBP part must have 1..=i32::MAX rows and zero nulls",
+            "LOBP part must have 1..=i32::MAX rows",
         ));
     }
     let schema = batch.schema_ref();
     let layout = Layout::parse(schema)?;
+
+    // Required core columns and all book-identity string columns must have zero nulls.
+    if batch.column(layout.ts).null_count() != 0
+        || batch.column(layout.side).null_count() != 0
+        || batch.column(layout.price).null_count() != 0
+        || batch.column(layout.qty).null_count() != 0
+        || layout
+            .strings
+            .iter()
+            .any(|&i| batch.column(i).null_count() != 0)
+    {
+        return Err(Error::invalid_input(
+            "required core and book-key columns must have zero nulls",
+        ));
+    }
+
+    let core_cols = layout.core_null_cols();
+    let core_null_mask = side::compute_core_null_mask(batch, core_cols);
+    let has_side = !layout.side_cols.is_empty() || core_null_mask != 0;
 
     let ts = integer_values(batch.column(layout.ts))?;
     let mut min_ts = i64::MAX;
@@ -150,11 +190,14 @@ pub(crate) fn encode(
         string_arrays.push(text);
     }
 
-    let part_flags = if all_constant {
+    let mut part_flags = if all_constant {
         0
     } else {
         PART_FLAG_MULTI_BOOK
     };
+    if has_side {
+        part_flags |= PART_FLAG_SIDE_COLUMNS;
+    }
 
     let options = IpcWriteOptions::try_new(8, false, MetadataVersion::V5)?;
     let ipc = IpcDataGenerator::default().schema_to_bytes_with_dictionary_tracker(
@@ -192,24 +235,60 @@ pub(crate) fn encode(
         side_flags = parse_side_str(batch.column(layout.side))?;
     }
 
-    let cts = match layout.cts {
-        Some(idx) => integer_values(batch.column(idx))?,
+    let cts_owned: Vec<i64>;
+    let cts: &[i64] = match layout.cts {
         None => ts,
+        Some(idx) => {
+            let col = batch.column(idx);
+            let raw = integer_values(col)?;
+            if col.null_count() == 0 {
+                raw
+            } else {
+                cts_owned = (0..rows)
+                    .map(|r| if col.is_valid(r) { raw[r] } else { ts[r] })
+                    .collect();
+                &cts_owned
+            }
+        }
     };
-    let u = layout
-        .u
-        .map(|i| integer_values(batch.column(i)))
-        .transpose()?;
-    let seq = layout
-        .seq
-        .map(|i| integer_values(batch.column(i)))
-        .transpose()?;
+    let u_owned: Vec<i64>;
+    let u: Option<&[i64]> = match layout.u {
+        None => None,
+        Some(idx) => {
+            let col = batch.column(idx);
+            let raw = integer_values(col)?;
+            if col.null_count() == 0 {
+                Some(raw)
+            } else {
+                u_owned = (0..rows)
+                    .map(|r| if col.is_valid(r) { raw[r] } else { 0 })
+                    .collect();
+                Some(&u_owned)
+            }
+        }
+    };
+    let seq_owned: Vec<i64>;
+    let seq: Option<&[i64]> = match layout.seq {
+        None => None,
+        Some(idx) => {
+            let col = batch.column(idx);
+            let raw = integer_values(col)?;
+            if col.null_count() == 0 {
+                Some(raw)
+            } else {
+                seq_owned = (0..rows)
+                    .map(|r| if col.is_valid(r) { raw[r] } else { 0 })
+                    .collect();
+                Some(&seq_owned)
+            }
+        }
+    };
     let snap_arr = layout
         .snap
         .map(|i| array::<BooleanArray>(batch.column(i)))
         .transpose()?;
-    let price = extract_numeric_column(batch.column(layout.price))?;
-    let qty = extract_numeric_column(batch.column(layout.qty))?;
+    let price = extract_price_column(batch.column(layout.price))?;
+    let qty = extract_qty_column(batch.column(layout.qty))?;
 
     if all_constant {
         for text in &string_arrays {
@@ -219,16 +298,26 @@ pub(crate) fn encode(
             out.extend_from_slice(&slen.to_le_bytes());
             out.extend_from_slice(first.as_bytes());
         }
+        if has_side {
+            side::encode(batch, core_cols, core_null_mask, &layout.side_cols, out)?;
+        }
         let symbols = layout
             .symbol_col
             .map_or_default(|pos| vec![string_arrays[pos].value(0).to_string()]);
+        let seed_slice = seed_input.and_then(|seeds| {
+            let key: Vec<String> = string_arrays
+                .iter()
+                .map(|t| t.value(0).to_string())
+                .collect();
+            seeds.get(&key).map(BookSeed::as_slice)
+        });
 
         let raw = RawInput {
             ts,
             cts,
             u,
             seq,
-            snap: snap_arr.map(|a| move |i: usize| a.value(i)),
+            snap: snap_arr.map(|a| move |i: usize| a.is_valid(i) && a.value(i)),
             is_bid: |i: usize| match side_bool_ref {
                 Some(arr) => arr.value(i),
                 None => side_flags[i],
@@ -236,7 +325,7 @@ pub(crate) fn encode(
             price: price.as_input(),
             qty: qty.as_input(),
         };
-        scratch.pack_body(&raw, mode, out)?;
+        scratch.pack_body_with_seed(&raw, seed_slice.as_ref(), mode, out)?;
         let crc = crc32fast::hash(out);
         out.extend_from_slice(&crc.to_le_bytes());
 
@@ -348,15 +437,33 @@ pub(crate) fn encode(
         }
     }
 
+    if has_side {
+        side::encode(batch, core_cols, core_null_mask, &layout.side_cols, out)?;
+    }
+
     let symbols = layout
         .symbol_col
         .map_or_default(|pos| col_uniques[pos].iter().map(|&s| s.to_string()).collect());
+
+    let book_key_for = |b: usize| -> Vec<String> {
+        (0..num_str_cols)
+            .map(|c| {
+                let uniq = &col_uniques[c];
+                if uniq.len() == 1 {
+                    uniq[0].to_string()
+                } else {
+                    uniq[col_book_maps[c][b] as usize].to_string()
+                }
+            })
+            .collect()
+    };
 
     // Group consecutive rows into frames partitioned by `(book_id, ts, cts, u, seq, snap)`.
     let is_bid_at = |i: usize| match side_bool_ref {
         Some(arr) => arr.value(i),
         None => side_flags[i],
     };
+    let snap_at = |i: usize| snap_arr.is_some_and(|a| a.is_valid(i) && a.value(i));
     let mut frame_book_ids: Vec<u32> = Vec::new();
     let mut book_frames: Vec<Vec<Frame>> = vec![Vec::new(); num_books];
     let mut book_row_counts: Vec<usize> = vec![0; num_books];
@@ -368,14 +475,14 @@ pub(crate) fn encode(
         let cts0 = cts[i];
         let u0 = u.map_or(0, |col| col[i]);
         let seq0 = seq.map_or(0, |col| col[i]);
-        let snap0 = snap_arr.is_some_and(|a| a.value(i));
+        let snap0 = snap_at(i);
         let same = |idx: usize| {
             row_book_ids[idx] == bid0
                 && ts[idx] == ts0
                 && cts[idx] == cts0
                 && u.is_none_or(|col| col[idx] == u0)
                 && seq.is_none_or(|col| col[idx] == seq0)
-                && snap_arr.is_none_or(|a| a.value(idx) == snap0)
+                && snap_at(idx) == snap0
         };
         let split = if is_bid_at(start) {
             i += 1;
@@ -413,7 +520,7 @@ pub(crate) fn encode(
     let qty_input = qty.as_input();
     let mut books = Vec::with_capacity(num_books);
     match (price_input, qty_input) {
-        (NumericInput::Float64(ps), NumericInput::Float64(qs)) => {
+        (PriceInput::Float64(ps), QtyInput::Float64(qs)) => {
             let mut per_p: Vec<Vec<f64>> = book_row_counts
                 .iter()
                 .map(|&c| Vec::with_capacity(c))
@@ -427,27 +534,25 @@ pub(crate) fn encode(
                 per_p[b].push(ps[r]);
                 per_q[b].push(qs[r]);
             }
-            for ((frames, bp), bq) in book_frames.into_iter().zip(per_p).zip(per_q) {
-                let (p_scale, price_lo, price_step, price_span, prices) =
-                    scale_book_prices_f64(&bp, scratch)?;
-                let (q_scale, quantities) = scale_book_qtys_f64(&bq)?;
-                books.push(MultiBookInput {
+            for (b, ((frames, bp), bq)) in book_frames.into_iter().zip(per_p).zip(per_q).enumerate()
+            {
+                let seed_slice = seed_input
+                    .and_then(|seeds| seeds.get(&book_key_for(b)))
+                    .map(BookSeed::as_slice);
+                books.push(build_multi_book_input(
                     frames,
-                    p_scale,
-                    q_scale,
-                    price_lo,
-                    price_step,
-                    price_span,
-                    prices,
-                    quantities,
-                });
+                    PriceInput::Float64(&bp),
+                    QtyInput::Float64(&bq),
+                    seed_slice.as_ref(),
+                    scratch,
+                )?);
             }
         }
         (p_in, q_in) => {
             let mut per_p_f64: Vec<Vec<f64>> = Vec::new();
-            let mut per_p_u64: Vec<Vec<u64>> = Vec::new();
+            let mut per_p_i64: Vec<Vec<i64>> = Vec::new();
             let p_ticks_scale = match p_in {
-                NumericInput::Float64(ps) => {
+                PriceInput::Float64(ps) => {
                     per_p_f64 = book_row_counts
                         .iter()
                         .map(|&c| Vec::with_capacity(c))
@@ -457,13 +562,13 @@ pub(crate) fn encode(
                     }
                     None
                 }
-                NumericInput::Ticks { scale, values } => {
-                    per_p_u64 = book_row_counts
+                PriceInput::Ticks { scale, values } => {
+                    per_p_i64 = book_row_counts
                         .iter()
                         .map(|&c| Vec::with_capacity(c))
                         .collect();
                     for r in 0..rows {
-                        per_p_u64[row_book_ids[r] as usize].push(values[r]);
+                        per_p_i64[row_book_ids[r] as usize].push(values[r]);
                     }
                     Some(scale)
                 }
@@ -471,7 +576,7 @@ pub(crate) fn encode(
             let mut per_q_f64: Vec<Vec<f64>> = Vec::new();
             let mut per_q_u64: Vec<Vec<u64>> = Vec::new();
             let q_ticks_scale = match q_in {
-                NumericInput::Float64(qs) => {
+                QtyInput::Float64(qs) => {
                     per_q_f64 = book_row_counts
                         .iter()
                         .map(|&c| Vec::with_capacity(c))
@@ -481,7 +586,7 @@ pub(crate) fn encode(
                     }
                     None
                 }
-                NumericInput::Ticks { scale, values } => {
+                QtyInput::Ticks { scale, values } => {
                     per_q_u64 = book_row_counts
                         .iter()
                         .map(|&c| Vec::with_capacity(c))
@@ -493,24 +598,30 @@ pub(crate) fn encode(
                 }
             };
             for (b, frames) in book_frames.into_iter().enumerate() {
-                let (p_scale, price_lo, price_step, price_span, prices) = match p_ticks_scale {
-                    Some(sc) => scale_book_prices_ticks(sc, &per_p_u64[b], scratch)?,
-                    None => scale_book_prices_f64(&per_p_f64[b], scratch)?,
+                let bp = match p_ticks_scale {
+                    Some(scale) => PriceInput::Ticks {
+                        scale,
+                        values: &per_p_i64[b],
+                    },
+                    None => PriceInput::Float64(&per_p_f64[b]),
                 };
-                let (q_scale, quantities) = match q_ticks_scale {
-                    Some(sc) => (sc, std::mem::take(&mut per_q_u64[b])),
-                    None => scale_book_qtys_f64(&per_q_f64[b])?,
+                let bq = match q_ticks_scale {
+                    Some(scale) => QtyInput::Ticks {
+                        scale,
+                        values: &per_q_u64[b],
+                    },
+                    None => QtyInput::Float64(&per_q_f64[b]),
                 };
-                books.push(MultiBookInput {
+                let seed_slice = seed_input
+                    .and_then(|seeds| seeds.get(&book_key_for(b)))
+                    .map(BookSeed::as_slice);
+                books.push(build_multi_book_input(
                     frames,
-                    p_scale,
-                    q_scale,
-                    price_lo,
-                    price_step,
-                    price_span,
-                    prices,
-                    quantities,
-                });
+                    bp,
+                    bq,
+                    seed_slice.as_ref(),
+                    scratch,
+                )?);
             }
         }
     }
@@ -533,7 +644,7 @@ fn parse_part_strings<'a>(
     layout: &Layout,
     body: &mut &'a [u8],
 ) -> Result<PartStrings<'a>> {
-    if flags == 0 {
+    if flags & PART_FLAG_MULTI_BOOK == 0 {
         let mut constants = Vec::with_capacity(layout.strings.len());
         for _ in &layout.strings {
             let raw = field_bytes(body)?;
@@ -550,7 +661,8 @@ fn parse_part_strings<'a>(
         ));
     }
     let num_books = u32::from_le_bytes(take(body)?) as usize;
-    if num_books < 2 || num_books > rows {
+    // Each book in `multi_body` requires >= 43 bytes (>= 36 B conservatively).
+    if num_books < 2 || num_books > rows || num_books > body.len() / 36 {
         return Err(Error::corrupt("invalid multi-book count in LOBP part"));
     }
     let mut columns = Vec::with_capacity(layout.strings.len());
@@ -559,6 +671,9 @@ fn parse_part_strings<'a>(
         let unique_count = u32::from_le_bytes(take(body)?) as usize;
         if unique_count == 0 || unique_count > num_books {
             return Err(Error::corrupt("invalid multi-book unique string count"));
+        }
+        if unique_count > body.len() / 4 {
+            return Err(Error::corrupt("truncated multi-book unique strings"));
         }
         if unique_count > 1 {
             has_varying = true;
@@ -585,6 +700,9 @@ fn parse_part_strings<'a>(
                 }
                 1 => {
                     let raw_idx = field_bytes(body)?;
+                    if num_books > body.len() / 36 {
+                        return Err(Error::corrupt("truncated multi-book payload"));
+                    }
                     let idxs = decode_compact_u32(raw_idx, num_books)?;
                     if idxs.len() != num_books || idxs.iter().any(|&v| v as usize >= unique_count) {
                         return Err(Error::corrupt("invalid multi-book string index map"));
@@ -604,7 +722,17 @@ fn parse_part_strings<'a>(
     Ok(PartStrings::Multi(BookStrings { num_books, columns }))
 }
 
-fn parse_part_prefix(bytes: &[u8]) -> Result<(PartHeader, Layout, PartStrings<'_>, &[u8])> {
+#[allow(clippy::type_complexity)]
+fn parse_part_prefix(
+    bytes: &[u8],
+    max_rows: Option<usize>,
+) -> Result<(
+    PartHeader,
+    Layout,
+    PartStrings<'_>,
+    Option<&'_ [u8]>,
+    &'_ [u8],
+)> {
     let (data, crc) = bytes
         .split_last_chunk::<4>()
         .ok_or_else(|| Error::corrupt("truncated LOBP part checksum"))?;
@@ -620,7 +748,7 @@ fn parse_part_prefix(bytes: &[u8]) -> Result<(PartHeader, Layout, PartStrings<'_
             "unsupported LOBP part version {version} (expected {PART_VERSION})"
         )));
     }
-    if flags & !PART_FLAG_MULTI_BOOK != 0 || r0 != 0 || r1 != 0 {
+    if flags & !PART_FLAGS_KNOWN != 0 || r0 != 0 || r1 != 0 {
         return Err(Error::corrupt("non-zero reserved flags in lobz header"));
     }
     let rows = u32::from_le_bytes(take(&mut body)?);
@@ -632,9 +760,33 @@ fn parse_part_prefix(bytes: &[u8]) -> Result<(PartHeader, Layout, PartStrings<'_
     if min_ts > max_ts {
         return Err(Error::corrupt("lobz header min_ts exceeds max_ts"));
     }
+    if let Some(limit) = max_rows
+        && rows as usize > limit
+    {
+        return Err(Error::LimitExceeded(
+            "LOBP part exceeds configured row limit",
+        ));
+    }
     let schema = Arc::new(try_schema_from_ipc_buffer(field_bytes(&mut body)?)?);
     let layout = Layout::parse(&schema)?;
     let strings = parse_part_strings(flags, rows as usize, &layout, &mut body)?;
+    let has_side = flags & PART_FLAG_SIDE_COLUMNS != 0;
+    if !has_side && !layout.side_cols.is_empty() {
+        return Err(Error::corrupt(
+            "LOBP part missing PART_FLAG_SIDE_COLUMNS for schema side columns",
+        ));
+    }
+    let side_bytes = if has_side {
+        let sb = field_bytes(&mut body)?;
+        if sb.is_empty() {
+            return Err(Error::corrupt(
+                "empty side columns payload with PART_FLAG_SIDE_COLUMNS set",
+            ));
+        }
+        Some(sb)
+    } else {
+        None
+    };
     let symbols = strings.symbols(layout.symbol_col);
     Ok((
         PartHeader {
@@ -647,6 +799,7 @@ fn parse_part_prefix(bytes: &[u8]) -> Result<(PartHeader, Layout, PartStrings<'_
         },
         layout,
         strings,
+        side_bytes,
         body,
     ))
 }
@@ -654,7 +807,7 @@ fn parse_part_prefix(bytes: &[u8]) -> Result<(PartHeader, Layout, PartStrings<'_
 /// Parses and validates a `LOBP` v1 part header (including its CRC32 check)
 /// without decoding the compressed body.
 pub(crate) fn inspect_part(bytes: &[u8]) -> Result<PartHeader> {
-    let (hdr, _, _, _) = parse_part_prefix(bytes)?;
+    let (hdr, _, _, _, _) = parse_part_prefix(bytes, None)?;
     Ok(hdr)
 }
 
@@ -674,14 +827,9 @@ pub(crate) fn decode_filtered(
     symbol: Option<&str>,
     scratch: &mut Scratch,
 ) -> Result<(RecordBatch, PartStats)> {
-    let (hdr, layout, strings, body) = parse_part_prefix(bytes)?;
+    let (hdr, layout, strings, side_bytes, body) = parse_part_prefix(bytes, Some(max_rows))?;
     let rows_u32 = hdr.rows;
     let rows = rows_u32 as usize;
-    if rows > max_rows {
-        return Err(Error::LimitExceeded(
-            "LOBP part exceeds configured row limit",
-        ));
-    }
     if symbol.is_some() && layout.symbol_col.is_none() {
         return Err(Error::InvalidOptions(
             "cannot filter by symbol: schema has no `symbol` column",
@@ -695,14 +843,27 @@ pub(crate) fn decode_filtered(
     };
     let schema = hdr.schema;
     let ty = |i: usize| schema.field(i).data_type();
+    let core_cols = layout.core_null_cols();
 
     match strings {
         PartStrings::Single(constants) => {
             if let Some(target) = symbol {
                 let sym_pos = layout.symbol_col.expect("checked above");
                 if constants[sym_pos] != target {
-                    let (header, frames) = codec::validate_body_meta(rows, body)?;
-                    validate_numeric_scale(ty(layout.price), header.p_scale)?;
+                    if let Some(sb) = side_bytes {
+                        let mut verify_budget = max_bytes;
+                        side::verify(
+                            sb,
+                            rows,
+                            &schema,
+                            core_cols,
+                            &layout.side_cols,
+                            &mut verify_budget,
+                            max_bytes,
+                        )?;
+                    }
+                    let (header, frames) = codec::validate_body_meta(rows, body, Some(max_bytes))?;
+                    validate_price_header(ty(layout.price), header)?;
                     validate_numeric_scale(ty(layout.qty), header.q_scale)?;
                     let (actual_min, actual_max) = frames_ts_bounds(&frames);
                     if actual_min != hdr.min_ts || actual_max != hdr.max_ts {
@@ -721,9 +882,24 @@ pub(crate) fn decode_filtered(
                     str_col_bytes(ty(i), rows, rows.saturating_mul(value.len()))?,
                 )?;
             }
+            let (core_nulls, side_arrays) = if let Some(sb) = side_bytes {
+                side::decode(
+                    sb,
+                    rows,
+                    &schema,
+                    core_cols,
+                    &layout.side_cols,
+                    None,
+                    rows,
+                    &mut budget,
+                    max_bytes,
+                )?
+            } else {
+                (CoreNullBuffers::default(), Vec::new())
+            };
 
-            let (header, frames) = scratch.unpack_body_raw(rows, body)?;
-            validate_numeric_scale(ty(layout.price), header.p_scale)?;
+            let (header, frames) = scratch.unpack_body_raw(rows, body, Some(max_bytes))?;
+            validate_price_header(ty(layout.price), header)?;
             validate_numeric_scale(ty(layout.qty), header.q_scale)?;
 
             let (actual_min, actual_max) = frames_ts_bounds(&frames);
@@ -736,18 +912,21 @@ pub(crate) fn decode_filtered(
             let f = expand_frames(rows, &frames);
 
             let mut columns: Vec<Option<ArrayRef>> = vec![None; schema.fields().len()];
-            columns[layout.ts] = Some(integer_array(ty(layout.ts), f.ts)?);
+            columns[layout.ts] = Some(integer_array(ty(layout.ts), f.ts, None)?);
             if let Some(i) = layout.cts {
-                columns[i] = Some(integer_array(ty(i), f.cts)?);
+                columns[i] = Some(integer_array(ty(i), f.cts, core_nulls.cts)?);
             }
             if let Some(i) = layout.u {
-                columns[i] = Some(integer_array(ty(i), f.u)?);
+                columns[i] = Some(integer_array(ty(i), f.u, core_nulls.u)?);
             }
             if let Some(i) = layout.seq {
-                columns[i] = Some(integer_array(ty(i), f.seq)?);
+                columns[i] = Some(integer_array(ty(i), f.seq, core_nulls.seq)?);
             }
             if let Some(i) = layout.snap {
-                columns[i] = Some(Arc::new(BooleanArray::from(f.is_snapshot)));
+                columns[i] = Some(Arc::new(BooleanArray::new(
+                    BooleanBuffer::from(f.is_snapshot),
+                    core_nulls.snap,
+                )));
             }
             columns[layout.side] = Some(if ty(layout.side) == &DataType::Boolean {
                 Arc::new(BooleanArray::from(f.is_bid))
@@ -759,6 +938,9 @@ pub(crate) fn decode_filtered(
             for (&i, value) in layout.strings.iter().zip(constants) {
                 columns[i] = Some(build_constant_str_array(ty(i), value, rows)?);
             }
+            for (&i, arr) in layout.side_cols.iter().zip(side_arrays) {
+                columns[i] = Some(arr);
+            }
 
             let arrays = columns
                 .into_iter()
@@ -769,11 +951,11 @@ pub(crate) fn decode_filtered(
         }
         PartStrings::Multi(book_strings) => {
             let (frame_book_ids, books, rest) =
-                codec::parse_multi_body_meta(rows, book_strings.num_books, body)?;
+                codec::parse_multi_body_meta(rows, book_strings.num_books, body, max_bytes)?;
             let mut actual_min = i64::MAX;
             let mut actual_max = i64::MIN;
             for book in &books {
-                validate_numeric_scale(ty(layout.price), book.header.p_scale)?;
+                validate_price_header(ty(layout.price), book.header)?;
                 validate_numeric_scale(ty(layout.qty), book.header.q_scale)?;
                 let (b_min, b_max) = frames_ts_bounds(&book.frames);
                 actual_min = actual_min.min(b_min);
@@ -795,8 +977,20 @@ pub(crate) fn decode_filtered(
                 .map(|(_, bk)| bk.header.rows)
                 .sum();
             if out_rows == 0 {
+                if let Some(sb) = side_bytes {
+                    let mut verify_budget = max_bytes;
+                    side::verify(
+                        sb,
+                        rows,
+                        &schema,
+                        core_cols,
+                        &layout.side_cols,
+                        &mut verify_budget,
+                        max_bytes,
+                    )?;
+                }
                 // Still validate dictionary + rANS stream envelope fail-closed without decoding rANS.
-                let _ = codec::validate_multi_body_meta(rows, book_strings.num_books, body)?;
+                codec::validate_body_envelope_tail(rest)?;
                 return Ok((RecordBatch::new_empty(schema), stats));
             }
 
@@ -821,6 +1015,42 @@ pub(crate) fn decode_filtered(
                 budget = take_bytes(budget, col_bytes)?;
             }
 
+            let (core_nulls, side_arrays) = if let Some(sb) = side_bytes {
+                let row_keep = if let Some(ref mask) = book_mask {
+                    let mut keep = side::RowMask::new_within(rows, max_bytes)?;
+                    let mut cursors = vec![0usize; books.len()];
+                    let mut pos = 0usize;
+                    for &bid in &frame_book_ids {
+                        let b = bid as usize;
+                        let k = cursors[b];
+                        cursors[b] = k + 1;
+                        let frame = books[b].frames[k];
+                        let count = frame.bids as usize + frame.asks as usize;
+                        if mask[b] {
+                            keep.set_range(pos, count);
+                        }
+                        pos += count;
+                    }
+                    debug_assert_eq!(pos, rows);
+                    Some(keep)
+                } else {
+                    None
+                };
+                side::decode(
+                    sb,
+                    rows,
+                    &schema,
+                    core_cols,
+                    &layout.side_cols,
+                    row_keep.as_ref(),
+                    out_rows,
+                    &mut budget,
+                    max_bytes,
+                )?
+            } else {
+                (CoreNullBuffers::default(), Vec::new())
+            };
+
             let price_kind = if ty(layout.price) == &DataType::Float64 {
                 MultiNumericKind::Float64
             } else {
@@ -842,18 +1072,21 @@ pub(crate) fn decode_filtered(
             )?;
 
             let mut columns: Vec<Option<ArrayRef>> = vec![None; schema.fields().len()];
-            columns[layout.ts] = Some(integer_array(ty(layout.ts), decoded.ts)?);
+            columns[layout.ts] = Some(integer_array(ty(layout.ts), decoded.ts, None)?);
             if let Some(i) = layout.cts {
-                columns[i] = Some(integer_array(ty(i), decoded.cts)?);
+                columns[i] = Some(integer_array(ty(i), decoded.cts, core_nulls.cts)?);
             }
             if let Some(i) = layout.u {
-                columns[i] = Some(integer_array(ty(i), decoded.u)?);
+                columns[i] = Some(integer_array(ty(i), decoded.u, core_nulls.u)?);
             }
             if let Some(i) = layout.seq {
-                columns[i] = Some(integer_array(ty(i), decoded.seq)?);
+                columns[i] = Some(integer_array(ty(i), decoded.seq, core_nulls.seq)?);
             }
             if let Some(i) = layout.snap {
-                columns[i] = Some(Arc::new(BooleanArray::from(decoded.is_snapshot)));
+                columns[i] = Some(Arc::new(BooleanArray::new(
+                    BooleanBuffer::from(decoded.is_snapshot),
+                    core_nulls.snap,
+                )));
             }
             columns[layout.side] = Some(if ty(layout.side) == &DataType::Boolean {
                 Arc::new(BooleanArray::from(decoded.is_bid))
@@ -861,10 +1094,13 @@ pub(crate) fn decode_filtered(
                 build_side_str_array(ty(layout.side), &decoded.is_bid)?
             });
             columns[layout.price] =
-                Some(build_multi_numeric_array(ty(layout.price), decoded.prices)?);
+                Some(build_multi_price_array(ty(layout.price), decoded.prices)?);
             columns[layout.qty] = Some(build_multi_numeric_array(ty(layout.qty), decoded.qtys)?);
             for (&i, col) in layout.strings.iter().zip(&book_strings.columns) {
                 columns[i] = Some(build_indexed_str_array(ty(i), col, &decoded.row_book_ids)?);
+            }
+            for (&i, arr) in layout.side_cols.iter().zip(side_arrays) {
+                columns[i] = Some(arr);
             }
 
             let arrays = columns
@@ -877,12 +1113,315 @@ pub(crate) fn decode_filtered(
     }
 }
 
+/// Decodes ONLY the embedded [`BookSeed`] entry/entries of one `LOBP` v1 part,
+/// skipping `side_bytes`, dictionary, and `rANS` decoding completely.
+#[allow(clippy::type_complexity)]
+pub(crate) fn decode_seed(
+    bytes: &[u8],
+    max_rows: usize,
+    max_bytes: usize,
+    symbol: Option<&str>,
+) -> Result<(
+    PartStats,
+    SchemaRef,
+    Vec<(Vec<String>, Option<String>, BookSeed)>,
+)> {
+    let (hdr, layout, strings, _side_bytes, body) = parse_part_prefix(bytes, Some(max_rows))?;
+    let rows = hdr.rows as usize;
+    if symbol.is_some() && layout.symbol_col.is_none() {
+        return Err(Error::InvalidOptions(
+            "cannot filter by symbol: schema has no `symbol` column",
+        ));
+    }
+    let stats = PartStats {
+        rows: hdr.rows,
+        min_ts: hdr.min_ts,
+        max_ts: hdr.max_ts,
+        symbols: hdr.symbols,
+    };
+
+    match strings {
+        PartStrings::Single(constants) => {
+            let mut aux_budget = max_bytes;
+            let parsed = codec::parse_body_meta_budgeted(rows, body, Some(&mut aux_budget))?;
+            validate_price_header(hdr.schema.field(layout.price).data_type(), parsed.header)?;
+            validate_numeric_scale(
+                hdr.schema.field(layout.qty).data_type(),
+                parsed.header.q_scale,
+            )?;
+            let (actual_min, actual_max) = frames_ts_bounds(&parsed.frames);
+            if actual_min != hdr.min_ts || actual_max != hdr.max_ts {
+                return Err(Error::corrupt(
+                    "lobz header timestamp bounds do not match decoded timestamps",
+                ));
+            }
+            if let Some(seed_bytes) = parsed.seed_bytes {
+                codec::validate_body_envelope_tail(parsed.rest)?;
+                if let Some(target) = symbol {
+                    let sym_pos = layout.symbol_col.expect("checked above");
+                    if constants[sym_pos] != target {
+                        let _ = codec::validate_body_meta(rows, body, Some(max_bytes))?;
+                        return Ok((stats, hdr.schema, Vec::new()));
+                    }
+                }
+                let seed = codec::decode_seed_from_bytes(
+                    parsed.header,
+                    parsed.ptable_bytes,
+                    seed_bytes,
+                    MAX_SEED_LEVELS,
+                    Some(&mut aux_budget),
+                )?;
+                let book_key: Vec<String> = constants.iter().map(|&s| s.to_string()).collect();
+                let sym = layout.symbol_col.map(|pos| book_key[pos].clone());
+                Ok((stats, hdr.schema, vec![(book_key, sym, seed)]))
+            } else {
+                let _ = codec::validate_body_meta(rows, body, Some(max_bytes))?;
+                Ok((stats, hdr.schema, Vec::new()))
+            }
+        }
+        PartStrings::Multi(book_strings) => {
+            let (_frame_book_ids, books) =
+                codec::validate_multi_body_meta(rows, book_strings.num_books, body, max_bytes)?;
+            let mut actual_min = i64::MAX;
+            let mut actual_max = i64::MIN;
+            for book in &books {
+                validate_price_header(hdr.schema.field(layout.price).data_type(), book.header)?;
+                validate_numeric_scale(
+                    hdr.schema.field(layout.qty).data_type(),
+                    book.header.q_scale,
+                )?;
+                let (b_min, b_max) = frames_ts_bounds(&book.frames);
+                actual_min = actual_min.min(b_min);
+                actual_max = actual_max.max(b_max);
+            }
+            if actual_min != hdr.min_ts || actual_max != hdr.max_ts {
+                return Err(Error::corrupt(
+                    "lobz header timestamp bounds do not match decoded timestamps",
+                ));
+            }
+            let mut out = Vec::new();
+            for (b, book) in books.iter().enumerate() {
+                if let Some(target) = symbol {
+                    let sym_pos = layout.symbol_col.expect("checked above");
+                    if book_strings.columns[sym_pos].get(b) != target {
+                        continue;
+                    }
+                }
+                if let Some(seed) = book.decode_seed() {
+                    let book_key: Vec<String> = book_strings
+                        .columns
+                        .iter()
+                        .map(|c| c.get(b).to_string())
+                        .collect();
+                    let sym = layout.symbol_col.map(|pos| book_key[pos].clone());
+                    out.push((book_key, sym, seed));
+                }
+            }
+            Ok((stats, hdr.schema, out))
+        }
+    }
+}
+
+/// Streams all decoded [`BookEvent`]s (plus optional starting [`BookSeed`]) for
+/// a single unambiguous book in one `LOBP` v1 part, skipping `side_bytes` in O(1).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_events_for_book(
+    bytes: &[u8],
+    max_rows: usize,
+    max_bytes: usize,
+    scratch: &mut Scratch,
+    expected: Option<&PartStats>,
+    expected_schema: Option<&SchemaRef>,
+    expected_book_key: Option<&[String]>,
+    symbol: Option<&str>,
+    want_seed: bool,
+    mut consume: impl FnMut(BookPartItem) -> Result<()>,
+) -> Result<BookPartMeta> {
+    let (hdr, layout, strings, _side_bytes, body) = parse_part_prefix(bytes, Some(max_rows))?;
+    let rows = hdr.rows as usize;
+    if symbol.is_some() && layout.symbol_col.is_none() {
+        return Err(Error::InvalidOptions(
+            "cannot filter by symbol: schema has no `symbol` column",
+        ));
+    }
+    let stats = PartStats {
+        rows: hdr.rows,
+        min_ts: hdr.min_ts,
+        max_ts: hdr.max_ts,
+        symbols: hdr.symbols,
+    };
+    if let Some(exp) = expected
+        && (stats.rows != exp.rows
+            || stats.min_ts != exp.min_ts
+            || stats.max_ts != exp.max_ts
+            || (!exp.symbols.is_empty() && stats.symbols != exp.symbols))
+    {
+        return Err(Error::corrupt(
+            "decoded part metadata mismatches LOBZ footer",
+        ));
+    }
+    if let Some(exp_schema) = expected_schema
+        && hdr.schema.as_ref() != exp_schema.as_ref()
+    {
+        return Err(Error::corrupt("inconsistent schemas across LOBP parts"));
+    }
+
+    match strings {
+        PartStrings::Single(constants) => {
+            if let Some(target) = symbol {
+                let sym_pos = layout.symbol_col.expect("checked above");
+                if constants[sym_pos] != target {
+                    let (header, frames) = codec::validate_body_meta(rows, body, Some(max_bytes))?;
+                    validate_price_header(hdr.schema.field(layout.price).data_type(), header)?;
+                    validate_numeric_scale(
+                        hdr.schema.field(layout.qty).data_type(),
+                        header.q_scale,
+                    )?;
+                    let (actual_min, actual_max) = frames_ts_bounds(&frames);
+                    if actual_min != hdr.min_ts || actual_max != hdr.max_ts {
+                        return Err(Error::corrupt(
+                            "lobz header timestamp bounds do not match decoded timestamps",
+                        ));
+                    }
+                    return Ok(BookPartMeta {
+                        stats,
+                        schema: hdr.schema,
+                        book_key: None,
+                    });
+                }
+            }
+            let mut aux_budget = max_bytes;
+            let parsed = codec::parse_body_meta_budgeted(rows, body, Some(&mut aux_budget))?;
+            validate_price_header(hdr.schema.field(layout.price).data_type(), parsed.header)?;
+            validate_numeric_scale(
+                hdr.schema.field(layout.qty).data_type(),
+                parsed.header.q_scale,
+            )?;
+            let (actual_min, actual_max) = frames_ts_bounds(&parsed.frames);
+            if actual_min != hdr.min_ts || actual_max != hdr.max_ts {
+                return Err(Error::corrupt(
+                    "lobz header timestamp bounds do not match decoded timestamps",
+                ));
+            }
+            let book_key: Vec<String> = constants.iter().map(|&s| s.to_string()).collect();
+            if let Some(exp) = expected_book_key
+                && exp != book_key.as_slice()
+            {
+                return Err(Error::invalid_input(
+                    "symbol filter required for multi-book BBO replay",
+                ));
+            }
+            if want_seed {
+                let seed = parsed
+                    .seed_bytes
+                    .map(|sb| {
+                        let mut seed_budget = aux_budget;
+                        codec::decode_seed_from_bytes(
+                            parsed.header,
+                            parsed.ptable_bytes,
+                            sb,
+                            MAX_SEED_LEVELS,
+                            Some(&mut seed_budget),
+                        )
+                    })
+                    .transpose()?;
+                consume(BookPartItem::Seed(seed))?;
+            }
+            scratch.unpack_events_range(&parsed, None, None, Some(aux_budget), |ev| {
+                consume(BookPartItem::Event(ev))
+            })?;
+            Ok(BookPartMeta {
+                stats,
+                schema: hdr.schema,
+                book_key: Some(book_key),
+            })
+        }
+        PartStrings::Multi(book_strings) => {
+            let Some(target) = symbol else {
+                return Err(Error::invalid_input(
+                    "symbol filter required for multi-book BBO replay",
+                ));
+            };
+            let (frame_book_ids, books, rest) =
+                codec::parse_multi_body_meta(rows, book_strings.num_books, body, max_bytes)?;
+            let mut actual_min = i64::MAX;
+            let mut actual_max = i64::MIN;
+            for book in &books {
+                validate_price_header(hdr.schema.field(layout.price).data_type(), book.header)?;
+                validate_numeric_scale(
+                    hdr.schema.field(layout.qty).data_type(),
+                    book.header.q_scale,
+                )?;
+                let (b_min, b_max) = frames_ts_bounds(&book.frames);
+                actual_min = actual_min.min(b_min);
+                actual_max = actual_max.max(b_max);
+            }
+            if actual_min != hdr.min_ts || actual_max != hdr.max_ts {
+                return Err(Error::corrupt(
+                    "lobz header timestamp bounds do not match decoded timestamps",
+                ));
+            }
+            let sym_pos = layout.symbol_col.expect("checked above");
+            let book_mask = book_strings.matching_books(sym_pos, target);
+            let mut matched_idx = None;
+            for (b, &m) in book_mask.iter().enumerate() {
+                if m {
+                    if matched_idx.is_some() {
+                        return Err(Error::invalid_input(
+                            "multiple books match symbol filter; cannot replay single BBO",
+                        ));
+                    }
+                    matched_idx = Some(b);
+                }
+            }
+            let Some(b) = matched_idx else {
+                codec::validate_body_envelope_tail(rest)?;
+                return Ok(BookPartMeta {
+                    stats,
+                    schema: hdr.schema,
+                    book_key: None,
+                });
+            };
+            let book_key: Vec<String> = book_strings
+                .columns
+                .iter()
+                .map(|c| c.get(b).to_string())
+                .collect();
+            if let Some(exp) = expected_book_key
+                && exp != book_key.as_slice()
+            {
+                return Err(Error::invalid_input(
+                    "symbol filter required for multi-book BBO replay",
+                ));
+            }
+            if want_seed {
+                consume(BookPartItem::Seed(books[b].decode_seed()))?;
+            }
+            scratch.unpack_multi_events(
+                &frame_book_ids,
+                &books,
+                rest,
+                Some(&book_mask),
+                None,
+                None,
+                |ev| consume(BookPartItem::Event(ev)),
+            )?;
+            Ok(BookPartMeta {
+                stats,
+                schema: hdr.schema,
+                book_key: Some(book_key),
+            })
+        }
+    }
+}
+
 /// Streams decoded L2 events directly from one `LOBP` v1 part without allocating
 /// Arrow column arrays or performing per-row `f64` divisions.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_events(
     bytes: &[u8],
     max_rows: usize,
+    max_bytes: usize,
     scratch: &mut Scratch,
     expected: Option<&PartStats>,
     expected_schema: Option<&SchemaRef>,
@@ -891,13 +1430,8 @@ pub(crate) fn decode_events(
     symbol: Option<&str>,
     consume: impl FnMut(BookEvent) -> Result<()>,
 ) -> Result<(PartStats, SchemaRef)> {
-    let (hdr, layout, strings, body) = parse_part_prefix(bytes)?;
+    let (hdr, layout, strings, _side_bytes, body) = parse_part_prefix(bytes, Some(max_rows))?;
     let rows = hdr.rows as usize;
-    if rows > max_rows {
-        return Err(Error::LimitExceeded(
-            "LOBP part exceeds configured row limit",
-        ));
-    }
     if symbol.is_some() && layout.symbol_col.is_none() {
         return Err(Error::InvalidOptions(
             "cannot filter by symbol: schema has no `symbol` column",
@@ -937,11 +1471,8 @@ pub(crate) fn decode_events(
             if let Some(target) = symbol {
                 let sym_pos = layout.symbol_col.expect("checked above");
                 if constants[sym_pos] != target {
-                    let (header, frames) = codec::validate_body_meta(rows, body)?;
-                    validate_numeric_scale(
-                        hdr.schema.field(layout.price).data_type(),
-                        header.p_scale,
-                    )?;
+                    let (header, frames) = codec::validate_body_meta(rows, body, Some(max_bytes))?;
+                    validate_price_header(hdr.schema.field(layout.price).data_type(), header)?;
                     validate_numeric_scale(
                         hdr.schema.field(layout.qty).data_type(),
                         header.q_scale,
@@ -955,30 +1486,29 @@ pub(crate) fn decode_events(
                     return Ok((stats, hdr.schema));
                 }
             }
-            let (header, frames, body_flags, rest) = codec::parse_body_meta(rows, body)?;
-            validate_numeric_scale(hdr.schema.field(layout.price).data_type(), header.p_scale)?;
-            validate_numeric_scale(hdr.schema.field(layout.qty).data_type(), header.q_scale)?;
-            let (actual_min, actual_max) = frames_ts_bounds(&frames);
+            let mut aux_budget = max_bytes;
+            let parsed = codec::parse_body_meta_budgeted(rows, body, Some(&mut aux_budget))?;
+            validate_price_header(hdr.schema.field(layout.price).data_type(), parsed.header)?;
+            validate_numeric_scale(
+                hdr.schema.field(layout.qty).data_type(),
+                parsed.header.q_scale,
+            )?;
+            let (actual_min, actual_max) = frames_ts_bounds(&parsed.frames);
             if actual_min != hdr.min_ts || actual_max != hdr.max_ts {
                 return Err(Error::corrupt(
                     "lobz header timestamp bounds do not match decoded timestamps",
                 ));
             }
-            scratch.unpack_events_range(
-                header, &frames, body_flags, rest, eff_min, eff_max, consume,
-            )?;
+            scratch.unpack_events_range(&parsed, eff_min, eff_max, Some(aux_budget), consume)?;
             Ok((stats, hdr.schema))
         }
         PartStrings::Multi(book_strings) => {
             let (frame_book_ids, books, rest) =
-                codec::parse_multi_body_meta(rows, book_strings.num_books, body)?;
+                codec::parse_multi_body_meta(rows, book_strings.num_books, body, max_bytes)?;
             let mut actual_min = i64::MAX;
             let mut actual_max = i64::MIN;
             for book in &books {
-                validate_numeric_scale(
-                    hdr.schema.field(layout.price).data_type(),
-                    book.header.p_scale,
-                )?;
+                validate_price_header(hdr.schema.field(layout.price).data_type(), book.header)?;
                 validate_numeric_scale(
                     hdr.schema.field(layout.qty).data_type(),
                     book.header.q_scale,
@@ -996,7 +1526,7 @@ pub(crate) fn decode_events(
                 book_strings.matching_books(layout.symbol_col.expect("checked above"), target)
             });
             if book_mask.as_ref().is_some_and(|m| !m.iter().any(|&v| v)) {
-                let _ = codec::validate_multi_body_meta(rows, book_strings.num_books, body)?;
+                codec::validate_body_envelope_tail(rest)?;
                 return Ok((stats, hdr.schema));
             }
             scratch.unpack_multi_events(
@@ -1018,15 +1548,11 @@ pub(crate) fn decode_events(
 pub(crate) fn decode_meta(
     bytes: &[u8],
     max_rows: usize,
+    max_bytes: usize,
     symbol: Option<&str>,
 ) -> Result<(PartStats, SchemaRef, BookHeader, Vec<Frame>)> {
-    let (hdr, layout, strings, body) = parse_part_prefix(bytes)?;
+    let (hdr, layout, strings, _side_bytes, body) = parse_part_prefix(bytes, Some(max_rows))?;
     let rows = hdr.rows as usize;
-    if rows > max_rows {
-        return Err(Error::LimitExceeded(
-            "LOBP part exceeds configured row limit",
-        ));
-    }
     if symbol.is_some() && layout.symbol_col.is_none() {
         return Err(Error::InvalidOptions(
             "cannot filter by symbol: schema has no `symbol` column",
@@ -1041,8 +1567,8 @@ pub(crate) fn decode_meta(
 
     match strings {
         PartStrings::Single(constants) => {
-            let (header, frames) = codec::validate_body_meta(rows, body)?;
-            validate_numeric_scale(hdr.schema.field(layout.price).data_type(), header.p_scale)?;
+            let (header, frames) = codec::validate_body_meta(rows, body, Some(max_bytes))?;
+            validate_price_header(hdr.schema.field(layout.price).data_type(), header)?;
             validate_numeric_scale(hdr.schema.field(layout.qty).data_type(), header.q_scale)?;
             let (actual_min, actual_max) = frames_ts_bounds(&frames);
             if actual_min != hdr.min_ts || actual_max != hdr.max_ts {
@@ -1060,14 +1586,11 @@ pub(crate) fn decode_meta(
         }
         PartStrings::Multi(book_strings) => {
             let (frame_book_ids, books) =
-                codec::validate_multi_body_meta(rows, book_strings.num_books, body)?;
+                codec::validate_multi_body_meta(rows, book_strings.num_books, body, max_bytes)?;
             let mut actual_min = i64::MAX;
             let mut actual_max = i64::MIN;
             for book in &books {
-                validate_numeric_scale(
-                    hdr.schema.field(layout.price).data_type(),
-                    book.header.p_scale,
-                )?;
+                validate_price_header(hdr.schema.field(layout.price).data_type(), book.header)?;
                 validate_numeric_scale(
                     hdr.schema.field(layout.qty).data_type(),
                     book.header.q_scale,
@@ -1120,14 +1643,10 @@ pub(crate) fn verify_part(
     max_bytes: usize,
     scratch: &mut Scratch,
 ) -> Result<(PartStats, SchemaRef, u32)> {
-    let (hdr, layout, strings, body) = parse_part_prefix(bytes)?;
+    let (hdr, layout, strings, side_bytes, body) = parse_part_prefix(bytes, Some(max_rows))?;
     let rows = hdr.rows as usize;
-    if rows > max_rows {
-        return Err(Error::LimitExceeded(
-            "LOBP part exceeds configured row limit",
-        ));
-    }
     let ty = |i: usize| hdr.schema.field(i).data_type();
+    let core_cols = layout.core_null_cols();
     let price_limit = match ty(layout.price) {
         DataType::Decimal128(precision, _) => decimal_precision_limit(*precision),
         _ => MAX_TICKS,
@@ -1146,35 +1665,37 @@ pub(crate) fn verify_part(
                     str_col_bytes(ty(i), rows, rows.saturating_mul(value.len()))?,
                 )?;
             }
-            let (header, frames, body_flags, rest) = codec::parse_body_meta(rows, body)?;
-            validate_numeric_scale(ty(layout.price), header.p_scale)?;
-            validate_numeric_scale(ty(layout.qty), header.q_scale)?;
-            let (actual_min, actual_max) = frames_ts_bounds(&frames);
+            if let Some(sb) = side_bytes {
+                side::verify(
+                    sb,
+                    rows,
+                    &hdr.schema,
+                    core_cols,
+                    &layout.side_cols,
+                    &mut budget,
+                    max_bytes,
+                )?;
+            }
+            let mut aux_budget = max_bytes;
+            let parsed = codec::parse_body_meta_budgeted(rows, body, Some(&mut aux_budget))?;
+            validate_price_header(ty(layout.price), parsed.header)?;
+            validate_numeric_scale(ty(layout.qty), parsed.header.q_scale)?;
+            let (actual_min, actual_max) = frames_ts_bounds(&parsed.frames);
             if actual_min != hdr.min_ts || actual_max != hdr.max_ts {
                 return Err(Error::corrupt(
                     "lobz header timestamp bounds do not match decoded timestamps",
                 ));
             }
-            if price_limit < MAX_TICKS || qty_limit < MAX_TICKS {
-                let mut sink = codec::DecimalCheckSink {
-                    price_lo: header.price_lo,
-                    price_step: header.price_step,
-                    price_limit,
-                    qty_limit,
-                };
-                scratch.unpack_events_from_meta(header, &frames, body_flags, rest, &mut sink)?;
-            } else {
-                let mut sink = levels::NoopSink;
-                scratch.unpack_events_from_meta(header, &frames, body_flags, rest, &mut sink)?;
-            }
+            scratch.verify_body(&parsed, price_limit, qty_limit, Some(aux_budget))?;
         }
         PartStrings::Multi(book_strings) => {
+            let mut budget = fixed_logical_bytes(&hdr.schema, rows, max_bytes)?;
             let (_frame_book_ids, books, rest) =
-                codec::parse_multi_body_meta(rows, book_strings.num_books, body)?;
+                codec::parse_multi_body_meta(rows, book_strings.num_books, body, max_bytes)?;
             let mut actual_min = i64::MAX;
             let mut actual_max = i64::MIN;
             for book in &books {
-                validate_numeric_scale(ty(layout.price), book.header.p_scale)?;
+                validate_price_header(ty(layout.price), book.header)?;
                 validate_numeric_scale(ty(layout.qty), book.header.q_scale)?;
                 let (b_min, b_max) = frames_ts_bounds(&book.frames);
                 actual_min = actual_min.min(b_min);
@@ -1185,7 +1706,6 @@ pub(crate) fn verify_part(
                     "lobz header timestamp bounds do not match decoded timestamps",
                 ));
             }
-            let mut budget = fixed_logical_bytes(&hdr.schema, rows, max_bytes)?;
             for (&col_idx, col) in layout.strings.iter().zip(&book_strings.columns) {
                 let mut total_chars = 0usize;
                 for (b, bk) in books.iter().enumerate() {
@@ -1200,6 +1720,17 @@ pub(crate) fn verify_part(
                 }
                 let col_bytes = str_col_bytes(ty(col_idx), rows, total_chars)?;
                 budget = take_bytes(budget, col_bytes)?;
+            }
+            if let Some(sb) = side_bytes {
+                side::verify(
+                    sb,
+                    rows,
+                    &hdr.schema,
+                    core_cols,
+                    &layout.side_cols,
+                    &mut budget,
+                    max_bytes,
+                )?;
             }
             scratch.verify_multi_body(&books, rest, price_limit, qty_limit)?;
         }
@@ -1255,7 +1786,14 @@ pub(crate) fn check_size(batch: &RecordBatch, limit: usize) -> Result<usize> {
     let rows = batch.num_rows();
     let mut total = 0usize;
     for col in batch.columns() {
-        let size = match col.data_type() {
+        let mut size = match col.data_type() {
+            DataType::Int8 | DataType::UInt8 | DataType::Boolean => rows,
+            DataType::Int16 | DataType::UInt16 => rows
+                .checked_mul(2)
+                .ok_or(Error::LimitExceeded("logical column bytes overflow"))?,
+            DataType::Int32 | DataType::UInt32 | DataType::Float32 => rows
+                .checked_mul(4)
+                .ok_or(Error::LimitExceeded("logical column bytes overflow"))?,
             DataType::Int64 | DataType::UInt64 | DataType::Timestamp(..) | DataType::Float64 => {
                 rows.checked_mul(8)
                     .ok_or(Error::LimitExceeded("logical column bytes overflow"))?
@@ -1263,7 +1801,6 @@ pub(crate) fn check_size(batch: &RecordBatch, limit: usize) -> Result<usize> {
             DataType::Decimal128(..) => rows
                 .checked_mul(16)
                 .ok_or(Error::LimitExceeded("logical column bytes overflow"))?,
-            DataType::Boolean => rows,
             DataType::Utf8 => {
                 let text = array::<StringArray>(col)?;
                 let offsets = text.value_offsets();
@@ -1288,10 +1825,9 @@ pub(crate) fn check_size(batch: &RecordBatch, limit: usize) -> Result<usize> {
                 let text = array::<StringViewArray>(col)?;
                 let mut chars = 0usize;
                 for r in 0..rows {
-                    let s = text.value(r);
-                    if s.len() > 12 {
+                    if text.is_valid(r) {
                         chars = chars
-                            .checked_add(s.len())
+                            .checked_add(text.value(r).len())
                             .ok_or(Error::LimitExceeded("string column size overflow"))?;
                     }
                 }
@@ -1299,12 +1835,27 @@ pub(crate) fn check_size(batch: &RecordBatch, limit: usize) -> Result<usize> {
                     .and_then(|n| n.checked_add(chars))
                     .ok_or(Error::LimitExceeded("string column size overflow"))?
             }
+            DataType::Binary => {
+                let bin = array::<BinaryArray>(col)?;
+                let offsets = bin.value_offsets();
+                let data = usize::try_from(offsets[rows] - offsets[0])
+                    .map_err(|_| Error::LimitExceeded("binary length overflow"))?;
+                rows.checked_add(1)
+                    .and_then(|n| n.checked_mul(4))
+                    .and_then(|n| n.checked_add(data))
+                    .ok_or(Error::LimitExceeded("binary column size overflow"))?
+            }
             dt => {
                 return Err(Error::unsupported_schema(format!(
                     "unsupported lobz column type {dt:?}"
                 )));
             }
         };
+        if col.null_count() > 0 {
+            size = size
+                .checked_add(rows.div_ceil(8))
+                .ok_or(Error::LimitExceeded("logical column bytes overflow"))?;
+        }
         total = total
             .checked_add(size)
             .filter(|&n| n <= limit)
@@ -1313,13 +1864,13 @@ pub(crate) fn check_size(batch: &RecordBatch, limit: usize) -> Result<usize> {
     Ok(total)
 }
 
-fn take_bytes(limit: usize, size: usize) -> Result<usize> {
+pub(crate) fn take_bytes(limit: usize, size: usize) -> Result<usize> {
     limit.checked_sub(size).ok_or(Error::LimitExceeded(
         "decoded part exceeds logical byte limit",
     ))
 }
 
-fn str_col_bytes(dt: &DataType, rows: usize, total_chars: usize) -> Result<usize> {
+pub(crate) fn str_col_bytes(dt: &DataType, rows: usize, total_chars: usize) -> Result<usize> {
     match dt {
         DataType::Utf8 => {
             if i32::try_from(total_chars).is_err() {
@@ -1351,6 +1902,13 @@ fn fixed_logical_bytes(schema: &Schema, rows: usize, limit: usize) -> Result<usi
     let mut left = limit;
     for field in schema.fields() {
         let size = match field.data_type() {
+            DataType::Int8 | DataType::UInt8 | DataType::Boolean => rows,
+            DataType::Int16 | DataType::UInt16 => rows
+                .checked_mul(2)
+                .ok_or(Error::LimitExceeded("logical column size overflow"))?,
+            DataType::Int32 | DataType::UInt32 | DataType::Float32 => rows
+                .checked_mul(4)
+                .ok_or(Error::LimitExceeded("logical column size overflow"))?,
             DataType::Int64 | DataType::UInt64 | DataType::Timestamp(..) | DataType::Float64 => {
                 rows.checked_mul(8)
                     .ok_or(Error::LimitExceeded("logical column size overflow"))?
@@ -1358,11 +1916,10 @@ fn fixed_logical_bytes(schema: &Schema, rows: usize, limit: usize) -> Result<usi
             DataType::Decimal128(..) => rows
                 .checked_mul(16)
                 .ok_or(Error::LimitExceeded("logical column size overflow"))?,
-            DataType::Boolean => rows,
             dt if is_string_type(dt) && field.name() == "side" => {
                 str_col_bytes(dt, rows, rows.saturating_mul(3))?
             }
-            dt if is_string_type(dt) => 0,
+            dt if is_string_type(dt) || dt == &DataType::Binary => 0,
             dt => {
                 return Err(Error::unsupported_schema(format!(
                     "unsupported lobz column type {dt:?}"
@@ -1376,25 +1933,36 @@ fn fixed_logical_bytes(schema: &Schema, rows: usize, limit: usize) -> Result<usi
 
 pub(crate) struct Layout {
     pub(crate) ts: usize,
-    cts: Option<usize>,
-    u: Option<usize>,
-    seq: Option<usize>,
-    snap: Option<usize>,
-    side: usize,
-    price: usize,
-    qty: usize,
-    strings: Vec<usize>,
-    symbol_col: Option<usize>,
+    pub(crate) cts: Option<usize>,
+    pub(crate) u: Option<usize>,
+    pub(crate) seq: Option<usize>,
+    pub(crate) snap: Option<usize>,
+    pub(crate) side: usize,
+    pub(crate) price: usize,
+    pub(crate) qty: usize,
+    pub(crate) strings: Vec<usize>,
+    pub(crate) symbol_col: Option<usize>,
+    pub(crate) side_cols: Vec<usize>,
 }
 
 impl Layout {
+    pub(crate) fn core_null_cols(&self) -> CoreNullCols {
+        CoreNullCols {
+            cts: self.cts,
+            u: self.u,
+            seq: self.seq,
+            snap: self.snap,
+        }
+    }
+
     /// Recognizes normalized L2 schemas by standard column roles:
     /// - Required: primary timestamp (`ts` | `timestamp`), side (`side` Utf8 | `side_is_bid` Boolean),
     ///   price (`price` Float64/Int64/UInt64/Decimal128), quantity (`qty` | `size` | `amount`).
-    /// - Optional: secondary timestamp (`cts` | `local_timestamp` | `receipt_timestamp`),
+    /// - Optional core: secondary timestamp (`cts` | `local_timestamp` | `receipt_timestamp`),
     ///   update ID (`u` | `update_id`), sequence (`seq` | `sequence_number`),
-    ///   snapshot flag (`is_snapshot` Boolean), and any extra `Utf8` metadata columns
-    ///   (such as `exchange`, `symbol` — either constant per part or varying for multi-book parts).
+    ///   snapshot flag (`is_snapshot` Boolean) — nullable per part.
+    /// - Book-identity string keys: `exchange`, `symbol`, `venue`, `market`, `instrument`.
+    /// - Typed side columns: any remaining supported primitive/string/binary/decimal column.
     pub(crate) fn parse(schema: &Schema) -> Result<Self> {
         let mut fields = HashMap::new();
         for (i, field) in schema.fields().iter().enumerate() {
@@ -1464,23 +2032,34 @@ impl Layout {
         }
         if !is_numeric_book_type(ty(price)) || !is_numeric_book_type(ty(qty)) {
             return Err(Error::unsupported_schema(
-                "`price` and quantity columns must be Float64, Int64, UInt64, or Decimal128 with scale 0..=18",
+                "`price` and quantity columns must be Float64, Int64, UInt64, or Decimal128 with 1 <= precision <= 38 and 0 <= scale <= min(precision, 18)",
             ));
         }
 
-        let mut strings: Vec<usize> = fields.into_values().collect();
-        strings.sort_unstable();
+        let mut remaining: Vec<usize> = fields.into_values().collect();
+        remaining.sort_unstable();
+        let mut strings = Vec::new();
         let mut symbol_col = None;
-        for (pos, &i) in strings.iter().enumerate() {
-            if !is_string_type(ty(i)) {
+        let mut side_cols = Vec::new();
+        for i in remaining {
+            let name = schema.field(i).name().as_str();
+            let dt = ty(i);
+            if name == "symbol" {
+                if !is_string_type(dt) {
+                    return Err(Error::unsupported_schema(format!(
+                        "`symbol` column must be Utf8, LargeUtf8, or Utf8View (got {dt:?})"
+                    )));
+                }
+                symbol_col = Some(strings.len());
+                strings.push(i);
+            } else if BOOK_KEY_NAMES.contains(&name) && is_string_type(dt) {
+                strings.push(i);
+            } else if side::is_side_column_type(dt) {
+                side_cols.push(i);
+            } else {
                 return Err(Error::unsupported_schema(format!(
-                    "extra column `{}` must be Utf8, LargeUtf8, or Utf8View (got {:?})",
-                    schema.field(i).name(),
-                    ty(i)
+                    "unsupported extra column `{name}` of type {dt:?}"
                 )));
-            }
-            if schema.field(i).name() == "symbol" {
-                symbol_col = Some(pos);
             }
         }
 
@@ -1495,6 +2074,7 @@ impl Layout {
             qty,
             strings,
             symbol_col,
+            side_cols,
         })
     }
 }
@@ -1632,13 +2212,13 @@ fn field_bytes<'a>(src: &mut &'a [u8]) -> Result<&'a [u8]> {
     Ok(head)
 }
 
-fn array<T: 'static>(col: &ArrayRef) -> Result<&T> {
+pub(crate) fn array<T: 'static>(col: &ArrayRef) -> Result<&T> {
     col.as_any()
         .downcast_ref::<T>()
         .ok_or_else(|| Error::unsupported_schema("unexpected Arrow array type"))
 }
 
-fn integer_values(col: &ArrayRef) -> Result<&[i64]> {
+pub(crate) fn integer_values(col: &ArrayRef) -> Result<&[i64]> {
     Ok(match col.data_type() {
         DataType::Int64 => array::<Int64Array>(col)?.values(),
         DataType::Timestamp(TimeUnit::Second, _) => array::<TimestampSecondArray>(col)?.values(),
@@ -1659,20 +2239,21 @@ fn integer_values(col: &ArrayRef) -> Result<&[i64]> {
     })
 }
 
-fn integer_array(dt: &DataType, values: Vec<i64>) -> Result<ArrayRef> {
+fn integer_array(dt: &DataType, values: Vec<i64>, nulls: Option<NullBuffer>) -> Result<ArrayRef> {
+    let buf = ScalarBuffer::from(values);
     Ok(match dt {
-        DataType::Int64 => Arc::new(Int64Array::from(values)),
+        DataType::Int64 => Arc::new(Int64Array::new(buf, nulls)),
         DataType::Timestamp(TimeUnit::Second, tz) => {
-            Arc::new(TimestampSecondArray::from(values).with_timezone_opt(tz.clone()))
+            Arc::new(TimestampSecondArray::new(buf, nulls).with_timezone_opt(tz.clone()))
         }
         DataType::Timestamp(TimeUnit::Millisecond, tz) => {
-            Arc::new(TimestampMillisecondArray::from(values).with_timezone_opt(tz.clone()))
+            Arc::new(TimestampMillisecondArray::new(buf, nulls).with_timezone_opt(tz.clone()))
         }
         DataType::Timestamp(TimeUnit::Microsecond, tz) => {
-            Arc::new(TimestampMicrosecondArray::from(values).with_timezone_opt(tz.clone()))
+            Arc::new(TimestampMicrosecondArray::new(buf, nulls).with_timezone_opt(tz.clone()))
         }
         DataType::Timestamp(TimeUnit::Nanosecond, tz) => {
-            Arc::new(TimestampNanosecondArray::from(values).with_timezone_opt(tz.clone()))
+            Arc::new(TimestampNanosecondArray::new(buf, nulls).with_timezone_opt(tz.clone()))
         }
         _ => {
             return Err(Error::unsupported_schema(format!(
@@ -1682,31 +2263,41 @@ fn integer_array(dt: &DataType, values: Vec<i64>) -> Result<ArrayRef> {
     })
 }
 
+pub(crate) fn fixed_scale_for_type(dt: &DataType) -> Option<u8> {
+    match dt {
+        DataType::Int64 | DataType::UInt64 => Some(0),
+        DataType::Decimal128(_, scale) => u8::try_from(*scale).ok(),
+        _ => None,
+    }
+}
+
 fn is_numeric_book_type(dt: &DataType) -> bool {
     match dt {
         DataType::Float64 | DataType::Int64 | DataType::UInt64 => true,
         DataType::Decimal128(precision, scale) => {
-            (1..=38).contains(precision) && (0..=MAX_SCALE as i8).contains(scale)
+            (1..=38).contains(precision)
+                && (0..=MAX_SCALE as i8).contains(scale)
+                && *scale <= *precision as i8
         }
         _ => false,
     }
 }
 
-enum ExtractedNumeric<'a> {
+pub(crate) enum ExtractedPrice<'a> {
     Float64(&'a [f64]),
-    TicksRef { scale: u8, values: &'a [u64] },
-    TicksOwned { scale: u8, values: Vec<u64> },
+    TicksRef { scale: u8, values: &'a [i64] },
+    TicksOwned { scale: u8, values: Vec<i64> },
 }
 
-impl ExtractedNumeric<'_> {
-    fn as_input(&self) -> NumericInput<'_> {
+impl ExtractedPrice<'_> {
+    pub(crate) fn as_input(&self) -> PriceInput<'_> {
         match self {
-            Self::Float64(values) => NumericInput::Float64(values),
-            Self::TicksRef { scale, values } => NumericInput::Ticks {
+            Self::Float64(values) => PriceInput::Float64(values),
+            Self::TicksRef { scale, values } => PriceInput::Ticks {
                 scale: *scale,
                 values,
             },
-            Self::TicksOwned { scale, values } => NumericInput::Ticks {
+            Self::TicksOwned { scale, values } => PriceInput::Ticks {
                 scale: *scale,
                 values,
             },
@@ -1714,19 +2305,98 @@ impl ExtractedNumeric<'_> {
     }
 }
 
-fn extract_numeric_column(col: &ArrayRef) -> Result<ExtractedNumeric<'_>> {
+pub(crate) enum ExtractedQty<'a> {
+    Float64(&'a [f64]),
+    TicksRef { scale: u8, values: &'a [u64] },
+    TicksOwned { scale: u8, values: Vec<u64> },
+}
+
+impl ExtractedQty<'_> {
+    pub(crate) fn as_input(&self) -> QtyInput<'_> {
+        match self {
+            Self::Float64(values) => QtyInput::Float64(values),
+            Self::TicksRef { scale, values } => QtyInput::Ticks {
+                scale: *scale,
+                values,
+            },
+            Self::TicksOwned { scale, values } => QtyInput::Ticks {
+                scale: *scale,
+                values,
+            },
+        }
+    }
+}
+
+pub(crate) fn extract_price_column(col: &ArrayRef) -> Result<ExtractedPrice<'_>> {
     match col.data_type() {
-        DataType::Float64 => Ok(ExtractedNumeric::Float64(
+        DataType::Float64 => Ok(ExtractedPrice::Float64(
             array::<Float64Array>(col)?.values(),
         )),
+        DataType::Int64 => {
+            let values = array::<Int64Array>(col)?.values();
+            if values.iter().any(|&v| v.unsigned_abs() >= MAX_TICKS) {
+                return Err(Error::invalid_input(
+                    "Int64 price values must have |price| < 10^18 (MAX_TICKS)",
+                ));
+            }
+            Ok(ExtractedPrice::TicksRef { scale: 0, values })
+        }
+        DataType::UInt64 => {
+            let raw = array::<UInt64Array>(col)?.values();
+            let mut values = Vec::with_capacity(raw.len());
+            for &v in raw {
+                if v >= MAX_TICKS {
+                    return Err(Error::invalid_input(
+                        "UInt64 price values must be strictly below 10^18 (MAX_TICKS)",
+                    ));
+                }
+                values.push(v as i64);
+            }
+            Ok(ExtractedPrice::TicksOwned { scale: 0, values })
+        }
+        DataType::Decimal128(precision, scale) => {
+            if !(1..=38).contains(precision)
+                || !(0..=MAX_SCALE as i8).contains(scale)
+                || *scale > *precision as i8
+            {
+                return Err(Error::unsupported_schema(
+                    "Decimal128 requires 1 <= precision <= 38 and 0 <= scale <= min(precision, 18)",
+                ));
+            }
+            let scale_u8 = *scale as u8;
+            let limit = u128::from(decimal_precision_limit(*precision));
+            let raw = array::<Decimal128Array>(col)?.values();
+            let mut values = Vec::with_capacity(raw.len());
+            for &v in raw {
+                if v.unsigned_abs() >= limit {
+                    return Err(Error::invalid_input(
+                        "Decimal128 price values must satisfy |raw ticks| < min(10^precision, 10^18)",
+                    ));
+                }
+                values.push(v as i64);
+            }
+            Ok(ExtractedPrice::TicksOwned {
+                scale: scale_u8,
+                values,
+            })
+        }
+        dt => Err(Error::unsupported_schema(format!(
+            "unsupported price book column type {dt:?}"
+        ))),
+    }
+}
+
+pub(crate) fn extract_qty_column(col: &ArrayRef) -> Result<ExtractedQty<'_>> {
+    match col.data_type() {
+        DataType::Float64 => Ok(ExtractedQty::Float64(array::<Float64Array>(col)?.values())),
         DataType::UInt64 => {
             let values = array::<UInt64Array>(col)?.values();
             if values.iter().any(|&v| v >= MAX_TICKS) {
                 return Err(Error::invalid_input(
-                    "UInt64 price/quantity values must be strictly below 10^18 (MAX_TICKS)",
+                    "UInt64 quantity values must be strictly below 10^18 (MAX_TICKS)",
                 ));
             }
-            Ok(ExtractedNumeric::TicksRef { scale: 0, values })
+            Ok(ExtractedQty::TicksRef { scale: 0, values })
         }
         DataType::Int64 => {
             let raw = array::<Int64Array>(col)?.values();
@@ -1734,37 +2404,51 @@ fn extract_numeric_column(col: &ArrayRef) -> Result<ExtractedNumeric<'_>> {
             for &v in raw {
                 if v < 0 || (v as u64) >= MAX_TICKS {
                     return Err(Error::invalid_input(
-                        "Int64 price/quantity values must be in 0..10^18",
+                        "Int64 quantity values must be in 0..10^18",
                     ));
                 }
                 values.push(v as u64);
             }
-            Ok(ExtractedNumeric::TicksOwned { scale: 0, values })
+            Ok(ExtractedQty::TicksOwned { scale: 0, values })
         }
-        DataType::Decimal128(_, scale) => {
-            let scale_u8 = u8::try_from(*scale)
-                .ok()
-                .filter(|&s| s <= MAX_SCALE)
-                .ok_or_else(|| Error::unsupported_schema("Decimal128 scale must be in 0..=18"))?;
+        DataType::Decimal128(precision, scale) => {
+            if !(1..=38).contains(precision)
+                || !(0..=MAX_SCALE as i8).contains(scale)
+                || *scale > *precision as i8
+            {
+                return Err(Error::unsupported_schema(
+                    "Decimal128 requires 1 <= precision <= 38 and 0 <= scale <= min(precision, 18)",
+                ));
+            }
+            let scale_u8 = *scale as u8;
+            let limit = i128::from(decimal_precision_limit(*precision));
             let raw = array::<Decimal128Array>(col)?.values();
             let mut values = Vec::with_capacity(raw.len());
             for &v in raw {
-                if v < 0 || v >= i128::from(MAX_TICKS) {
+                if v < 0 || v >= limit {
                     return Err(Error::invalid_input(
-                        "Decimal128 price/quantity values must be non-negative and strictly below 10^18 raw ticks",
+                        "Decimal128 quantity values must be non-negative and strictly below min(10^precision, 10^18)",
                     ));
                 }
                 values.push(v as u64);
             }
-            Ok(ExtractedNumeric::TicksOwned {
+            Ok(ExtractedQty::TicksOwned {
                 scale: scale_u8,
                 values,
             })
         }
         dt => Err(Error::unsupported_schema(format!(
-            "unsupported numeric book column type {dt:?}"
+            "unsupported quantity book column type {dt:?}"
         ))),
     }
+}
+
+fn validate_price_header(dt: &DataType, header: BookHeader) -> Result<()> {
+    validate_numeric_scale(dt, header.p_scale)?;
+    if dt == &DataType::UInt64 && header.price_lo < 0 {
+        return Err(Error::corrupt("negative decoded price for UInt64 schema"));
+    }
+    Ok(())
 }
 
 fn validate_numeric_scale(dt: &DataType, scale: u8) -> Result<()> {
@@ -1802,6 +2486,7 @@ fn decimal_precision_limit(precision: u8) -> u64 {
 
 fn build_price_array(dt: &DataType, header: BookHeader, scratch: &Scratch) -> Result<ArrayRef> {
     let raw = scratch.raw_prices();
+    let price_map = scratch.price_map(header);
     match dt {
         DataType::Float64 => Ok(Arc::new(Float64Array::from(
             scratch.decode_prices_f64(header),
@@ -1809,23 +2494,26 @@ fn build_price_array(dt: &DataType, header: BookHeader, scratch: &Scratch) -> Re
         DataType::Int64 => {
             let values: Vec<i64> = raw
                 .iter()
-                .map(|&idx| (header.price_lo + header.price_step * u64::from(idx)) as i64)
+                .map(|&idx| price_map.resolve(idx as usize))
                 .collect();
             Ok(Arc::new(Int64Array::from(values)))
         }
         DataType::UInt64 => {
-            let values: Vec<u64> = raw
-                .iter()
-                .map(|&idx| header.price_lo + header.price_step * u64::from(idx))
-                .collect();
+            let mut values = Vec::with_capacity(raw.len());
+            for &idx in raw {
+                let tick = price_map.resolve(idx as usize);
+                let u = u64::try_from(tick)
+                    .map_err(|_| Error::corrupt("negative decoded price for UInt64 schema"))?;
+                values.push(u);
+            }
             Ok(Arc::new(UInt64Array::from(values)))
         }
         DataType::Decimal128(precision, scale) => {
             let limit = decimal_precision_limit(*precision);
             let mut values = Vec::with_capacity(raw.len());
             for &idx in raw {
-                let tick = header.price_lo + header.price_step * u64::from(idx);
-                if tick >= limit {
+                let tick = price_map.resolve(idx as usize);
+                if tick.unsigned_abs() >= limit {
                     return Err(Error::corrupt("decoded price exceeds Decimal128 precision"));
                 }
                 values.push(i128::from(tick));
@@ -1868,6 +2556,40 @@ fn build_qty_array(dt: &DataType, header: BookHeader, scratch: &Scratch) -> Resu
         }
         _ => Err(Error::unsupported_schema(format!(
             "unsupported quantity column type {dt:?}"
+        ))),
+    }
+}
+
+fn build_multi_price_array(dt: &DataType, buf: MultiPriceBuf) -> Result<ArrayRef> {
+    match (dt, buf) {
+        (DataType::Float64, MultiPriceBuf::Float64(values)) => {
+            Ok(Arc::new(Float64Array::from(values)))
+        }
+        (DataType::Int64, MultiPriceBuf::Ticks(values)) => Ok(Arc::new(Int64Array::from(values))),
+        (DataType::UInt64, MultiPriceBuf::Ticks(values)) => {
+            let mut out = Vec::with_capacity(values.len());
+            for v in values {
+                let u = u64::try_from(v)
+                    .map_err(|_| Error::corrupt("negative decoded price for UInt64 schema"))?;
+                out.push(u);
+            }
+            Ok(Arc::new(UInt64Array::from(out)))
+        }
+        (DataType::Decimal128(precision, scale), MultiPriceBuf::Ticks(values)) => {
+            let limit = decimal_precision_limit(*precision);
+            let mut out = Vec::with_capacity(values.len());
+            for v in values {
+                if v.unsigned_abs() >= limit {
+                    return Err(Error::corrupt("decoded price exceeds Decimal128 precision"));
+                }
+                out.push(i128::from(v));
+            }
+            Ok(Arc::new(
+                Decimal128Array::from(out).with_precision_and_scale(*precision, *scale)?,
+            ))
+        }
+        _ => Err(Error::unsupported_schema(format!(
+            "unsupported price book column type {dt:?}"
         ))),
     }
 }
@@ -1935,14 +2657,14 @@ fn is_string_type(dt: &DataType) -> bool {
     )
 }
 
-enum StrCol<'a> {
+pub(crate) enum StrCol<'a> {
     Utf8(&'a StringArray),
     LargeUtf8(&'a LargeStringArray),
     Utf8View(&'a StringViewArray),
 }
 
 impl<'a> StrCol<'a> {
-    fn from_array(col: &'a ArrayRef) -> Result<Self> {
+    pub(crate) fn from_array(col: &'a ArrayRef) -> Result<Self> {
         match col.data_type() {
             DataType::Utf8 => Ok(Self::Utf8(array::<StringArray>(col)?)),
             DataType::LargeUtf8 => Ok(Self::LargeUtf8(array::<LargeStringArray>(col)?)),
@@ -1954,7 +2676,7 @@ impl<'a> StrCol<'a> {
     }
 
     #[inline]
-    fn value(&self, i: usize) -> &'a str {
+    pub(crate) fn value(&self, i: usize) -> &'a str {
         match self {
             Self::Utf8(a) => a.value(i),
             Self::LargeUtf8(a) => a.value(i),
@@ -1962,7 +2684,7 @@ impl<'a> StrCol<'a> {
         }
     }
 
-    fn is_constant(&self) -> bool {
+    pub(crate) fn is_constant(&self) -> bool {
         match self {
             Self::Utf8(a) => is_constant_utf8(a, a.value(0)),
             Self::LargeUtf8(a) => {
@@ -1977,7 +2699,7 @@ impl<'a> StrCol<'a> {
     }
 }
 
-fn parse_side_str(col: &ArrayRef) -> Result<Vec<bool>> {
+pub(crate) fn parse_side_str(col: &ArrayRef) -> Result<Vec<bool>> {
     match col.data_type() {
         DataType::Utf8 => parse_side_utf8(array::<StringArray>(col)?),
         DataType::LargeUtf8 | DataType::Utf8View => {
@@ -2123,5 +2845,45 @@ fn build_indexed_str_array(
         _ => Err(Error::unsupported_schema(format!(
             "unsupported string column type {dt:?}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_schema::Field;
+
+    #[test]
+    fn layout_parse_rejects_decimal128_scale_exceeding_precision() {
+        let bad_price_schema = Schema::new(vec![
+            Field::new("ts", DataType::Int64, false),
+            Field::new("side_is_bid", DataType::Boolean, false),
+            Field::new("price", DataType::Decimal128(2, 6), false),
+            Field::new("qty", DataType::Decimal128(10, 2), false),
+        ]);
+        assert!(matches!(
+            Layout::parse(&bad_price_schema),
+            Err(Error::UnsupportedSchema(_))
+        ));
+
+        let bad_qty_schema = Schema::new(vec![
+            Field::new("ts", DataType::Int64, false),
+            Field::new("side_is_bid", DataType::Boolean, false),
+            Field::new("price", DataType::Decimal128(10, 2), false),
+            Field::new("qty", DataType::Decimal128(2, 6), false),
+        ]);
+        assert!(matches!(
+            Layout::parse(&bad_qty_schema),
+            Err(Error::UnsupportedSchema(_))
+        ));
+
+        // Boundary positive control: scale == precision (e.g. Decimal128(6, 6)) is valid.
+        let ok_schema = Schema::new(vec![
+            Field::new("ts", DataType::Int64, false),
+            Field::new("side_is_bid", DataType::Boolean, false),
+            Field::new("price", DataType::Decimal128(6, 6), false),
+            Field::new("qty", DataType::Decimal128(6, 6), false),
+        ]);
+        assert!(Layout::parse(&ok_schema).is_ok());
     }
 }

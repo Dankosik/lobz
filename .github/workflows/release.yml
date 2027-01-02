@@ -1,0 +1,245 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_WARNINGS: deny
+
+jobs:
+  preflight:
+    name: Preflight version and conformance checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Validate tag matches Cargo.toml and python/Cargo.toml versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os, pathlib, re, tomllib
+
+          root_cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          py_cargo = tomllib.loads(pathlib.Path("python/Cargo.toml").read_text(encoding="utf-8"))
+
+          root_ver = root_cargo["package"]["version"]
+          py_ver = py_cargo["package"]["version"]
+          if root_ver != py_ver:
+              raise SystemExit(
+                  f"Version mismatch: Cargo.toml={root_ver!r} != python/Cargo.toml={py_ver!r}"
+              )
+
+          pyproject_path = pathlib.Path("pyproject.toml")
+          if pyproject_path.exists():
+              pyproj = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+              proj_ver = pyproj.get("project", {}).get("version")
+              if proj_ver is not None and proj_ver != root_ver:
+                  raise SystemExit(
+                      f"Version mismatch: pyproject.toml={proj_ver!r} != Cargo.toml={root_ver!r}"
+                  )
+
+          ref_type = os.environ.get("GITHUB_REF_TYPE", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          if ref_type == "tag":
+              if not re.fullmatch(r"v\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", ref_name):
+                  raise SystemExit(f"Release tag {ref_name!r} is not valid vX.Y.Z semver")
+              expected_tag = f"v{root_ver}"
+              if ref_name != expected_tag:
+                  raise SystemExit(
+                      f"Tag mismatch: tag={ref_name!r} != expected {expected_tag!r}"
+                  )
+              print(f"Verified tag {ref_name} matches Cargo.toml and python/Cargo.toml ({root_ver})")
+          else:
+              print(
+                  f"Non-tag dispatch ({ref_type}:{ref_name}); verified internal versions match ({root_ver})"
+              )
+          PY
+      - name: Test (all features, locked)
+        run: cargo test --all-features --locked
+      - name: Test (no default features, locked)
+        run: cargo test --no-default-features --locked
+      - name: Conformance tests (locked)
+        run: cargo test --test conformance --locked
+
+  publish-crates:
+    name: Publish crate to crates.io
+    needs: [preflight]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # Bootstrap note: crates.io OIDC Trusted Publishing requires an initial one-time
+      # manual `cargo publish` to claim `lobz`, after which this workflow and the
+      # `crates-io` environment are authorized as a Trusted Publisher on crates.io.
+      - name: Mint short-lived crates.io OIDC token
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish lobz crate
+        run: cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  build-wheels:
+    name: Build wheels (${{ matrix.os }} / ${{ matrix.target }})
+    needs: [preflight]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64
+            manylinux: "2_28"
+          - os: ubuntu-24.04-arm
+            target: aarch64
+            manylinux: "2_28"
+          - os: macos-15
+            target: aarch64
+          - os: macos-15-intel
+            target: x86_64
+          - os: windows-latest
+            target: x64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Python wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          args: --release --out dist --compatibility pypi
+          sccache: true
+      - name: Smoke-test produced wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          test_file="$(python -c 'import pathlib; print(pathlib.Path("python/tests/test_lobz_py.py").resolve())')"
+          wheels=(dist/*.whl)
+          test "${#wheels[@]}" -ge 1
+          wheel_path="$(python -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve())' "${wheels[0]}")"
+
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+
+          python -m venv "$tmp_dir/venv"
+          if [ -x "$tmp_dir/venv/Scripts/python.exe" ]; then
+            venv_py="$tmp_dir/venv/Scripts/python.exe"
+          else
+            venv_py="$tmp_dir/venv/bin/python"
+          fi
+
+          "$venv_py" -m pip install --upgrade pip
+          "$venv_py" -m pip install "$wheel_path" polars pyarrow duckdb pytest
+
+          cd "$tmp_dir"
+          "$venv_py" -c 'import duckdb, lobz, polars, pyarrow; print("Smoke-testing wheel:", lobz.__file__, lobz.__version__, "polars", polars.__version__, "pyarrow", pyarrow.__version__, "duckdb", duckdb.__version__)'
+          "$venv_py" -m pytest -v -rs "$test_file"
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.os }}-${{ matrix.target }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  build-sdist:
+    name: Build and smoke-test source distribution
+    needs: [preflight]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build sdist
+        uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      - name: Smoke-test install from extracted sdist
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+
+          sdist_files=(dist/lobz-*.tar.gz)
+          test "${#sdist_files[@]}" -eq 1
+          tar -xzf "${sdist_files[0]}" -C "$tmp_dir"
+
+          extracted_dirs=("$tmp_dir"/lobz-*)
+          test "${#extracted_dirs[@]}" -eq 1
+          src_dir="${extracted_dirs[0]}"
+
+          python -m venv "$tmp_dir/venv"
+          "$tmp_dir/venv/bin/python" -m pip install --upgrade pip
+          "$tmp_dir/venv/bin/python" -m pip wheel --no-deps --wheel-dir "$tmp_dir/wheels" "$src_dir"
+
+          wheels=("$tmp_dir"/wheels/lobz-*.whl)
+          test "${#wheels[@]}" -eq 1
+          "$tmp_dir/venv/bin/python" -m pip install "${wheels[0]}" polars pyarrow duckdb pytest
+
+          test_file="$GITHUB_WORKSPACE/python/tests/test_lobz_py.py"
+          cd "$tmp_dir"
+          "$tmp_dir/venv/bin/python" -c 'import duckdb, lobz, polars, pyarrow; print("Smoke-testing sdist:", lobz.__file__, lobz.__version__)'
+          "$tmp_dir/venv/bin/pytest" -v -rs "$test_file"
+      - name: Upload sdist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish-pypi:
+    name: Publish wheels and sdist to PyPI
+    needs: [publish-crates, build-wheels, build-sdist]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/lobz
+    permissions:
+      id-token: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Verify release artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          ls -la dist
+          wheels=(dist/*.whl)
+          sdists=(dist/*.tar.gz)
+          test "${#wheels[@]}" -ge 1
+          test "${#sdists[@]}" -eq 1
+      - name: Publish to PyPI via OIDC Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/

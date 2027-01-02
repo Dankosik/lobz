@@ -13,29 +13,122 @@ env:
   CARGO_BUILD_WARNINGS: deny
 
 jobs:
-  check:
-    name: Format, Clippy, and Tests (${{ matrix.os }})
+  rust:
+    name: Rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - name: Check formatting
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Check formatting (root)
         run: cargo fmt --all -- --check
+      - name: Check formatting (python)
+        run: cargo fmt --manifest-path python/Cargo.toml -- --check
       - name: Clippy (all features)
         run: cargo clippy --all-targets --all-features
       - name: Clippy (core only, no default features)
         run: cargo clippy --all-targets --no-default-features
-      - name: Test (core only)
+      - name: Clippy (python bindings)
+        run: cargo clippy --manifest-path python/Cargo.toml --all-targets
+      - name: Test (core only, no default features)
         run: cargo test --no-default-features
       - name: Test (all features)
         run: cargo test --all-features
-      - name: Doctests
+      - name: Doctests (all features)
         run: cargo test --doc --all-features
       - name: Synthetic benchmark smoke test (release)
+        if: runner.os != 'Windows'
         run: cargo run --release --no-default-features --example bench_synthetic
+      - name: Verify crates.io package hygiene
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo package --locked --no-verify
+
+  python:
+    name: Python ${{ matrix.python-version }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Create virtual environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv .venv
+          python -c 'import os, pathlib; v = pathlib.Path(".venv").resolve(); b = v / ("Scripts" if os.name == "nt" else "bin"); open(os.environ["GITHUB_ENV"], "a", encoding="utf-8").write(f"VIRTUAL_ENV={v}\n"); open(os.environ["GITHUB_PATH"], "a", encoding="utf-8").write(f"{b}\n")'
+      - name: Install Python build and test dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install "maturin>=1.9,<2.0" polars pyarrow duckdb pytest
+      - name: Build and install Python extension
+        run: maturin develop --release
+      - name: Verify test dependencies and run Python test suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -c 'import duckdb, lobz, polars, pyarrow; assert all(m is not None for m in (lobz, polars, pyarrow, duckdb)); print("Loaded:", lobz.__file__, "lobz", lobz.__version__, "polars", polars.__version__, "pyarrow", pyarrow.__version__, "duckdb", duckdb.__version__)'
+          pytest -v -rs python/tests/test_lobz_py.py
+
+  sdist-smoke:
+    name: Source distribution smoke test (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install maturin
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install "maturin>=1.9,<2.0"
+      - name: Build source distribution
+        run: maturin sdist --out dist
+      - name: Build and test extracted sdist outside repo
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+
+          sdist_files=(dist/lobz-*.tar.gz)
+          test "${#sdist_files[@]}" -eq 1
+          tar -xzf "${sdist_files[0]}" -C "$tmp_dir"
+
+          extracted_dirs=("$tmp_dir"/lobz-*)
+          test "${#extracted_dirs[@]}" -eq 1
+          src_dir="${extracted_dirs[0]}"
+
+          python -m venv "$tmp_dir/venv"
+          "$tmp_dir/venv/bin/python" -m pip install --upgrade pip
+          "$tmp_dir/venv/bin/python" -m pip wheel --no-deps --wheel-dir "$tmp_dir/wheels" "$src_dir"
+
+          wheels=("$tmp_dir"/wheels/lobz-*.whl)
+          test "${#wheels[@]}" -eq 1
+          "$tmp_dir/venv/bin/python" -m pip install "${wheels[0]}" polars pyarrow duckdb pytest
+
+          test_file="$GITHUB_WORKSPACE/python/tests/test_lobz_py.py"
+          cd "$tmp_dir"
+          "$tmp_dir/venv/bin/python" -c 'import duckdb, lobz, polars, pyarrow; print("Installed from sdist:", lobz.__file__, lobz.__version__, "polars", polars.__version__, "pyarrow", pyarrow.__version__, "duckdb", duckdb.__version__)'
+          "$tmp_dir/venv/bin/pytest" -v -rs "$test_file"

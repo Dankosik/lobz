@@ -1,15 +1,23 @@
+[workspace]
+members = [".", "python"]
+default-members = ["."]
+
 [package]
 name = "lobz"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.101"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Dankosik/lobz"
+documentation = "https://docs.rs/lobz"
 description = "Lossless compression codec and seekable archive format for Level-2 (L2) limit order-book update streams"
 keywords = ["compression", "orderbook", "lob", "market-data", "rans"]
 categories = ["compression", "encoding", "finance"]
 readme = "README.md"
-exclude = ["fuzz/"]
+exclude = ["fuzz/", "python/", "bench/", "pyproject.toml", ".github/", ".gitignore"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = ["arrow", "cli"]

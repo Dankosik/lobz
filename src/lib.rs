@@ -7,7 +7,7 @@
 //!   [`core::encode_book_with_mode`], [`core::decode_book`],
 //!   [`core::decode_events`], and [`core::decode_meta`] compress and restore
 //!   plain Rust slices or streaming L2 events in self-contained, CRC32-checked
-//!   `LOBC` v1 blocks.
+//!   `LOBC` blocks. Optimal writes v2, Fast writes v1, and readers accept both.
 //! - **Arrow tables & seekable `LOBZ` v1 containers (`feature = "arrow"`, enabled
 //!   by default):** [`Options::encode`], [`Options::encode_with_mode`],
 //!   [`Options::decode`], [`Options::decode_range`], [`Options::decode_events`],
@@ -112,9 +112,9 @@ mod container {
     /// Container layout produced by [`Options::encode`].
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Format {
-        /// One standalone `LOBP` v1 part (must fit configured row/byte limits).
+        /// One standalone `LOBP` part (must fit configured row/byte limits).
         Single,
-        /// A `LOBZ` v1 stream of independent `LOBP` v1 parts with a trailing
+        /// A `LOBZ` v1 stream of independent `LOBP` parts with a trailing
         /// `LOBX` time-range footer index and whole-file CRC32.
         Blocked,
     }
@@ -138,6 +138,7 @@ mod container {
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct FileInfo {
         pub format: Format,
+        /// The stored `LOBP` version for a single part or the outer `LOBZ` version for a container.
         pub version: u8,
         pub total_bytes: u64,
         pub total_rows: u64,
@@ -304,7 +305,7 @@ mod container {
         }
 
         /// Encodes a stream of Arrow [`RecordBatch`]es into `dst` in either
-        /// [`Format::Single`] (`LOBP` v1) or [`Format::Blocked`] (`LOBZ` v1 with
+        /// [`Format::Single`] (`LOBP` v2) or [`Format::Blocked`] (`LOBZ` v1 with
         /// `LOBX` seekable time index) using [`EncodeMode::Optimal`].
         ///
         /// Splits input batches at row boundaries independently of incoming batch
@@ -321,7 +322,8 @@ mod container {
         /// Same as [`Options::encode`], selecting [`EncodeMode::Optimal`] (2-pass)
         /// or [`EncodeMode::Fast`] (single-pass).
         ///
-        /// Both modes emit 100% wire-compatible `LOBP`/`LOBZ` v1 containers.
+        /// Optimal emits `LOBP` v2 parts and Fast emits v1 parts. The outer
+        /// `LOBZ` container uses v1 with both modes.
         pub fn encode_with_mode(
             self,
             batches: impl IntoIterator<Item = Result<RecordBatch>>,
@@ -508,7 +510,7 @@ mod container {
                         .map_err(|_| Error::LimitExceeded("LOBP part exceeds u32 length"))?;
                     Ok(FileInfo {
                         format: Format::Single,
-                        version: part::PART_VERSION,
+                        version: hdr.version,
                         total_bytes,
                         total_rows: u64::from(hdr.rows),
                         min_ts: hdr.min_ts,
@@ -574,7 +576,7 @@ mod container {
             }
         }
 
-        /// Decodes an entire `lobz` v1 or `LOBZ` v1 file, verifying container
+        /// Decodes an entire `LOBP` or `LOBZ` file, verifying container
         /// CRC32, footer integrity, per-part CRC32, and schema consistency across
         /// all parts.
         pub fn decode(
@@ -770,7 +772,7 @@ mod container {
             }
         }
 
-        /// Streams decoded [`BookEvent`] updates directly from a `LOBP` v1 or
+        /// Streams decoded [`BookEvent`] updates directly from a `LOBP` part or
         /// `LOBZ` v1 archive without constructing Arrow `RecordBatch`es or
         /// performing per-row `f64` divisions.
         ///
@@ -1017,7 +1019,7 @@ mod container {
         }
 
         /// Decodes per-part [`PartFrames`] metadata (headers, price-grid bounds,
-        /// and `Pcodec` frame headers) across an entire `LOBP` v1 or `LOBZ` v1
+        /// and `Pcodec` frame headers) across an entire `LOBP` or `LOBZ` v1
         /// archive while checking CRC32 and skipping vocabulary/`rANS` decoding.
         pub fn decode_meta(
             self,
@@ -1252,7 +1254,7 @@ mod container {
                     src.rewind()?;
                     let mut bytes = Vec::new();
                     read_part(&mut src, &mut bytes, total_bytes, self.max_bytes)?;
-                    let (stats, schema, _) = part::verify_part(
+                    let (hdr, _) = part::verify_part(
                         &bytes,
                         self.rows,
                         self.max_bytes,
@@ -1262,20 +1264,20 @@ mod container {
                         .map_err(|_| Error::LimitExceeded("LOBP part exceeds u32 length"))?;
                     Ok(FileInfo {
                         format: Format::Single,
-                        version: part::PART_VERSION,
+                        version: hdr.version,
                         total_bytes,
-                        total_rows: u64::from(stats.rows),
-                        min_ts: stats.min_ts,
-                        max_ts: stats.max_ts,
-                        schema,
+                        total_rows: u64::from(hdr.rows),
+                        min_ts: hdr.min_ts,
+                        max_ts: hdr.max_ts,
+                        schema: hdr.schema,
                         parts: vec![PartMeta {
                             offset: 0,
                             len,
-                            rows: stats.rows,
-                            min_ts: stats.min_ts,
-                            max_ts: stats.max_ts,
+                            rows: hdr.rows,
+                            min_ts: hdr.min_ts,
+                            max_ts: hdr.max_ts,
                         }],
-                        symbols: stats.symbols,
+                        symbols: hdr.symbols,
                     })
                 }
                 CONTAINER_MAGIC => {
@@ -1309,18 +1311,18 @@ mod container {
                             Ok(Some((part_idx, meta)))
                         },
                         |(part_idx, meta), scratch, bytes| {
-                            let (stats, part_schema, part_crc) =
+                            let (hdr, part_crc) =
                                 part::verify_part(bytes, self.rows, self.max_bytes, scratch)?;
-                            if stats.rows != meta.rows
-                                || stats.min_ts != meta.min_ts
-                                || stats.max_ts != meta.max_ts
+                            if hdr.rows != meta.rows
+                                || hdr.min_ts != meta.min_ts
+                                || hdr.max_ts != meta.max_ts
                             {
                                 return Err(Error::corrupt(
                                     "decoded part metadata mismatches LOBZ footer",
                                 ));
                             }
-                            index.verify_part_symbols(part_idx, &stats.symbols)?;
-                            Ok((meta, part_schema, part_crc, stats.symbols))
+                            index.verify_part_symbols(part_idx, &hdr.symbols)?;
+                            Ok((meta, hdr.schema, part_crc, hdr.symbols))
                         },
                         |(meta, part_schema, part_crc, part_symbols), _| {
                             check_schema_ref(&mut schema, &part_schema)?;

@@ -1,12 +1,16 @@
-//! Wire-format conformance tests pinning exact binary fixtures for `LOBC` v1,
-//! `lobz` v1, and `LOBZ` v1 (with `LOBX` seekable footer index).
+//! Pin the v2 writer and verify v1 and v2 readers for standalone `LOBC` blocks,
+//! standalone `LOBP` parts and parts in a seekable `LOBZ` v1 container.
 //!
-//! To regenerate fixtures intentionally after a format version bump:
-//! `LOBZ_WRITE_FIXTURES=1 cargo test --test conformance`
+//! Regenerate only the Optimal writer's fixtures with
+//! `LOBZ_WRITE_FIXTURES=1 cargo test --locked --test conformance`.
 
 use lobz::{
-    Result,
-    core::{BookSlice, decode_book, decode_events, decode_meta, encode_book},
+    EncodeMode, Result,
+    core::{
+        BookSlice, Scratch, TicksBookSlice, decode_book_with, decode_events, decode_meta,
+        decode_ticks_with, encode_book, encode_book_with_mode, encode_ticks,
+        encode_ticks_with_mode,
+    },
 };
 use std::{fs, path::Path};
 
@@ -100,9 +104,9 @@ fn assert_or_write_fixture(rel: &str, generated: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn golden_lobc_v1_conformance() -> Result<()> {
+fn golden_lobc_conformance() -> Result<()> {
     let data = canonical_dataset();
-    let encoded = encode_book(&BookSlice {
+    let input = BookSlice {
         ts: &data.ts,
         cts: Some(&data.cts),
         u: Some(&data.u),
@@ -111,10 +115,82 @@ fn golden_lobc_v1_conformance() -> Result<()> {
         is_bid: &data.is_bid,
         price: &data.price,
         qty: &data.qty,
-    })?;
-    let fixture = assert_or_write_fixture("tests/fixtures/golden_core.lobc", &encoded);
+    };
+    let encoded = encode_book(&input)?;
+    let fixture = assert_or_write_fixture("tests/fixtures/golden_core_v2.lobc", &encoded);
+    let legacy = include_bytes!("fixtures/golden_core.lobc");
+    // Both frequency layouts must remain readable after the other used the same buffers.
+    let mut scratch = Scratch::default();
+    assert_eq!(
+        encode_book_with_mode(&input, EncodeMode::Fast, &mut scratch)?,
+        legacy.as_slice()
+    );
+    check_core(&data, &fixture, [2, 0x80, 0, 0], &mut scratch)?;
+    check_core(&data, legacy, [1, 0, 0, 0], &mut scratch)?;
+    check_core(&data, &fixture, [2, 0x80, 0, 0], &mut scratch)
+}
 
-    let decoded = decode_book(&fixture, 128)?;
+#[test]
+fn golden_quantity_history_and_decimal_tails() -> Result<()> {
+    // Both versions produce the same body on the short canonical input.
+    // Use interior prices, repeats, returns, removals and varying lot steps.
+    let mut ts = Vec::new();
+    let mut prices = Vec::new();
+    let mut amounts = Vec::new();
+    for frame in 0..192_u64 {
+        for depth in 0..8 {
+            ts.push(frame as i64);
+            prices.push(10_000 - depth);
+            let base = 100_000 + 790 * (frame / 8) + 230 * depth;
+            amounts.push(match frame % 8 {
+                0 | 1 | 4 => base,
+                2 => base + 310,
+                3 => base + 920,
+                5 => base + 170,
+                6 => base + 5_000 + u64::from(depth == 0),
+                _ => 0,
+            });
+        }
+    }
+    let sides = vec![true; ts.len()];
+    let input = TicksBookSlice {
+        ts: &ts,
+        cts: None,
+        u: None,
+        seq: None,
+        is_snapshot: None,
+        is_bid: &sides,
+        p_scale: 2,
+        q_scale: 3,
+        price_ticks: &prices,
+        qty_lots: &amounts,
+    };
+    let mut scratch = Scratch::default();
+    let current = assert_or_write_fixture("tests/fixtures/history_v2.lobc", &encode_ticks(&input)?);
+    let legacy = include_bytes!("fixtures/history_v1.lobc");
+    let fast = encode_ticks_with_mode(&input, EncodeMode::Fast, &mut scratch)?;
+    assert_eq!(fast, legacy.as_slice());
+    assert_ne!(
+        &current[12..current.len() - 4],
+        &legacy[12..legacy.len() - 4]
+    );
+    for block in [current.as_slice(), legacy.as_slice(), current.as_slice()] {
+        let out = decode_ticks_with(block, ts.len(), &mut scratch)?;
+        assert_eq!(out.ts, ts);
+        assert_eq!(out.price_ticks, prices);
+        assert_eq!(out.qty_lots, amounts);
+    }
+    Ok(())
+}
+
+fn check_core(
+    data: &FixtureData,
+    fixture: &[u8],
+    header: [u8; 4],
+    scratch: &mut Scratch,
+) -> Result<()> {
+    assert_eq!(fixture[4..8], header);
+    let decoded = decode_book_with(fixture, 128, scratch)?;
     assert_eq!(decoded.ts, data.ts);
     assert_eq!(decoded.cts, data.cts);
     assert_eq!(decoded.u, data.u);
@@ -129,7 +205,7 @@ fn golden_lobc_v1_conformance() -> Result<()> {
     }
 
     let mut ev_count = 0usize;
-    let hdr = decode_events(&fixture, 128, |ev| {
+    let hdr = decode_events(fixture, 128, |ev| {
         assert_eq!(ev.ts, data.ts[ev_count]);
         assert_eq!(ev.cts, data.cts[ev_count]);
         assert_eq!(ev.u, data.u[ev_count]);
@@ -142,7 +218,7 @@ fn golden_lobc_v1_conformance() -> Result<()> {
         Ok(())
     })?;
     assert_eq!(ev_count, data.ts.len());
-    let meta = decode_meta(&fixture, 128)?;
+    let meta = decode_meta(fixture, 128)?;
     assert_eq!(meta.header(), hdr);
     assert_eq!(meta.frames.len(), 16);
     Ok(())
@@ -150,7 +226,7 @@ fn golden_lobc_v1_conformance() -> Result<()> {
 
 #[cfg(feature = "arrow")]
 #[test]
-fn golden_lobz_and_lobz_v1_conformance() -> Result<()> {
+fn golden_arrow_conformance() -> Result<()> {
     let data = canonical_dataset();
     let schema = Arc::new(Schema::new(vec![
         Field::new("exchange", DataType::Utf8, false),
@@ -188,22 +264,11 @@ fn golden_lobz_and_lobz_v1_conformance() -> Result<()> {
         ],
     )?;
 
-    // 1. Standalone lobz v1 fixture
     let mut single_bytes = Vec::new();
     Options::default().encode([Ok(batch.clone())], &mut single_bytes, Format::Single)?;
     let single_fixture =
-        assert_or_write_fixture("tests/fixtures/golden_single.lobp", &single_bytes);
-    let info_s = Options::default().verify(Cursor::new(&single_fixture))?;
-    assert_eq!(info_s.format, Format::Single);
-    assert_eq!(info_s.total_rows, 64);
-    let mut single_out = Vec::new();
-    Options::default().decode(Cursor::new(&single_fixture), |b| {
-        single_out.push(b);
-        Ok(())
-    })?;
-    assert_eq!(single_out, vec![batch.clone()]);
+        assert_or_write_fixture("tests/fixtures/golden_single_v2.lobp", &single_bytes);
 
-    // 2. Blocked LOBZ v1 fixture (2 parts of 32 rows each, with LOBX footer index)
     let opts = Options {
         workers: 1,
         rows: 32,
@@ -212,24 +277,103 @@ fn golden_lobz_and_lobz_v1_conformance() -> Result<()> {
     let mut blocked_bytes = Vec::new();
     opts.encode([Ok(batch.clone())], &mut blocked_bytes, Format::Blocked)?;
     let blocked_fixture =
-        assert_or_write_fixture("tests/fixtures/golden_blocked.lobz", &blocked_bytes);
-    let info_b = opts.verify(Cursor::new(&blocked_fixture))?;
+        assert_or_write_fixture("tests/fixtures/golden_blocked_v2.lobz", &blocked_bytes);
+    check_arrow(
+        &data,
+        &batch,
+        opts,
+        &single_fixture,
+        &blocked_fixture,
+        [2, 0x80, 0, 0],
+    )?;
+    check_arrow(
+        &data,
+        &batch,
+        opts,
+        include_bytes!("fixtures/golden_single.lobp"),
+        include_bytes!("fixtures/golden_blocked.lobz"),
+        [1, 0, 0, 0],
+    )?;
+
+    // Both previous writers produced the same bytes on this short input.
+    single_bytes.clear();
+    blocked_bytes.clear();
+    Options::default().encode_with_mode(
+        [Ok(batch.clone())],
+        &mut single_bytes,
+        Format::Single,
+        EncodeMode::Fast,
+    )?;
+    opts.encode_with_mode(
+        [Ok(batch.clone())],
+        &mut blocked_bytes,
+        Format::Blocked,
+        EncodeMode::Fast,
+    )?;
+    assert_eq!(
+        single_bytes,
+        include_bytes!("fixtures/golden_single.lobp").as_slice()
+    );
+    assert_eq!(
+        blocked_bytes,
+        include_bytes!("fixtures/golden_blocked.lobz").as_slice()
+    );
+    check_arrow(
+        &data,
+        &batch,
+        opts,
+        &single_bytes,
+        &blocked_bytes,
+        [1, 0, 0, 0],
+    )
+}
+
+#[cfg(feature = "arrow")]
+fn check_arrow(
+    data: &FixtureData,
+    batch: &RecordBatch,
+    opts: Options,
+    single_fixture: &[u8],
+    blocked_fixture: &[u8],
+    part_header: [u8; 4],
+) -> Result<()> {
+    let single = Options::default();
+    assert_eq!(single_fixture[4..8], part_header);
+    let info_s = single.verify(Cursor::new(single_fixture))?;
+    assert_eq!(info_s.format, Format::Single);
+    assert_eq!(info_s.version, part_header[0]);
+    assert_eq!(single.inspect(Cursor::new(single_fixture))?, info_s);
+    assert_eq!(info_s.total_rows, 64);
+    let mut single_out = Vec::new();
+    single.decode(Cursor::new(single_fixture), |b| {
+        single_out.push(b);
+        Ok(())
+    })?;
+    assert_eq!(single_out.as_slice(), std::slice::from_ref(batch));
+
+    let info_b = opts.verify(Cursor::new(blocked_fixture))?;
     assert_eq!(info_b.format, Format::Blocked);
+    assert_eq!(info_b.version, 1);
+    assert_eq!(opts.inspect(Cursor::new(blocked_fixture))?, info_b);
     assert_eq!(info_b.parts.len(), 2);
     assert_eq!(info_b.total_rows, 64);
+    for part in &info_b.parts {
+        let start = part.offset as usize + 4;
+        assert_eq!(blocked_fixture[start..start + 4], part_header);
+    }
 
     let mut blocked_out = Vec::new();
-    opts.decode(Cursor::new(&blocked_fixture), |b| {
+    opts.decode(Cursor::new(blocked_fixture), |b| {
         blocked_out.push(b);
         Ok(())
     })?;
     let combined = arrow_select::concat::concat_batches(batch.schema_ref(), &blocked_out)?;
-    assert_eq!(combined, batch);
+    assert_eq!(&combined, batch);
 
     // Verify indexed range read against second part only.
     let mut ranged = Vec::new();
     opts.decode_range(
-        Cursor::new(&blocked_fixture),
+        Cursor::new(blocked_fixture),
         Some(1_748_736_000_800),
         Some(1_748_736_001_500),
         |b| {
@@ -241,10 +385,7 @@ fn golden_lobz_and_lobz_v1_conformance() -> Result<()> {
     assert_eq!(ranged[0], batch.slice(32, 32));
 
     // Verify decode_events and decode_meta against golden LOBP and LOBZ fixtures.
-    for (fixture, read_opts) in [
-        (&single_fixture, Options::default()),
-        (&blocked_fixture, opts),
-    ] {
+    for (fixture, read_opts) in [(single_fixture, single), (blocked_fixture, opts)] {
         let mut ev_i = 0usize;
         read_opts.decode_events(Cursor::new(fixture), |ev| {
             assert_eq!(ev.ts, data.ts[ev_i]);
@@ -261,6 +402,29 @@ fn golden_lobz_and_lobz_v1_conformance() -> Result<()> {
             Ok(())
         })?;
         assert_eq!(total_frames, 16);
+    }
+    // Retagging the version alone or toggling the extended contexts bit is invalid.
+    // Bit 0 is assigned to multi-book encoding. Bit 2 remains reserved.
+    let [version, flags, ..] = part_header;
+    let other_version = if version == 1 { 2 } else { 1 };
+    for (offset, value) in [
+        (4, 0),
+        (4, 3),
+        (4, other_version),
+        (5, flags ^ 0x80),
+        (5, flags | 2),
+        (5, flags | 4),
+        (6, 1),
+        (7, 1),
+    ] {
+        let mut bytes = single_fixture.to_vec();
+        bytes[offset] = value;
+        let end = bytes.len() - 4;
+        let crc = crc32fast::hash(&bytes[..end]);
+        bytes[end..].copy_from_slice(&crc.to_le_bytes());
+        assert!(single.inspect(Cursor::new(&bytes)).is_err());
+        assert!(single.verify(Cursor::new(&bytes)).is_err());
+        assert!(single.decode(Cursor::new(&bytes), |_| Ok(())).is_err());
     }
     Ok(())
 }

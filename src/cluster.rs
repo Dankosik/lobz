@@ -17,7 +17,7 @@ const LOG2_Q16_LUT: [u64; 65] = [
 
 /// Deterministic fixed-point `log2(x) * 65536` for `x >= 1` (max error < 5e-5 bits).
 #[inline]
-fn log2_q16(x: u64) -> u64 {
+const fn log2_q16(x: u64) -> u64 {
     debug_assert!(x >= 1);
     let e = x.ilog2();
     let norm = if e >= 16 {
@@ -30,13 +30,24 @@ fn log2_q16(x: u64) -> u64 {
     let rem = frac & 0x3FF;
     let lo = LOG2_Q16_LUT[idx];
     let hi = LOG2_Q16_LUT[idx + 1];
-    (u64::from(e) << 16) + lo + (((hi - lo) * rem) >> 10)
+    ((e as u64) << 16) + lo + (((hi - lo) * rem) >> 10)
 }
 
 #[inline]
 fn xlog2x_q16(x: u64) -> i128 {
-    if x <= 1 {
-        0
+    // The same small counts recur throughout sparse merges. The lookup is
+    // bit-identical to the fixed-point expression below.
+    static SMALL: [u32; 1024] = {
+        let mut entries = [0; 1024];
+        let mut i = 1;
+        while i < entries.len() {
+            entries[i] = (i as u64 * log2_q16(i as u64)) as u32;
+            i += 1;
+        }
+        entries
+    };
+    if x < SMALL.len() as u64 {
+        i128::from(SMALL[x as usize])
     } else {
         i128::from(x) * i128::from(log2_q16(x))
     }

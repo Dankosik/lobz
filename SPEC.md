@@ -1,12 +1,31 @@
-# lobz Binary Format Specification (Draft v1)
+# lobz Binary Format Specification (Draft v2)
 
 > **Draft status:** `lobz` is currently a source-only pre-release. Wire layouts
 > may evolve before a tagged release; any breaking change increments the format
 > version byte.
 
-This document specifies the exact wire representation for **LOBZ v1** seekable
-multi-part containers (with the **LOBX** time-range footer index), **LOBP v1**
-standalone Arrow parts, and **LOBC v1** standalone Arrow-free core blocks.
+The reader accepts both versions of the standalone **LOBC** core block and
+the **LOBP** Arrow part. The writer selects the version by encoding mode.
+
+| Encoding mode | Version byte | LOBC flags | LOBP flags, single book | LOBP flags, multiple books |
+|---|---:|---:|---:|---:|
+| `Optimal` (default, two passes) | 2 | `0x80` | `0x80` | `0x81` |
+| `Fast` (one pass) | 1 | `0x00` | `0x00` | `0x01` |
+
+Bit 7 (`0x80`) selects the extended context layout and MUST be set exactly
+when the version is 2. Bit 0 (`0x01`, `PART_FLAG_MULTI_BOOK`) is defined only
+for LOBP. Decoders MUST reject all other version and flag combinations,
+including a version 2 header without bit 7. Both reserved bytes MUST be zero.
+
+Here v1 means the draft at `cfd1f4a`, including `body_flags` and the
+multi-book part flag. Compatibility excludes earlier layouts without
+`body_flags` and private experimental formats. Readers that support only
+v1 cannot open a v2 part or block.
+
+The **LOBZ v1** seekable container and its **LOBX** time-range footer retain
+their original layout. Each enclosed part carries its own version byte.
+`FileInfo.version` reports the stored part version for a standalone file and
+the outer container version for a blocked file.
 
 All multi-byte integers are **little-endian** unless explicitly stated
 otherwise. All checksums use **CRC-32 (IEEE 802.3 / `crc32fast`)**.
@@ -19,7 +38,7 @@ count, non-canonical padding, or unconsumed trailing byte.
 
 ## 1. Container Layer: `LOBZ` v1 (`Format::Blocked`, `.lobz`)
 
-A `LOBZ` v1 file stores one or more independent `LOBP` v1 parts sequentially,
+A `LOBZ` v1 file stores one or more independent `LOBP` parts sequentially,
 followed by a `LOBX` seekable footer index and a whole-file CRC-32 checksum.
 Encoders write the file in a single forward streaming pass without seeking.
 
@@ -30,7 +49,7 @@ Encoders write the file in a single forward streaming pass without seeking.
 +-------------------------------------------------------------+
 | Part 0:                                                     |
 |   part_len: u32 LE                                          |
-|   part_bytes: [u8; part_len]    (complete LOBP v1 part)     |
+|   part_bytes: [u8; part_len]    (complete LOBP part)        |
 +-------------------------------------------------------------+
 | ...                                                         |
 | Part K-1:                                                   |
@@ -78,26 +97,26 @@ Encoders write the file in a single forward streaming pass without seeking.
 
 ---
 
-## 2. Arrow Part Layer: `LOBP` v1 (`Format::Single`, `.lobp`)
+## 2. Arrow Part Layer: `LOBP` (`Format::Single`, `.lobp`)
 
-Each `LOBP` v1 part is completely self-contained (no cross-part dictionary or
+Each `LOBP` part is completely self-contained (no cross-part dictionary or
 order-book state).
 
 ```
 [0..4]     magic:      "LOBP" (4 B)
-[4]        version:    1 (u8)
-[5]        flags:      u8 (bit 0 = PART_FLAG_MULTI_BOOK; bits 1..=7 MUST be 0)
+[4]        version:    1 or 2 (u8)
+[5]        flags:      u8 (see version and flag table above)
 [6..8]     reserved:   0 (u16 LE)
 [8..12]    rows:       u32 LE (1..=i32::MAX)
 [12..20]   min_ts:     i64 LE (minimum primary timestamp in this part)
 [20..28]   max_ts:     i64 LE (maximum primary timestamp in this part, >= min_ts)
 [28..32]   schema_len: u32 LE
 [32..]     schema_ipc: [u8; schema_len]   (Arrow IPC MetadataV5 Schema message)
-           If flags == 0 (single-book):
+           If flags & PART_FLAG_MULTI_BOOK == 0 (single-book):
              constants:  For each extra Utf8 column in schema field order:
                            len: u32 LE, utf8_bytes: [u8; len]
              core_body:  See Section 4
-           If flags == PART_FLAG_MULTI_BOOK (multi-book, num_books >= 2):
+           If flags & PART_FLAG_MULTI_BOOK != 0 (multi-book, num_books >= 2):
              book_strings: See Section 2.1
              multi_body:   See Section 4.6
 [end-4..]  part_crc32: u32 LE (CRC-32 over all preceding bytes of the part)
@@ -105,7 +124,7 @@ order-book state).
 
 ### Supported Arrow Column Roles
 
-A valid `LOBP` v1 Arrow schema contains unique column names, zero nulls, and:
+A valid `LOBP` Arrow schema contains unique column names, zero nulls, and:
 
 - **Primary timestamp (required):** `ts` or `timestamp` (`Int64` or `Timestamp`).
 - **Side (required):** `side` (`Utf8`, `LargeUtf8`, or `Utf8View`; values `"bid"` or `"ask"`) or `side_is_bid` (`Boolean`).
@@ -118,9 +137,9 @@ A valid `LOBP` v1 Arrow schema contains unique column names, zero nulls, and:
   - Snapshot indicator: `is_snapshot` (`Boolean`); defaults to `false`.
 - **Additional columns:** Allowed as `Utf8`, `LargeUtf8`, or `Utf8View` metadata columns (for example,
   `exchange` and `symbol`). When every extra string column is constant across
-  all rows in a part, the part uses single-book encoding (`flags = 0`). When
+  all rows in a part, the part uses single-book encoding (bit 0 clear). When
   any extra string column varies within a part, each distinct tuple of extra
-  string values defines an independent logical book (`flags = PART_FLAG_MULTI_BOOK`).
+  string values defines an independent logical book (bit 0 set).
 
 ### 2.1 Multi-Book String Table (`book_strings`)
 
@@ -141,14 +160,14 @@ For each extra Utf8 column in schema order:
 
 ---
 
-## 3. Standalone Core Envelope: `LOBC` v1 (Arrow-Free, `.lobc`)
+## 3. Standalone Core Envelope: `LOBC` (Arrow-Free, `.lobc`)
 
 For callers using `--no-default-features` (`lobz::core::encode_book` / `decode_book`):
 
 ```
 [0..4]     magic:      "LOBC" (4 B)
-[4]        version:    1 (u8)
-[5]        flags:      0 (u8, reserved)
+[4]        version:    1 or 2 (u8)
+[5]        flags:      0x00 for v1 or 0x80 for v2 (u8)
 [6..8]     reserved:   0 (u16 LE)
 [8..12]    rows:       u32 LE (1..=i32::MAX)
 [12..]     core_body:  See Section 4
@@ -204,7 +223,12 @@ arg_ans:       [u8; arg_ans_len]   (4-way interleaved 12-bit rANS stream, Sectio
 
 ### 4.1 Frame Metadata (`meta_bytes`) and Snapshot-Diff Counts (`diff_bytes`)
 
-Encodes `F` frames (`0 <= F <= rows`, sum of `bids + asks == rows`):
+Each book has its own metadata stream of `F` frames. Their bid and ask counts
+sum to the number of rows in that book. The enclosing version determines the
+allowed modes. When reading v1, the decoder MUST reject modes marked v2.
+For a frame with `total = bids + asks`, `count_group(total)` is `total`
+below 8 and `min(15, 5 + floor(log2(total)))` otherwise. The previous total
+for the first frame is 1.
 
 1. `frame_count: u32 LE`, `step: u64 LE` (dominant positive timestamp period, `>= 1`).
 2. **Primary timestamp `ts`:** 1-byte mode tag:
@@ -216,22 +240,50 @@ Encodes `F` frames (`0 <= F <= rows`, sum of `bids + asks == rows`):
    - `0`: lane of `bids | (snap << 32)`, followed by 16-bucket grouped lanes of `asks` conditioned on `min(bids, 2)`.
    - `1`: separate `snap` lane (`0` or `1`), followed by 16 causal length-prefixed buckets of `total - 1` conditioned on `count_group(prev_total)`, followed by 16-bucket grouped lanes of `bids` conditioned on `count_group(total)`.
    - `2`: separate `snap` lane (`0` or `1`), followed by 8 causal length-prefixed buckets of `bids` conditioned on `min(prev_bids, 3) + 4 * (prev_asks > 0)`, followed by 9 causal length-prefixed buckets of `asks` conditioned on `min(bids, 2) + 3 * min(prev_asks, 2)`.
+   - `3` (v2) uses the same `snap` lane and splits both mode 2 bucket sets
+     by repeated primary timestamps. Set `repeat = 1` if `i > 0` and
+     `ts[i] == ts[i-1]`, otherwise zero. Add `8 * repeat` to the bid bucket
+     index and `9 * repeat` to the ask bucket index. There are 16 bid buckets
+     and 18 ask buckets. In modes 2 and 3 both previous counts start at zero.
    - Every decoded frame MUST satisfy `snap <= 1` and `bids + asks >= 1`.
 4. **Latency `cts - ts`:** 1-byte mode tag:
    - `0`: single lane (`delta=true`).
    - `1`: 16-bucket grouped by `floor(log2(bids + asks)).min(7)` (`delta=true`).
    - `2`: first differences `lag[i] - lag[i-1]` in 16 buckets conditioned on `dt_group(ts[i] - ts[i-1])` (`0` if `dt == 0`, else `(1 + floor(log2(dt))).min(15)`).
+   - `3` (v2) stores the signed minimum lag in the book as an eight-byte
+     little-endian integer. The first prediction is zero. Each following
+     prediction is the maximum of that minimum and `cts[i-1] - ts[i]`
+     interpreted as signed. Store `lag[i] - prediction` without delta
+     coding in the same 16 buckets as mode 2. Add prediction and `ts[i]`
+     when reading. All differences and sums wrap at 64 bits, including
+     resets of either clock.
 5. **Update ID `u`:** single lane of first differences `u[i] - u[i-1]`.
 6. **Sequence `seq`:** 1-byte mode tag:
    - `0`: single lane of first differences.
-   - `1`: 16-bucket grouped by `((cts[i] - cts[i-1]) * 8 / step).min(15)`.
+   - `1` groups first differences into 16 buckets. Bucket `elapsed` is zero
+     for the first frame. Otherwise subtract successive `cts` values modulo
+     `2^64`, multiply by 8 with unsigned 64-bit saturation, divide by `step`
+     using integer division, and cap at 15.
    - `2`: same 16-bucket grouping of residuals after subtracting a rolling linear rate forecast from the past up to 33 frames.
    - `3`: residuals `dseq - (bids + asks)` in 16 buckets conditioned on `count_group(bids + asks)`.
+   - `4` (v2) stores the same wrapped residuals as mode 3 in bucket
+     `4 * floor(elapsed / 4) + size`. Use `elapsed` from mode 1. Set `size`
+     to 0, 1, 2 or 3 for totals of 1, 2–3, 4–8 or at least 9 respectively.
 
-Each metadata lane starts with a 1-byte encoding tag:
+The reference `Optimal` encoder uses count modes 0–2 for up to 32,768 frames.
+Above that it uses mode 3 if any adjacent timestamps repeat, otherwise mode 2.
+It considers sequence mode 4 on the longer inputs and always encodes an
+all-zero sequence in mode 0. For a choice among several modes on a long
+input, it probes 4,096 frames starting at `floor(F / 6)`. These thresholds
+guide encoding only. Decoding follows the stored tags.
+
+Empty lanes occupy zero bytes. Each nonempty metadata lane starts with a
+1-byte encoding tag.
 - `0`: constant lane — zigzag LEB128 varint `val` (all entries equal `val`).
-- `1`: raw zigzag LEB128 varints (exact lane length).
-- `3`: delta zigzag LEB128 varints (first element + wrapped `i64` first differences).
+- `1` stores a positive unsigned LEB128 unit followed by one zigzag LEB128
+  varint per element. Multiply each decoded value by the unit.
+- `3` uses the same unit prefix and stores the first element and wrapped
+  `i64` first differences. Accumulate before multiplying by the unit.
 - `2`: `len: u32 LE`, `unit: i64 LE (>= 1)`, followed by `len` bytes of a Pcodec standalone `i64` stream multiplied by `unit` on decode.
 - Causal length-prefixed buckets prepend `bucket_count: u32 LE` before each bucket's lane; bucket counts MUST sum to `F`.
 
@@ -256,10 +308,19 @@ Mapping between rank `r` and value `v`:
 
 ### 4.3 Stateful L2 Predictor (`levels.rs`)
 
-Maintains per side (`bid`, `ask`):
-- An active-level bitmap `Grid` over `0..price_span` (bids are indexed in reverse from best bid `span - 1 - price_idx`, asks from `price_idx`), tracking `min` (best active slot) and `max` (deepest active slot).
-- Per-level state: `last` quantity, `older` quantity, 12-entry FIFO `recent` of signed quantity deltas (`last - next`, reset on `v == 0`), and `previous` row index.
-- Shared 4,096-entry recent lot ring `Lots` observing every non-zero changed quantity and change magnitude.
+Each book maintains the following state.
+
+- Each side has its own active-level bitmap `Grid` over `0..price_span`.
+  Bid slots use `span - 1 - price_idx` and ask slots use `price_idx`.
+  Each grid tracks `min` (best active slot) and `max` (deepest active slot).
+- Each level tracks `last`, `older`, its previous coded row number and up to
+  12 reverse deltas, newest first. For a changed positive amount `q`, push
+  `last - q`, including the change from zero on creation. A repeat leaves
+  the delta history intact. A removal clears it. After every update set
+  `older` to the old `last`, then `last` to `q`. All fields start at zero.
+- One 4,096-entry recent lot ring `Lots` is shared by the two sides. On
+  a change, append the new amount if both old and new amounts are nonzero,
+  then append the absolute change.
 
 For each level update `(side, i)` within a frame:
 1. **Price code:**
@@ -276,11 +337,46 @@ For each level update `(side, i)` within a frame:
    - `4`: signed delta via vocabulary (`mag = dict.value(arg / 2)`, sign = `arg & 1`)
    - `5`: recent lot ring (`q = lots.get(arg)`)
    - `6`: signed delta via recent lot ring (`mag = lots.get(arg / 2)`, sign = `arg & 1`)
-   - `7`: close an opposite lifetime move (`q = level.last + level.recent[arg]`)
+   - `7` with argument 0 through 11 adds the selected reverse delta to
+     `level.last`. Unfilled delta slots contain zero.
+   - `7` with argument 12 through 22 (v2) restores the absolute quantity
+     from `arg - 10` changes ago at that price. Equivalently, add the first
+     `arg - 10` reverse deltas to the current quantity. This requires a
+     positive historical quantity. Repeated values do not advance this
+     history. An update to zero clears the history.
 
 ### 4.4 Symbol Tokenization, Context Lattice, and Clustered Frequency Tables
 
-There are `17,376` fixed contexts (`2,688` price + `12,288` command + `2,400` argument).
+Each version assigns contiguous context IDs in family order. Ranges exclude
+the upper bound. The family offsets apply to every book in the part.
+
+| Version | Price IDs | Command IDs | Argument IDs | Total |
+|---|---|---|---|---:|
+| v1 | `0..2688` | `2688..14976` | `14976..17376` | 17,376 |
+| v2 | `0..2688` | `2688..20352` | `20352..22752` | 22,752 |
+
+Use the state before updating the current level. Let `count` be the number
+of coded updates on this side of the frame (the diff count in snapshot-diff
+mode) and `i` the zero-based index within that side. Set `place` to 0 for
+a single update, 1 for the first of several, 2 for the last, or 3 for an
+interior update. Let `width(x)` be the binary width of `x` with `width(0) = 0`.
+The following inputs to the context indices in `src/model.rs` depend on the
+version.
+
+- **Price.** Compute `density = floor(log2(count))`. For v2 at `place = 3`,
+  use `floor(log2(count - i))`, including the current update. The packed
+  input to `index_price` is `density + 16 * previous_tag` for this side.
+- **Command.** Let `h` be the number of retained reverse deltas, capped at
+  12. For a zero `last`, use state 0 if `older` is zero or 1 otherwise.
+  For a positive `last`, set `w = min(floor(width(last) / 3), 6)`.
+  In v1, use `2 + w + 7 * (last < older)`. In v2, use `2 + w` for a new
+  level (`h <= 1`) and `9 + w + 7 * (last < older)` otherwise. This gives
+  16 states in v1 and 23 in v2, with 768 command contexts per state.
+- **Argument.** Use `place` except for tag 7 in v2. For that tag compute
+  `available = max(0, h - (last != older))`. A changed amount lets tag 1
+  restore the preceding amount, whereas a repeat makes that first slot
+  useful again. Replace `place` with 0, 1, 2 or 3 for `available` in
+  `0..=1`, `2`, `3..=5` or `6..=12` respectively.
 
 **Price-code tokenization (`v < 2^30`, `SMALL_PRICE = 64`, `b = 2`, `m = 1`):**
 - If `v < 64`: `symbol = v`, `0` tail bits.
@@ -299,7 +395,7 @@ Using `b = 1` for delta-argument contexts (`tag in {4, 6}`) and `b = 0` otherwis
   - `mid = (v >> b) & ((1 << n) - 1)` written least-significant-bit first into `tail_bytes`.
 
 **Clustered frequency section (`freq_bytes`):**
-Contexts are partitioned into `n_clusters` shared sparse probability tables (`<= 17,376`),
+Contexts are partitioned into `n_clusters` shared sparse probability tables (at most the version's context count),
 per-family default mappings (`default_clusters: [u16; 3]` for price, command, and
 argument families so default-mapped contexts take zero exception bytes), plus
 zero-bit constant mappings for single-symbol contexts:
@@ -310,11 +406,40 @@ zero-bit constant mappings for single-symbol contexts:
 - Five compact `u16` sub-tables (each prefixed by a 1-byte tag: `0` = empty,
   `1` = LEB128 varint length + values, `2` = `u32 LE` byte length + Pcodec
   standalone `u16` stream; no trailing bytes):
-  1. `active_deltas`: gap-1 delta-coded exception context IDs in `0..17376`.
+  1. `active_deltas`: gap-1 delta-coded exception context IDs below the version's context count.
   2. `active_map` (same length as `active_deltas`): `m < n_clusters` selects cluster `m`; `m in n_clusters..n_clusters+256` maps to constant symbol `m - n_clusters` (consumes no symbols from the rANS stream).
   3. `cl_k` (`n_clusters` entries): active symbol count `k` (`2..=256`) per cluster.
   4. `cl_sym_deltas` (`sum(cl_k)` entries): per cluster, `k` gap-1 delta-coded strictly increasing symbol values in `0..=255`.
   5. `cl_freqs` (`sum(cl_k) - n_clusters` entries): per cluster, `k - 1` strictly positive `u16` frequencies summing to `< 4096`; the final active symbol receives `4096 - sum`.
+
+#### Optional decimal tails (v2)
+
+The v1 frequency section MUST end after the fifth table. In v2 the writer can
+append byte `0xd1` followed by zero or more strictly increasing
+`u32 LE` exception indices, bounded by the section length. An index of zero
+or `u32::MAX` is invalid. All indices must be consumed. A single index
+sequence spans all books sharing the entropy streams, in coding order.
+
+For tags 3 and 4 with a nonempty tail let `b` be the number of protected bits,
+`r = v >> b` the rank and `D` the dictionary length. The ordinary symbol fixes
+the range `[L, L+W)` of ranks where `W = 2^n`. Only ranges with `L >= D`
+participate. Starting at zero, count just these tails. All other symbols
+and their tails retain their original meaning.
+
+For a participating tail without an exception, write the index of the
+multiple of ten in the range. Let `a = ceil((L-D)/10)` and
+`m = ceil((L-D+W)/10) - a`. Require `m > 0`. The rank is
+`D + 10*(a+j)` where `j` is the index. The sign of tag 4 remains in its symbol.
+Let `k = floor(log2(m))`, `s = 2^(k+1) - m`. If `j < s`, write `j` in
+`k` low-bit-first bits. Otherwise write `(j+s) >> 1` in that many bits,
+then bit `(j+s) & 1`. A single possible index takes no bits.
+
+An exception uses the original full-width tail. Immediately after each
+exception, if `3 * participating_count < 35 * exception_count` including
+the current tail, ordinary coding resumes for the rest of the part. Each
+aligned tail saves at least three bits and each exception address costs 32.
+If the first participating value misses the grid the writer omits this
+extension completely.
 
 ### 4.5 Three-Stream 4-Way Interleaved 12-Bit Sparse Alias-Table rANS (`price_ans`, `cmd_ans`, `arg_ans`)
 
@@ -412,6 +537,11 @@ model_bytes:     freq_bytes + tail_bits/tail_bytes + price_ans + cmd_ans + arg_a
 
 ## 5. Conformance Fixtures
 
-Binary conformance fixtures in `tests/fixtures/` (`golden_core.lobc`,
-`golden_single.lobp`, `golden_blocked.lobz`) pin the exact wire layout of Draft
-v1 across platforms.
+The original files `golden_core.lobc`, `golden_single.lobp` and
+`golden_blocked.lobz` in `tests/fixtures/` exercise v1 readers and pin
+the `Fast` writer. The fixtures
+`golden_core_v2.lobc`, `golden_single_v2.lobp` and `golden_blocked_v2.lobz`
+pin the bytes of the default `Optimal` writer. Both blocked fixtures have a v1
+container header. The additional `history_v1.lobc` and `history_v2.lobc`
+fixtures pin both payload layouts on the same sequence of integer ticks
+and lots. The v1 history fixture was produced by `Fast` at `cfd1f4a`.

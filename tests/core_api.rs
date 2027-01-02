@@ -4,9 +4,9 @@ use lobz::{
     Error, Result,
     core::{
         BookBbo, BookEvent, BookSlice, CORE_MAGIC, CORE_VERSION, EncodeMode, Frame, MAX_SCALE,
-        MAX_TICKS, Scratch, TicksBookSlice, decode_book, decode_events, decode_events_with,
-        decode_events_with_bbo, decode_meta, decode_ticks, encode_book, encode_book_with_mode,
-        encode_ticks, encode_ticks_with_mode,
+        MAX_TICKS, Scratch, TicksBookSlice, decode_book, decode_book_with, decode_events,
+        decode_events_with, decode_events_with_bbo, decode_meta, decode_ticks, encode_book,
+        encode_book_with_mode, encode_ticks, encode_ticks_with_mode,
     },
 };
 use proptest::prelude::*;
@@ -129,8 +129,11 @@ fn core_roundtrip_exercises_all_quantity_commands_and_ring_wrap() -> Result<()> 
         &mut scratch,
     )?;
 
-    for block in [&encoded, &encoded_fast] {
-        let decoded_fast_or_opt = decode_book(block, n)?;
+    assert_eq!(encoded[4..8], [2, 0x80, 0, 0]);
+    assert_eq!(encoded_fast[4..8], [1, 0, 0, 0]);
+    // Alternate versions on a populated decoder, including a return to the larger layout.
+    for block in [&encoded, &encoded_fast, &encoded] {
+        let decoded_fast_or_opt = decode_book_with(block, n, &mut scratch)?;
         assert_eq!(decoded_fast_or_opt.ts, ts);
         assert_eq!(decoded_fast_or_opt.cts, cts);
         assert_eq!(decoded_fast_or_opt.u, u);
@@ -521,16 +524,29 @@ fn core_rejects_header_mutations_truncation_and_trailing_bytes() -> Result<()> {
     }
 
     // Recomputing CRC after mutating version or reserved flags must still fail.
-    for (idx, val) in [(4usize, 2u8), (5, 1), (6, 1), (7, 1)] {
-        let mut mutated = encoded[..encoded.len() - 4].to_vec();
-        mutated[idx] = val;
-        let crc = crc32fast::hash(&mutated);
-        mutated.extend_from_slice(&crc.to_le_bytes());
-        std::assert_matches!(
-            decode_book(&mutated, 16),
-            Err(Error::CorruptData(_)),
-            "accepted header mutation at byte {idx}"
-        );
+    let legacy = include_bytes!("fixtures/golden_core.lobc");
+    for (source, other_version, flags) in [(encoded.as_slice(), 1, 0x80), (legacy.as_slice(), 2, 0)]
+    {
+        for (idx, val) in [
+            (4usize, 0u8),
+            (4, 3),
+            (4, other_version),
+            (5, flags ^ 0x80),
+            (5, flags | 1),
+            (6, 1),
+            (7, 1),
+        ] {
+            let mut mutated = source[..source.len() - 4].to_vec();
+            mutated[idx] = val;
+            let crc = crc32fast::hash(&mutated);
+            mutated.extend_from_slice(&crc.to_le_bytes());
+            std::assert_matches!(
+                decode_book(&mutated, 128),
+                Err(Error::CorruptData(_)),
+                "accepted header mutation at byte {idx}"
+            );
+            std::assert_matches!(decode_meta(&mutated, 128), Err(Error::CorruptData(_)));
+        }
     }
     Ok(())
 }
@@ -842,8 +858,12 @@ fn high_precision_scales_and_exact_ticks_api_roundtrip() -> Result<()> {
         qty_lots: &big_qtys,
     };
     let mut scratch = Scratch::default();
-    for mode in [EncodeMode::Optimal, EncodeMode::Fast] {
+    for (mode, header) in [
+        (EncodeMode::Optimal, [2, 0x80, 0, 0]),
+        (EncodeMode::Fast, [1, 0, 0, 0]),
+    ] {
         let enc = encode_ticks_with_mode(&ticks_slice, mode, &mut scratch)?;
+        assert_eq!(enc[4..8], header);
         let dec = decode_ticks(&enc, 16)?;
         assert_eq!(dec.p_scale, 18);
         assert_eq!(dec.q_scale, 18);

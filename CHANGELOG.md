@@ -4,15 +4,26 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- The default `Optimal` encoder now writes `LOBC` blocks and `LOBP` parts in
+  [draft v2](SPEC.md). It distinguishes new price levels, conditions price
+  codes on remaining updates, and uses quantity history for both reversals
+  and absolute returns. It also supports decimal-grid literals, queue-based
+  lag prediction, repeated timestamp groups for side counts, and sequence
+  residuals grouped by elapsed time and update count.
+- Readers accept both v2 and the v1 layout at `cfd1f4a`. Choose `Fast`
+  (`--fast` or `fast=True`) to keep writing v1 for older readers.
+  Both modes retain the v1 `LOBZ` container and `LOBX` index.
+
 ### Added
 - Standalone `lobz` Rust crate and CLI (Edition 2024, `#![forbid(unsafe_code)]`, dual `MIT OR Apache-2.0`).
 - Self-contained 3-stream 4-way interleaved 12-bit alias-table rANS entropy coder
   (`src/rans.rs`) with deterministic integer frequency quantization and exact
   sentinel EOF validation.
 - Arrow-free core L2 codec (`lobz::core::{encode_book, decode_book}`) with
-  `LOBC` v1 checksummed framing (`--no-default-features` depends only on `pco`,
+  `LOBC` checksummed framing (`--no-default-features` depends only on `pco`,
   `crc32fast`, `fearless_simd`, and `strength_reduce`).
-- Versioned `LOBP` v1 parts and `LOBZ` v1 seekable containers with an embedded
+- Versioned `LOBP` parts and `LOBZ` v1 seekable containers with an embedded
   `LOBX` per-part time-range footer index (`min_ts..=max_ts`) for O(1) metadata
   inspection (`Options::inspect`) and indexed time-window decoding
   (`Options::decode_range`).
@@ -72,8 +83,8 @@ All notable changes to this project will be documented in this file.
   `arrow-buffer` `StringArray::try_new` + 3-byte `parse_side_utf8` + periodic
   `is_constant_utf8`, and a lock-free `crossbeam-channel` bounded MPMC worker
   pool preserving exact emit order and bounded in-flight memory.
-- Golden binary conformance fixtures in `tests/fixtures/` updated to match the
-  Draft v1 wire specification (`SPEC.md`).
+- Golden binary conformance fixtures in `tests/fixtures/` cover both draft
+  wire versions (`SPEC.md`).
 
 ### Compression
 - **Deterministic MDL context clustering & zero-bit constant contexts (`src/cluster.rs`, `src/model.rs`, `src/rans.rs`, `SPEC.md`):**

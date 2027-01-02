@@ -129,9 +129,16 @@ def test_full_roundtrip_blocked_and_single(tmp_path: Path) -> None:
     assert single_parts[0]["offset"] == 0
     single_meta = lobz.info(str(single_path))
     assert single_meta["format"] == "single"
+    assert single_meta["version"] == 2
     assert single_meta["total_rows"] == len(df)
     assert lobz.verify(single_path) == single_meta
     assert pl.DataFrame(lobz.scan(single_path)).equals(df)
+
+    fast_single = tmp_path / "book_fast.lobp"
+    lobz.pack(df, fast_single, rows=10_000, single=True, fast=True)
+    assert lobz.info(fast_single)["version"] == 1
+    assert lobz.verify(fast_single) == lobz.info(fast_single)
+    assert pl.DataFrame(lobz.scan(fast_single)).equals(df)
 
     # Fast 1-pass mode produces a 100% valid, lossless LOBZ v1 file
     fast_path = tmp_path / "book_fast.lobz"

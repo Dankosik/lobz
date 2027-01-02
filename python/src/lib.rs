@@ -296,8 +296,8 @@ fn info(
 /// Encodes any Arrow `PyCapsule` stream object (`__arrow_c_stream__`) atomically
 /// into a `.lobz` (default) or `.lobp` (`single=True`) archive.
 ///
-/// Set `fast=True` to use the single-pass `EncodeMode::Fast` encoder (faster
-/// encoding with slightly larger output, 100% wire-compatible with LOBZ v1).
+/// Optimal writes v2 parts. Set `fast=True` for single-pass v1 parts.
+/// The blocked LOBZ container stays at v1 in both modes.
 #[pyfunction]
 #[allow(clippy::needless_pass_by_value)]
 #[pyo3(signature = (

@@ -4,6 +4,14 @@
 
 `lobz` models the live state of an order book — active price levels, best-price anchors, per-level quantity history, short-lived order cancellations, and recent lot sizes — then entropy-codes the residuals with a self-contained, deterministic 12-bit rANS coder and Pcodec metadata lanes.
 
+> **Choosing a format.** The default two-pass `Optimal` encoder writes `LOBC`
+> blocks and `LOBP` parts in v2. For readers that require the v1 layout at
+> `cfd1f4a`, use `EncodeMode::Fast`, `lobz pack --fast` or Python `fast=True`.
+> This reader supports both versions. The seekable `LOBZ` container stays
+> at v1 in both modes. See [the format specification](SPEC.md).
+
+The size and speed figures below were measured on earlier builds.
+
 - **~3.4× smaller than Parquet + Zstd-12** and **~1.6× smaller than Pcodec** on real multi-million-row exchange L2 feeds — bit-exact down to IEEE-754 `f64` bit patterns, plus exact integer ticks (`TicksBookSlice`), Arrow `Int64`/`UInt64`/`Decimal128` (`0..=18` decimals), and `Utf8View`/`LargeUtf8` columns.
 - **Universal L2 coverage (delta feeds, periodic top-N snapshots, short segments & multi-symbol archives):** automatically detects periodic Top-N snapshot feeds (e.g. Binance `depth20@100ms`, Deribit `book.20.100ms`) and applies reversible snapshot-diff encoding (**2.1×–4.0× smaller than Parquet**), keeps short segments compact via per-family default rANS clusters and compact varint/Pcodec sub-tables, and packs multi-symbol / multi-exchange tables into seekable `LOBP`/`LOBZ` archives with per-book price grids and independent snapshot-diff/delta selection.
 - **Fast multi-threaded I/O and low memory:** **~0.65 s** (`Optimal`) or **~0.55 s** (`--fast`, 29.0M rows/s) to pack and **~0.41–0.42 s** to unpack 15.8M rows (836 MB Arrow IPC → 29.8 MB) on 4 threads; low streaming RAM (~105–168 MiB peak RSS at 1t).
@@ -17,6 +25,8 @@
 ---
 
 ## Benchmarks
+
+These historical results predate the change to v2 in `Optimal`.
 
 Measured locally on **Apple M5 Pro (macOS arm64, Rust 1.101.0 release)** across three public single-instrument L2 feeds totaling **15,796,740 rows** (**835.67 MB** uncompressed Arrow IPC):
 
@@ -103,7 +113,7 @@ No market data files required:
 cargo run --release --no-default-features --example bench_synthetic
 ```
 
-On Apple M5 Pro this compresses 500,000 synthetic L2 rows (20.5 MB raw) down to ~0.71 MB (`1.41 bytes/row`, 29.0× ratio) and reports bit-exact timings for `Optimal` (~9.2M–10.6M rows/s, median ~10.0M rows/s), `Fast` (~11.6M–13.9M rows/s, median ~13.3M rows/s at +0.75% size), `decode_book` (~16.0M–16.6M rows/s, median ~16.3M rows/s), `decode_events` (~17.4M–18.4M rows/s, median ~18.2M rows/s), and `decode_meta` (~1.2 ms, ~24–25× faster than full decode).
+An earlier Apple M5 Pro run compressed 500,000 synthetic L2 rows (20.5 MB raw) down to ~0.71 MB (`1.41 bytes/row`, 29.0× ratio) and reported bit-exact timings for `Optimal` (~9.2M–10.6M rows/s, median ~10.0M rows/s), `Fast` (~11.6M–13.9M rows/s, median ~13.3M rows/s at +0.75% size), `decode_book` (~16.0M–16.6M rows/s, median ~16.3M rows/s), `decode_events` (~17.4M–18.4M rows/s, median ~18.2M rows/s), and `decode_meta` (~1.2 ms, ~24–25× faster than full decode).
 
 ---
 
@@ -119,7 +129,7 @@ cargo build --release --bin lobz
 # Compress an Arrow IPC table into a seekable LOBZ container (524k rows/part, 4 workers)
 lobz pack --workers 4 --rows 524288 book.ipc book.lobz
 
-# Fast single-pass packing (higher write throughput, 100% wire-compatible LOBZ v1)
+# Fast single-pass packing (v1 parts in a LOBZ v1 container)
 lobz pack --fast --workers 4 --rows 524288 book.ipc book.lobz
 
 # Or pack as a single standalone LOBP part for maximum compression
@@ -172,7 +182,7 @@ let slice = BookSlice {
 };
 
 let bytes = encode_book(&slice)?;
-// Or fast 1-pass mode (wire-compatible LOBC v1):
+// Or fast 1-pass mode (LOBC v1)
 let fast_bytes = encode_book_with_mode(&slice, EncodeMode::Fast, &mut Scratch::default())?;
 
 let restored = decode_book(&bytes, 1024)?;
@@ -274,10 +284,10 @@ Arrow RecordBatch / BookSlice
   └──► Decimal-to-integer scaling + GCD tick grid (price_lo, price_step, span)
           └─► Stateful L2 predictor (per side):
                 • Active-level bitmap (active & inactive rank/select + best-bid/ask & edge offsets)
-                • Per-level state (last, older, 12-slot signed lifetime FIFO)
+                • Per-level state (last, older, 12 changes of quantity)
                 • 4,096-entry recent-lot ring + equal-code-length bucket-sorted vocabulary
                 └─► 2-pass cost-minimizing encoder (or 1-pass --fast)
-                      └─► 17,376 contexts → MDL clustering + zero-bit constants
+                      └─► 22,752 contexts (17,376 in v1) → MDL clustering + zero-bit constants
                             └─► 3-stream 4-way sparse alias-table 12-bit rANS + split literal bit tape
                                   └─► CRC32-checked LOBP parts + LOBX seekable time index
 ```

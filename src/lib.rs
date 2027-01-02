@@ -260,7 +260,11 @@ mod container {
                         pos += 4;
                         let offset = pos;
                         dst.write_all(bytes)?;
-                        crc.update(bytes);
+                        if let Some(crc_bytes) = bytes.last_chunk::<4>() {
+                            combine_part_crc(&mut crc, u32::from_le_bytes(*crc_bytes), bytes.len());
+                        } else {
+                            crc.update(bytes);
+                        }
                         pos += u64::from(len);
                         parts.push(PartMeta {
                             offset,
@@ -698,17 +702,17 @@ mod container {
             }
 
             let mut idx = 0usize;
-            workers::ordered(
+            workers::ordered_with_buf::<(Vec<u8>, Vec<BookEvent>), _, _>(
                 self.workers,
-                |bytes| {
+                |buf| {
                     let Some(&meta) = parts.get(idx) else {
                         return Ok(None);
                     };
                     idx += 1;
-                    read_indexed_part(src, meta, bytes, self.max_bytes)?;
+                    read_indexed_part(src, meta, &mut buf.0, self.max_bytes)?;
                     Ok(Some(meta))
                 },
-                |meta, scratch, bytes| {
+                |meta, scratch, buf| {
                     let expected = PartStats {
                         rows: meta.rows,
                         min_ts: meta.min_ts,
@@ -716,10 +720,10 @@ mod container {
                     };
                     // Defer allocation until the first emitted event, after `part::decode_events`
                     // has verified part CRC32, `rows <= self.rows`, `stats == expected`, and headers.
-                    let mut events = Vec::new();
+                    buf.1.clear();
                     let full_part = min_ts.is_none() && max_ts.is_none();
                     let (_, part_schema) = part::decode_events(
-                        bytes,
+                        &buf.0,
                         self.rows,
                         scratch,
                         Some(expected),
@@ -727,18 +731,21 @@ mod container {
                         min_ts,
                         max_ts,
                         |ev| {
-                            if events.is_empty() && full_part {
-                                events.reserve_exact(meta.rows as usize);
+                            if buf.1.is_empty()
+                                && full_part
+                                && buf.1.capacity() < meta.rows as usize
+                            {
+                                buf.1.reserve_exact(meta.rows as usize);
                             }
-                            events.push(ev);
+                            buf.1.push(ev);
                             Ok(())
                         },
                     )?;
-                    Ok((part_schema, events))
+                    Ok(part_schema)
                 },
-                |(part_schema, events), _| {
+                |part_schema, buf| {
                     check_schema_ref(&mut schema, &part_schema)?;
-                    for ev in events {
+                    for ev in buf.1.drain(..) {
                         consume(ev)?;
                     }
                     Ok(())
@@ -927,29 +934,147 @@ mod container {
         /// Fully verifies container CRC32, footer index consistency, per-part
         /// CRC32, and lossless decodability of every part, returning [`FileInfo`].
         pub fn verify(self, mut src: impl Read + Seek) -> Result<FileInfo> {
-            let info = self.inspect(&mut src)?;
+            self.validate()?;
+            let total_bytes = src.seek(SeekFrom::End(0))?;
             src.rewind()?;
-            let mut decoded_rows = 0u64;
-            self.decode(&mut src, |batch| {
-                if batch.schema_ref().as_ref() != info.schema.as_ref() {
-                    return Err(Error::corrupt("part schema mismatches file schema"));
+            let mut magic = [0u8; 4];
+            src.read_exact(&mut magic)
+                .map_err(|_| Error::corrupt("truncated LOBP/LOBZ header"))?;
+            match &magic {
+                PART_MAGIC => {
+                    src.rewind()?;
+                    let mut bytes = Vec::new();
+                    read_part(&mut src, &mut bytes, total_bytes, self.max_bytes)?;
+                    let (stats, schema, _) = part::verify_part(
+                        &bytes,
+                        self.rows,
+                        self.max_bytes,
+                        &mut Scratch::default(),
+                    )?;
+                    let len = u32::try_from(total_bytes)
+                        .map_err(|_| Error::LimitExceeded("LOBP part exceeds u32 length"))?;
+                    Ok(FileInfo {
+                        format: Format::Single,
+                        version: part::PART_VERSION,
+                        total_bytes,
+                        total_rows: u64::from(stats.rows),
+                        min_ts: stats.min_ts,
+                        max_ts: stats.max_ts,
+                        schema,
+                        parts: vec![PartMeta {
+                            offset: 0,
+                            len,
+                            rows: stats.rows,
+                            min_ts: stats.min_ts,
+                            max_ts: stats.max_ts,
+                        }],
+                    })
                 }
-                decoded_rows += batch.num_rows() as u64;
-                Ok(())
-            })?;
-            if decoded_rows != info.total_rows {
-                return Err(Error::corrupt(
-                    "decoded row count mismatches file header/footer",
-                ));
+                CONTAINER_MAGIC => {
+                    let index = read_container_index_raw(&mut src, total_bytes)?;
+                    let mut container_crc = Hasher::new();
+                    container_crc.update(&index.header);
+                    src.seek(SeekFrom::Start(CONTAINER_HEADER_LEN))?;
+
+                    let mut schema: Option<SchemaRef> = None;
+                    let mut total_rows = 0u64;
+                    let mut min_ts = i64::MAX;
+                    let mut max_ts = i64::MIN;
+                    let mut idx = 0usize;
+                    workers::ordered(
+                        self.workers,
+                        |bytes| {
+                            let Some(&meta) = index.parts.get(idx) else {
+                                return Ok(None);
+                            };
+                            idx += 1;
+                            let mut len_buf = [0u8; 4];
+                            src.read_exact(&mut len_buf)?;
+                            if u32::from_le_bytes(len_buf) != meta.len {
+                                return Err(Error::corrupt(
+                                    "LOBZ part length prefix mismatches footer",
+                                ));
+                            }
+                            read_part(&mut src, bytes, u64::from(meta.len), self.max_bytes)?;
+                            Ok(Some(meta))
+                        },
+                        |meta, scratch, bytes| {
+                            let (stats, part_schema, part_crc) =
+                                part::verify_part(bytes, self.rows, self.max_bytes, scratch)?;
+                            if stats.rows != meta.rows
+                                || stats.min_ts != meta.min_ts
+                                || stats.max_ts != meta.max_ts
+                            {
+                                return Err(Error::corrupt(
+                                    "decoded part metadata mismatches LOBZ footer",
+                                ));
+                            }
+                            Ok((meta, part_schema, part_crc))
+                        },
+                        |(meta, part_schema, part_crc), _| {
+                            check_schema_ref(&mut schema, &part_schema)?;
+                            total_rows = total_rows
+                                .checked_add(u64::from(meta.rows))
+                                .ok_or(Error::LimitExceeded("total row count overflow"))?;
+                            min_ts = min_ts.min(meta.min_ts);
+                            max_ts = max_ts.max(meta.max_ts);
+                            container_crc.update(&meta.len.to_le_bytes());
+                            combine_part_crc(&mut container_crc, part_crc, meta.len as usize);
+                            Ok(())
+                        },
+                    )?;
+                    container_crc.update(&index.footer);
+                    container_crc.update(&index.footer_len_bytes);
+                    container_crc.update(FOOTER_MAGIC);
+                    if container_crc.finalize() != index.file_crc {
+                        return Err(Error::corrupt("LOBZ container checksum mismatch"));
+                    }
+                    let schema =
+                        schema.ok_or_else(|| Error::corrupt("LOBZ container contains no parts"))?;
+                    Ok(FileInfo {
+                        format: Format::Blocked,
+                        version: index.version,
+                        total_bytes,
+                        total_rows,
+                        min_ts,
+                        max_ts,
+                        schema,
+                        parts: index.parts,
+                    })
+                }
+                _ => Err(Error::corrupt("unrecognized LOBP/LOBZ file magic")),
             }
-            Ok(info)
         }
+    }
+
+    struct RawContainerIndex {
+        header: [u8; 8],
+        version: u8,
+        parts: Vec<PartMeta>,
+        footer: Vec<u8>,
+        footer_len_bytes: [u8; 4],
+        file_crc: u32,
+    }
+
+    fn combine_part_crc(crc: &mut Hasher, part_body_crc: u32, part_len: usize) {
+        debug_assert!(part_len >= 4);
+        let mut part_hasher = Hasher::new_with_initial_len(part_body_crc, (part_len - 4) as u64);
+        part_hasher.update(&part_body_crc.to_le_bytes());
+        crc.combine(&part_hasher);
     }
 
     fn read_container_index(
         src: &mut (impl Read + Seek),
         total_bytes: u64,
     ) -> Result<(u8, Vec<PartMeta>)> {
+        let index = read_container_index_raw(src, total_bytes)?;
+        Ok((index.version, index.parts))
+    }
+
+    fn read_container_index_raw(
+        src: &mut (impl Read + Seek),
+        total_bytes: u64,
+    ) -> Result<RawContainerIndex> {
         let min_len = CONTAINER_HEADER_LEN + 4 + 4 + FOOTER_ENTRY_LEN as u64 + FOOTER_TRAILER_LEN;
         if total_bytes < min_len {
             return Err(Error::corrupt("truncated LOBZ container"));
@@ -974,10 +1099,12 @@ mod container {
         let mut trailer = [0u8; 12];
         src.read_exact(&mut trailer)?;
         let mut trailer_body = trailer.as_slice();
-        let footer_len = u32::from_le_bytes(take(&mut trailer_body)?) as usize;
+        let footer_len_bytes = take::<4>(&mut trailer_body)?;
+        let footer_len = u32::from_le_bytes(footer_len_bytes) as usize;
         if take::<4>(&mut trailer_body)? != *FOOTER_MAGIC {
             return Err(Error::corrupt("missing LOBX footer magic"));
         }
+        let file_crc = u32::from_le_bytes(take::<4>(&mut trailer_body)?);
         if footer_len < 4 + FOOTER_ENTRY_LEN
             || !(footer_len - 4).is_multiple_of(FOOTER_ENTRY_LEN)
             || footer_len > MAX_FOOTER_BYTES
@@ -1032,7 +1159,14 @@ mod container {
                 "LOBX part index does not cover LOBZ payload contiguously",
             ));
         }
-        Ok((version, parts))
+        Ok(RawContainerIndex {
+            header: hdr,
+            version,
+            parts,
+            footer,
+            footer_len_bytes,
+            file_crc,
+        })
     }
 
     fn verify_container_crc(src: &mut (impl Read + Seek), total_bytes: u64) -> Result<()> {

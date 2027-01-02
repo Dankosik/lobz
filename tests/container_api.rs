@@ -683,6 +683,10 @@ fn footer_tampering_and_limits_fail_closed() -> Result<()> {
         Err(Error::LimitExceeded(_))
     );
     std::assert_matches!(
+        tight.verify(Cursor::new(&archive)),
+        Err(Error::LimitExceeded(_))
+    );
+    std::assert_matches!(
         tight.decode_events(Cursor::new(&archive), |_| Ok(())),
         Err(Error::LimitExceeded(_))
     );
@@ -690,6 +694,125 @@ fn footer_tampering_and_limits_fail_closed() -> Result<()> {
         tight.decode_meta(Cursor::new(&archive), |_| Ok(())),
         Err(Error::LimitExceeded(_))
     );
+    Ok(())
+}
+
+#[test]
+fn verify_single_pass_catches_trailer_crc_prefix_budget_and_recycles_events() -> Result<()> {
+    let full = make_bybit_batch(10_000, 600);
+    let encode_opts = Options {
+        workers: 4,
+        rows: 100,
+        max_bytes: 8 << 20,
+    };
+    let mut archive = Vec::new();
+    let written = encode_opts.encode([Ok(full.clone())], &mut archive, Format::Blocked)?;
+    assert_eq!(written.len(), 6);
+
+    let info = encode_opts.inspect(Cursor::new(&archive))?;
+    for workers in [1usize, 4] {
+        let opts = Options {
+            workers,
+            rows: 100,
+            max_bytes: 8 << 20,
+        };
+        assert_eq!(opts.verify(Cursor::new(&archive))?, info);
+    }
+
+    // Flip only the trailing whole-file CRC32 while every part CRC remains intact.
+    let mut bad_trailer = archive.clone();
+    let last = bad_trailer.len() - 1;
+    bad_trailer[last] ^= 0x01;
+    for workers in [1usize, 4] {
+        let opts = Options {
+            workers,
+            rows: 100,
+            max_bytes: 8 << 20,
+        };
+        std::assert_matches!(
+            opts.verify(Cursor::new(&bad_trailer)),
+            Err(Error::CorruptData(_))
+        );
+    }
+
+    // Flip only an inline part length prefix immediately before part 3.
+    let mut bad_prefix = archive.clone();
+    bad_prefix[written[3].offset as usize - 4] ^= 0x01;
+    std::assert_matches!(
+        encode_opts.verify(Cursor::new(&bad_prefix)),
+        Err(Error::CorruptData(_))
+    );
+
+    // Logical Arrow byte limit smaller than expanded columns (but larger than compressed part).
+    let max_compressed = written.iter().map(|p| p.len as usize).max().unwrap_or(0);
+    let tight_budget = Options {
+        workers: 2,
+        rows: 100,
+        max_bytes: max_compressed + 64,
+    };
+    std::assert_matches!(
+        tight_budget.verify(Cursor::new(&archive)),
+        Err(Error::LimitExceeded(_))
+    );
+
+    // Parallel `decode_events` recycling buffers across 6 parts must match single-worker output.
+    let mut ev_1 = Vec::new();
+    Options {
+        workers: 1,
+        rows: 100,
+        max_bytes: 8 << 20,
+    }
+    .decode_events(Cursor::new(&archive), |ev| {
+        ev_1.push(ev);
+        Ok(())
+    })?;
+    let mut ev_4 = Vec::new();
+    encode_opts.decode_events(Cursor::new(&archive), |ev| {
+        ev_4.push(ev);
+        Ok(())
+    })?;
+    assert_eq!(ev_4, ev_1);
+    assert_events_match_bybit_batch(&ev_4, &full);
+    Ok(())
+}
+
+#[test]
+fn decode_range_handles_sorted_and_unsorted_timestamps() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ts", DataType::Int64, false),
+        Field::new("side_is_bid", DataType::Boolean, false),
+        Field::new("price", DataType::Float64, false),
+        Field::new("qty", DataType::Float64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(vec![200, 200, 100, 300, 150, 250, 100])),
+            Arc::new(BooleanArray::from(vec![
+                true, false, true, false, true, false, true,
+            ])),
+            Arc::new(Float64Array::from(vec![
+                100.0, 100.5, 99.5, 101.0, 100.0, 100.5, 99.0,
+            ])),
+            Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])),
+        ],
+    )?;
+    let opts = Options {
+        workers: 1,
+        rows: 16,
+        max_bytes: 1 << 20,
+    };
+    let mut archive = Vec::new();
+    opts.encode([Ok(batch)], &mut archive, Format::Single)?;
+
+    let mut filtered = Vec::new();
+    opts.decode_range(Cursor::new(&archive), Some(150), Some(250), |b| {
+        filtered.push(b);
+        Ok(())
+    })?;
+    let got = concat_all(&filtered);
+    let ts = got.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+    assert_eq!(ts.values(), &[200, 200, 150, 250]);
     Ok(())
 }
 
@@ -702,6 +825,7 @@ proptest! {
             max_bytes: 1 << 20,
         };
         let _ = opts.inspect(Cursor::new(&data));
+        let _ = opts.verify(Cursor::new(&data));
         let _ = opts.decode(Cursor::new(&data), |_| Ok(()));
         let _ = opts.decode_range(Cursor::new(&data), Some(0), Some(1000), |_| Ok(()));
         let _ = opts.decode_events(Cursor::new(&data), |_| Ok(()));

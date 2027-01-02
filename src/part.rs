@@ -5,6 +5,7 @@ use crate::{
         self, BookEvent, BookHeader, EncodeMode, Frame, RawInput, Scratch, frames_ts_bounds, take,
     },
     error::{Error, Result},
+    levels,
 };
 use arrow_array::{
     Array, ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
@@ -19,6 +20,7 @@ use arrow_ipc::{
 };
 use arrow_schema::{DataType, Schema, SchemaRef, TimeUnit};
 use arrow_select::filter::filter_record_batch;
+use fearless_simd::{Level as SimdLevel, Simd, dispatch, prelude::*};
 use std::{collections::HashMap, sync::Arc};
 
 /// Magic bytes prefixing every standalone `LOBP` part.
@@ -392,6 +394,55 @@ pub(crate) fn decode_meta(
     ))
 }
 
+/// Verifies every `LOBP` v1 part invariant (CRC32, header bounds, schema,
+/// logical byte budget, constant UTF-8 strings, frame metadata, dictionary,
+/// full rANS decoding, and EOF sentinels) without materializing Arrow output
+/// arrays. Returns `(PartStats, SchemaRef, part_body_crc32)`.
+pub(crate) fn verify_part(
+    bytes: &[u8],
+    max_rows: usize,
+    max_bytes: usize,
+    scratch: &mut Scratch,
+) -> Result<(PartStats, SchemaRef, u32)> {
+    let (hdr, layout, mut body) = parse_part_prefix(bytes)?;
+    let rows = hdr.rows as usize;
+    if rows > max_rows {
+        return Err(Error::LimitExceeded(
+            "LOBP part exceeds configured row limit",
+        ));
+    }
+    let mut budget = fixed_logical_bytes(&hdr.schema, rows, max_bytes)?;
+    for _ in &layout.constants {
+        let raw = field_bytes(&mut body)?;
+        let value = str::from_utf8(raw)
+            .map_err(|_| Error::corrupt("non-UTF-8 constant string in LOBP part"))?;
+        budget = take_bytes(budget, string_column_bytes(rows, value.len())?)?;
+    }
+    let (header, frames, rest) = codec::parse_body_meta(rows, body)?;
+    let (actual_min, actual_max) = frames_ts_bounds(&frames);
+    if actual_min != hdr.min_ts || actual_max != hdr.max_ts {
+        return Err(Error::corrupt(
+            "lobz header timestamp bounds do not match decoded timestamps",
+        ));
+    }
+    let mut sink = levels::NoopSink;
+    scratch.unpack_events_from_meta(header, &frames, rest, &mut sink)?;
+    let part_crc = u32::from_le_bytes(
+        *bytes
+            .last_chunk::<4>()
+            .ok_or_else(|| Error::corrupt("truncated LOBP part checksum"))?,
+    );
+    Ok((
+        PartStats {
+            rows: hdr.rows,
+            min_ts: hdr.min_ts,
+            max_ts: hdr.max_ts,
+        },
+        hdr.schema,
+        part_crc,
+    ))
+}
+
 /// Filters `batch` to rows whose primary timestamp lies within `[min_ts, max_ts]`
 /// (inclusive on any specified bound).
 pub(crate) fn filter_time_range(
@@ -406,6 +457,11 @@ pub(crate) fn filter_time_range(
     let ts = integer_values(batch.column(layout.ts))?;
     let lo = min_ts.unwrap_or(i64::MIN);
     let hi = max_ts.unwrap_or(i64::MAX);
+    if ts.is_sorted() {
+        let start = ts.partition_point(|&t| t < lo);
+        let end = ts.partition_point(|&t| t <= hi);
+        return Ok(batch.slice(start, end.saturating_sub(start)));
+    }
     if ts.iter().all(|&t| t >= lo && t <= hi) {
         return Ok(batch.clone());
     }
@@ -606,6 +662,32 @@ impl Layout {
     }
 }
 
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn offsets_have_constant_stride_simd<S: Simd>(simd: S, offsets: &[i32], step: i32) -> bool {
+    let n = S::i32s::LEN;
+    let vstep = S::i32s::splat(simd, step);
+    let all_mask = (1u64 << n) - 1;
+    let pairs = offsets.len().saturating_sub(1);
+    let mut i = 0usize;
+    while i + n <= pairs {
+        let a = S::i32s::from_slice(simd, &offsets[i..i + n]);
+        let b = S::i32s::from_slice(simd, &offsets[i + 1..i + 1 + n]);
+        if (b - a).simd_eq(vstep).to_bitmask() != all_mask {
+            return false;
+        }
+        i += n;
+    }
+    offsets[i..]
+        .array_windows::<2>()
+        .all(|[a, b]| b - a == step)
+}
+
+fn offsets_have_constant_stride(offsets: &[i32], step: i32) -> bool {
+    let level = SimdLevel::new();
+    dispatch!(level, simd => offsets_have_constant_stride_simd(simd, offsets, step))
+}
+
 fn is_constant_utf8(text: &StringArray, first: &str) -> bool {
     let rows = text.len();
     if rows <= 1 {
@@ -623,7 +705,7 @@ fn is_constant_utf8(text: &StringArray, first: &str) -> bool {
     if (offsets[rows] as usize).saturating_sub(base) != expected_total {
         return false;
     }
-    if !offsets.array_windows::<2>().all(|[a, b]| b - a == step_i32) {
+    if !offsets_have_constant_stride(offsets, step_i32) {
         return false;
     }
     if step == 0 {
@@ -642,14 +724,14 @@ fn parse_side_utf8(sides: &StringArray) -> Result<Vec<bool>> {
     let base = offsets[0] as usize;
     let expected_total = rows * 3;
     if (offsets[rows] as usize).saturating_sub(base) == expected_total
-        && offsets.array_windows::<2>().all(|[a, b]| b - a == 3)
+        && offsets_have_constant_stride(offsets, 3)
     {
         let raw = &sides.value_data()[base..base + expected_total];
-        let mut out = Vec::with_capacity(rows);
-        for chunk in raw.as_chunks::<3>().0 {
+        let mut out = vec![false; rows];
+        for (dst, chunk) in out.iter_mut().zip(raw.as_chunks::<3>().0) {
             match chunk {
-                b"bid" => out.push(true),
-                b"ask" => out.push(false),
+                b"bid" => *dst = true,
+                b"ask" => {}
                 _ => {
                     return Err(Error::invalid_input(
                         "side column must contain only \"bid\" or \"ask\"",
@@ -666,13 +748,7 @@ fn parse_side_utf8(sides: &StringArray) -> Result<Vec<bool>> {
 
 fn build_side_utf8(is_bid: &[bool]) -> Result<StringArray> {
     let rows = is_bid.len();
-    let mut offsets = Vec::with_capacity(rows + 1);
-    let mut off = 0i32;
-    offsets.push(0);
-    for _ in 0..rows {
-        off += 3;
-        offsets.push(off);
-    }
+    let offsets: Vec<i32> = (0..=rows as i32).map(|i| i * 3).collect();
     let mut values = vec![0u8; rows * 3];
     for (dst, &bid) in values.as_chunks_mut::<3>().0.iter_mut().zip(is_bid) {
         *dst = if bid { *b"bid" } else { *b"ask" };
@@ -687,13 +763,7 @@ fn build_side_utf8(is_bid: &[bool]) -> Result<StringArray> {
 fn build_constant_utf8(value: &str, rows: usize) -> Result<StringArray> {
     let step = value.len();
     let step_i32 = step as i32;
-    let mut offsets = Vec::with_capacity(rows + 1);
-    let mut off = 0i32;
-    offsets.push(0);
-    for _ in 0..rows {
-        off += step_i32;
-        offsets.push(off);
-    }
+    let offsets: Vec<i32> = (0..=rows as i32).map(|i| i * step_i32).collect();
     let total = rows * step;
     let mut values = vec![0u8; total];
     if step > 0 && rows > 0 {

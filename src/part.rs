@@ -1,11 +1,11 @@
-//! Versioned `LOBP` v1 part framing for Apache Arrow `RecordBatch` tables.
+//! Versioned `LOBP` part framing for Apache Arrow `RecordBatch` tables.
 
 use crate::{
     codec::{
         self, BookEvent, BookHeader, BookSeed, EncodeMode, Frame, MAX_SCALE, MAX_SEED_LEVELS,
         MAX_TICKS, MultiNumericBuf, MultiNumericKind, MultiPriceBuf, PriceInput, QtyInput,
         RawInput, Scratch, build_multi_book_input, decode_compact_u32, encode_compact_u32,
-        expand_frames, frames_ts_bounds, take,
+        frames_ts_bounds, take,
     },
     error::{Error, Result},
     side::{self, CoreNullBuffers, CoreNullCols},
@@ -29,8 +29,8 @@ use std::{collections::HashMap, sync::Arc};
 
 /// Magic bytes prefixing every standalone `LOBP` part.
 pub const PART_MAGIC: &[u8; 4] = b"LOBP";
-/// Wire format version for `LOBP` parts.
-pub const PART_VERSION: u8 = 1;
+/// Default `LOBP` writer version. Fast encoding retains version 1.
+pub const PART_VERSION: u8 = codec::CORE_VERSION;
 /// `LOBP` part flag indicating multi-book encoding (varying book-key string columns).
 pub(crate) const PART_FLAG_MULTI_BOOK: u8 = 1 << 0;
 /// `LOBP` part flag indicating side columns and/or nullable optional core columns.
@@ -55,9 +55,10 @@ pub(crate) enum BookPartItem {
     Event(BookEvent),
 }
 
-/// Metadata extracted from a `LOBP` v1 part header without decoding its payload.
+/// Metadata extracted from a `LOBP` part header without decoding its payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PartHeader {
+    pub(crate) version: u8,
     pub(crate) flags: u8,
     pub(crate) rows: u32,
     pub(crate) min_ts: i64,
@@ -207,7 +208,7 @@ pub(crate) fn encode(
     );
 
     out.extend_from_slice(PART_MAGIC);
-    out.extend_from_slice(&[PART_VERSION, part_flags, 0, 0]);
+    out.extend_from_slice(&mode.wire_header(part_flags));
     out.extend_from_slice(&(rows as u32).to_le_bytes());
     out.extend_from_slice(&min_ts.to_le_bytes());
     out.extend_from_slice(&max_ts.to_le_bytes());
@@ -731,7 +732,7 @@ fn parse_part_prefix(
     Layout,
     PartStrings<'_>,
     Option<&'_ [u8]>,
-    &'_ [u8],
+    codec::BlockBody<'_>,
 )> {
     let (data, crc) = bytes
         .split_last_chunk::<4>()
@@ -742,15 +743,7 @@ fn parse_part_prefix(
     let mut body = data
         .strip_prefix(PART_MAGIC)
         .ok_or_else(|| Error::corrupt("invalid LOBP part magic"))?;
-    let [version, flags, r0, r1] = take(&mut body)?;
-    if version != PART_VERSION {
-        return Err(Error::corrupt(format!(
-            "unsupported LOBP part version {version} (expected {PART_VERSION})"
-        )));
-    }
-    if flags & !PART_FLAGS_KNOWN != 0 || r0 != 0 || r1 != 0 {
-        return Err(Error::corrupt("non-zero reserved flags in lobz header"));
-    }
+    let (version, flags) = codec::parse_wire_header(take(&mut body)?, PART_FLAGS_KNOWN)?;
     let rows = u32::from_le_bytes(take(&mut body)?);
     if rows == 0 || rows > i32::MAX as u32 {
         return Err(Error::corrupt("invalid lobz row count"));
@@ -776,6 +769,15 @@ fn parse_part_prefix(
             "LOBP part missing PART_FLAG_SIDE_COLUMNS for schema side columns",
         ));
     }
+    let can_have_core_nulls = [layout.cts, layout.u, layout.seq, layout.snap]
+        .into_iter()
+        .flatten()
+        .any(|i| schema.field(i).is_nullable());
+    if has_side && layout.side_cols.is_empty() && !can_have_core_nulls {
+        return Err(Error::corrupt(
+            "LOBP part sets PART_FLAG_SIDE_COLUMNS without side columns or nullable optional core columns",
+        ));
+    }
     let side_bytes = if has_side {
         let sb = field_bytes(&mut body)?;
         if sb.is_empty() {
@@ -790,6 +792,7 @@ fn parse_part_prefix(
     let symbols = strings.symbols(layout.symbol_col);
     Ok((
         PartHeader {
+            version,
             flags,
             rows,
             min_ts,
@@ -800,11 +803,14 @@ fn parse_part_prefix(
         layout,
         strings,
         side_bytes,
-        body,
+        codec::BlockBody {
+            version,
+            bytes: body,
+        },
     ))
 }
 
-/// Parses and validates a `LOBP` v1 part header (including its CRC32 check)
+/// Parses and validates a `LOBP` part header (including its CRC32 check)
 /// without decoding the compressed body.
 pub(crate) fn inspect_part(bytes: &[u8]) -> Result<PartHeader> {
     let (hdr, _, _, _, _) = parse_part_prefix(bytes, None)?;
@@ -909,7 +915,13 @@ pub(crate) fn decode_filtered(
                 ));
             }
 
-            let f = expand_frames(rows, &frames);
+            let f = codec::expand_present(
+                rows,
+                &frames,
+                layout.cts.is_some(),
+                layout.u.is_some(),
+                layout.seq.is_some(),
+            );
 
             let mut columns: Vec<Option<ArrayRef>> = vec![None; schema.fields().len()];
             columns[layout.ts] = Some(integer_array(ty(layout.ts), f.ts, None)?);
@@ -923,13 +935,10 @@ pub(crate) fn decode_filtered(
                 columns[i] = Some(integer_array(ty(i), f.seq, core_nulls.seq)?);
             }
             if let Some(i) = layout.snap {
-                columns[i] = Some(Arc::new(BooleanArray::new(
-                    BooleanBuffer::from(f.is_snapshot),
-                    core_nulls.snap,
-                )));
+                columns[i] = Some(packed_bools(&f.is_snapshot, core_nulls.snap));
             }
             columns[layout.side] = Some(if ty(layout.side) == &DataType::Boolean {
-                Arc::new(BooleanArray::from(f.is_bid))
+                packed_bools(&f.is_bid, None)
             } else {
                 build_side_str_array(ty(layout.side), &f.is_bid)?
             });
@@ -990,7 +999,7 @@ pub(crate) fn decode_filtered(
                     )?;
                 }
                 // Still validate dictionary + rANS stream envelope fail-closed without decoding rANS.
-                codec::validate_body_envelope_tail(rest)?;
+                codec::validate_body_envelope_tail(rest.bytes)?;
                 return Ok((RecordBatch::new_empty(schema), stats));
             }
 
@@ -1083,13 +1092,10 @@ pub(crate) fn decode_filtered(
                 columns[i] = Some(integer_array(ty(i), decoded.seq, core_nulls.seq)?);
             }
             if let Some(i) = layout.snap {
-                columns[i] = Some(Arc::new(BooleanArray::new(
-                    BooleanBuffer::from(decoded.is_snapshot),
-                    core_nulls.snap,
-                )));
+                columns[i] = Some(packed_bools(&decoded.is_snapshot, core_nulls.snap));
             }
             columns[layout.side] = Some(if ty(layout.side) == &DataType::Boolean {
-                Arc::new(BooleanArray::from(decoded.is_bid))
+                packed_bools(&decoded.is_bid, None)
             } else {
                 build_side_str_array(ty(layout.side), &decoded.is_bid)?
             });
@@ -1113,7 +1119,7 @@ pub(crate) fn decode_filtered(
     }
 }
 
-/// Decodes ONLY the embedded [`BookSeed`] entry/entries of one `LOBP` v1 part,
+/// Decodes ONLY the embedded [`BookSeed`] entry/entries of one `LOBP` part,
 /// skipping `side_bytes`, dictionary, and `rANS` decoding completely.
 #[allow(clippy::type_complexity)]
 pub(crate) fn decode_seed(
@@ -1375,7 +1381,7 @@ pub(crate) fn decode_events_for_book(
                 }
             }
             let Some(b) = matched_idx else {
-                codec::validate_body_envelope_tail(rest)?;
+                codec::validate_body_envelope_tail(rest.bytes)?;
                 return Ok(BookPartMeta {
                     stats,
                     schema: hdr.schema,
@@ -1415,7 +1421,7 @@ pub(crate) fn decode_events_for_book(
     }
 }
 
-/// Streams decoded L2 events directly from one `LOBP` v1 part without allocating
+/// Streams decoded L2 events directly from one `LOBP` part without allocating
 /// Arrow column arrays or performing per-row `f64` divisions.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_events(
@@ -1526,7 +1532,7 @@ pub(crate) fn decode_events(
                 book_strings.matching_books(layout.symbol_col.expect("checked above"), target)
             });
             if book_mask.as_ref().is_some_and(|m| !m.iter().any(|&v| v)) {
-                codec::validate_body_envelope_tail(rest)?;
+                codec::validate_body_envelope_tail(rest.bytes)?;
                 return Ok((stats, hdr.schema));
             }
             scratch.unpack_multi_events(
@@ -1544,7 +1550,7 @@ pub(crate) fn decode_events(
 }
 
 /// Decodes and validates only the header, schema, price-grid bounds, and `Pcodec`
-/// frame metadata of one `LOBP` v1 part without decoding vocabulary or `rANS`.
+/// frame metadata of one `LOBP` part without decoding vocabulary or `rANS`.
 pub(crate) fn decode_meta(
     bytes: &[u8],
     max_rows: usize,
@@ -1632,17 +1638,17 @@ pub(crate) fn decode_meta(
     }
 }
 
-/// Verifies every `LOBP` v1 part invariant (CRC32, header bounds, schema,
+/// Verifies every `LOBP` part invariant (CRC32, header bounds, schema,
 /// logical byte budget, constant/multi-book UTF-8 strings, frame metadata,
 /// numeric scales and `Decimal128` precision limits, dictionary, full rANS
 /// decoding, and EOF sentinels) without materializing Arrow output arrays.
-/// Returns `(PartStats, SchemaRef, part_body_crc32)`.
+/// Returns `(PartHeader, part_body_crc32)`.
 pub(crate) fn verify_part(
     bytes: &[u8],
     max_rows: usize,
     max_bytes: usize,
     scratch: &mut Scratch,
-) -> Result<(PartStats, SchemaRef, u32)> {
+) -> Result<(PartHeader, u32)> {
     let (hdr, layout, strings, side_bytes, body) = parse_part_prefix(bytes, Some(max_rows))?;
     let rows = hdr.rows as usize;
     let ty = |i: usize| hdr.schema.field(i).data_type();
@@ -1741,16 +1747,7 @@ pub(crate) fn verify_part(
             .last_chunk::<4>()
             .ok_or_else(|| Error::corrupt("truncated LOBP part checksum"))?,
     );
-    Ok((
-        PartStats {
-            rows: hdr.rows,
-            min_ts: hdr.min_ts,
-            max_ts: hdr.max_ts,
-            symbols: hdr.symbols,
-        },
-        hdr.schema,
-        part_crc,
-    ))
+    Ok((hdr, part_crc))
 }
 
 /// Filters `batch` to rows whose primary timestamp lies within `[min_ts, max_ts]`
@@ -2145,18 +2142,16 @@ fn parse_side_utf8(sides: &StringArray) -> Result<Vec<bool>> {
     {
         let raw = &sides.value_data()[base..base + expected_total];
         let mut out = vec![false; rows];
+        let mut valid = true;
         for (dst, chunk) in out.iter_mut().zip(raw.as_chunks::<3>().0) {
-            match chunk {
-                b"bid" => *dst = true,
-                b"ask" => {}
-                _ => {
-                    return Err(Error::invalid_input(
-                        "side column must contain only \"bid\" or \"ask\"",
-                    ));
-                }
-            }
+            let bid = chunk == b"bid";
+            // Exactly one of the two fixed-width byte sequences must match.
+            valid &= bid != (chunk == b"ask");
+            *dst = bid;
         }
-        return Ok(out);
+        if valid {
+            return Ok(out);
+        }
     }
     Err(Error::invalid_input(
         "side column must contain only \"bid\" or \"ask\"",
@@ -2165,35 +2160,14 @@ fn parse_side_utf8(sides: &StringArray) -> Result<Vec<bool>> {
 
 fn build_side_utf8(is_bid: &[bool]) -> Result<StringArray> {
     let rows = is_bid.len();
-    let offsets: Vec<i32> = (0..=rows as i32).map(|i| i * 3).collect();
+    let offsets = OffsetBuffer::try_from_repeated_length(3, rows)
+        .map_err(|_| Error::LimitExceeded("side offset buffer overflow"))?;
     let mut values = vec![0u8; rows * 3];
     for (dst, &bid) in values.as_chunks_mut::<3>().0.iter_mut().zip(is_bid) {
         *dst = if bid { *b"bid" } else { *b"ask" };
     }
     Ok(StringArray::try_new(
-        OffsetBuffer::new(ScalarBuffer::from(offsets)),
-        Buffer::from_vec(values),
-        None,
-    )?)
-}
-
-fn build_constant_utf8(value: &str, rows: usize) -> Result<StringArray> {
-    let step = value.len();
-    let step_i32 = step as i32;
-    let offsets: Vec<i32> = (0..=rows as i32).map(|i| i * step_i32).collect();
-    let total = rows * step;
-    let mut values = vec![0u8; total];
-    if step > 0 && rows > 0 {
-        values[..step].copy_from_slice(value.as_bytes());
-        let mut filled = step;
-        while filled < total {
-            let copy = filled.min(total - filled);
-            values.copy_within(..copy, filled);
-            filled += copy;
-        }
-    }
-    Ok(StringArray::try_new(
-        OffsetBuffer::new(ScalarBuffer::from(offsets)),
+        offsets,
         Buffer::from_vec(values),
         None,
     )?)
@@ -2624,9 +2598,19 @@ fn build_multi_numeric_array(dt: &DataType, buf: MultiNumericBuf) -> Result<Arra
     }
 }
 
+fn packed_bools(values: &[bool], nulls: Option<NullBuffer>) -> ArrayRef {
+    Arc::new(BooleanArray::new(
+        BooleanBuffer::collect_bool(values.len(), |i| values[i]),
+        nulls,
+    ))
+}
+
 fn build_indexed_utf8(col: &BookStringCol<'_>, row_book_ids: &[u32]) -> Result<StringArray> {
     if matches!(col.map, BookColMap::Constant) {
-        return build_constant_utf8(col.unique[0], row_book_ids.len());
+        return Ok(StringArray::try_new_repeated(
+            col.unique[0],
+            row_book_ids.len(),
+        )?);
     }
     let rows = row_book_ids.len();
     let mut total_bytes = 0usize;
@@ -2762,7 +2746,7 @@ fn build_side_str_array(dt: &DataType, is_bid: &[bool]) -> Result<ArrayRef> {
 
 fn build_constant_str_array(dt: &DataType, value: &str, rows: usize) -> Result<ArrayRef> {
     match dt {
-        DataType::Utf8 => Ok(Arc::new(build_constant_utf8(value, rows)?)),
+        DataType::Utf8 => Ok(Arc::new(StringArray::try_new_repeated(value, rows)?)),
         DataType::LargeUtf8 => {
             let step = value.len();
             let step_i64 = step as i64;

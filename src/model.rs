@@ -1,14 +1,14 @@
 //! Contextual 3-stream 12-bit sparse alias-table rANS model with deterministic
 //! MDL context clustering and split literal-bit stream for lobz.
 //!
-//! Each symbol belongs to one of 17,376 sparse contexts spanning price, command,
-//! and argument families, partitioned per family into shared clusters plus
+//! Each symbol belongs to one of 17,376 (v1) or 22,752 (v2) sparse contexts
+//! spanning price, command and argument families, partitioned into clusters plus
 //! zero-bit constant contexts and coded into three independent rANS streams so
 //! renormalization of one family runs off the critical path of the others.
 //! Small values (`< 64` for price codes, `< 32` for quantity arguments) map
 //! directly to single symbols; larger values split into a coarse log-bucket
 //! symbol (preserving protected low flag bits and leading mantissa bits) plus
-//! exact raw mid-bits written to a separate packed bit tape.
+//! lossless tails written to a separate packed bit tape.
 
 use crate::{
     cluster::{cluster_histograms, finish_cluster_result},
@@ -24,6 +24,12 @@ pub(crate) trait Stream {
     const WRITE: bool;
     const OPTIMIZE: bool = false;
     const TRAIN_ONLY: bool = false;
+    fn is_v2(&self) -> bool;
+    fn init_quantities(&mut self, _values: &[u64], _dictionary: usize) {}
+    fn record_matches(&mut self, _pos: usize, _slots: (u8, u8)) {}
+    fn matches_at(&self, _pos: usize) -> (u8, u8) {
+        (0, 0)
+    }
     fn prepare_price_plan(&mut self, _rows: usize) {}
     fn record_price_plan(&mut self, _pos: usize, _plan: u32) {}
     fn price_plan(&self, _pos: usize) -> u32 {
@@ -52,9 +58,18 @@ pub(crate) trait Stream {
 }
 
 const PRICE: usize = 8 * 7 * 3 * 4 * 4;
-const COMMAND: usize = 16 * 4 * 4 * 4 * 4 * 3;
+const COMMAND_STRIDE: usize = 4 * 4 * 4 * 4 * 3;
+const COMMAND: usize = 23 * COMMAND_STRIDE;
 const ARGUMENT: usize = 10 * 5 * 4 * 3 * 4;
-pub(crate) const CONTEXTS: usize = PRICE + COMMAND + ARGUMENT;
+const CONTEXTS: usize = PRICE + COMMAND + ARGUMENT;
+
+// Both versions reuse the larger allocation. The wire IDs of arguments
+// immediately follow the version's own command family.
+fn family_ranges(v2: bool) -> [std::ops::Range<usize>; 3] {
+    let args = PRICE + if v2 { COMMAND } else { 16 * COMMAND_STRIDE };
+    [0..PRICE, PRICE..args, args..args + ARGUMENT]
+}
+
 const SMALL: u64 = 32;
 const SMALL_PRICE: u64 = 64;
 const MAX_PRICE_VALUE: u64 = 1u64 << 30;
@@ -215,6 +230,7 @@ pub(crate) struct EncodeBuffers {
     min_arg: Vec<u16>,
 
     price_symbols: Vec<u32>,
+    matches: Vec<(u8, u8)>,
     cmd_symbols: Vec<u32>,
     arg_symbols: Vec<u32>,
     writer_tails: Vec<u8>,
@@ -247,6 +263,7 @@ impl EncodeBuffers {
             min_arg: Vec::new(),
 
             price_symbols: Vec::new(),
+            matches: Vec::new(),
             cmd_symbols: Vec::new(),
             arg_symbols: Vec::new(),
             writer_tails: Vec::new(),
@@ -318,6 +335,7 @@ impl EncodeBuffers {
         self.writer_tails.clear();
         Writer {
             buf: self,
+            grid: DecimalGrid::default(),
             price_pos: 0,
             tails_bits: 0,
             tails_partial: 0,
@@ -384,6 +402,7 @@ impl<'a> Trainer<'a> {
         self.buf.writer_tails.clear();
         Writer {
             buf: self.buf,
+            grid: DecimalGrid::default(),
             price_pos: 0,
             tails_bits: 0,
             tails_partial: 0,
@@ -395,10 +414,20 @@ impl Stream for Trainer<'_> {
     const WRITE: bool = true;
     const TRAIN_ONLY: bool = true;
 
+    fn is_v2(&self) -> bool {
+        true
+    }
+
     #[inline]
     fn prepare_price_plan(&mut self, rows: usize) {
         self.plan_base = self.buf.price_symbols.len();
         self.buf.price_symbols.resize(self.plan_base + rows, 0);
+        self.buf.matches.resize(self.plan_base + rows, (0, 0));
+    }
+
+    #[inline]
+    fn record_matches(&mut self, pos: usize, slots: (u8, u8)) {
+        self.buf.matches[self.plan_base + pos] = slots;
     }
 
     #[inline]
@@ -448,7 +477,24 @@ impl Stream for Trainer<'_> {
     }
 }
 
+const GRID_MARKER: u8 = 0xd1;
+
+// Each aligned tail saves at least three bits. Each exception takes its
+// normal tail and a 32-bit address. Stop at the first deficit, including
+// when another instrument in a shared part has a different quantity step.
+fn grid_deficit(seen: u32, misses: u32) -> bool {
+    u64::from(seen) * 3 < u64::from(misses) * 35
+}
+
+#[derive(Default)]
+struct DecimalGrid {
+    dictionary: Option<u64>,
+    ordinal: u32,
+    exceptions: Vec<u32>,
+}
+
 pub(crate) struct Writer<'a, const OPTIMIZE: bool> {
+    grid: DecimalGrid,
     buf: &'a mut EncodeBuffers,
     price_pos: usize,
     tails_bits: u64,
@@ -456,6 +502,36 @@ pub(crate) struct Writer<'a, const OPTIMIZE: bool> {
 }
 
 impl<const OPTIMIZE: bool> Writer<'_, OPTIMIZE> {
+    // The bucket already fixes the magnitude range and any sign bit. Index
+    // only multiples of ten inside that range, with a shorter code for its head.
+    fn decimal_tail(&mut self, rank: u64, mid: u64, n: u32, dictionary: u64) {
+        if (rank - dictionary).is_multiple_of(10) {
+            let start = rank - mid - dictionary;
+            let first = start.div_ceil(10);
+            let count = (start + (1 << n)).div_ceil(10) - first;
+            let index = (rank - dictionary) / 10 - first;
+            let k = count.ilog2();
+            let short = (2 << k) - count;
+            if index < short {
+                self.push_tail(index, k);
+            } else {
+                let pair = index + short;
+                self.push_tail((pair >> 1) | ((pair & 1) << k), k + 1);
+            }
+        } else {
+            if self.grid.ordinal != 0 {
+                self.grid.exceptions.push(self.grid.ordinal);
+            }
+            if self.grid.ordinal == 0
+                || grid_deficit(self.grid.ordinal + 1, self.grid.exceptions.len() as u32)
+            {
+                self.grid.dictionary = None;
+            }
+            self.push_tail(mid, n);
+        }
+        self.grid.ordinal += 1;
+    }
+
     #[inline]
     fn push_tail(&mut self, value: u64, n: u32) {
         let offset = (self.tails_bits as u32) & 63;
@@ -492,6 +568,7 @@ impl<const OPTIMIZE: bool> Writer<'_, OPTIMIZE> {
 
     pub(crate) fn finish(self, dst: &mut Vec<u8>) -> Result<()> {
         self.buf.enc_arena.clear();
+        let ranges = family_ranges(OPTIMIZE);
 
         let mut price_sparse = Vec::with_capacity(self.buf.price_touched.len());
         for pid in self.buf.price_touched.drain(..) {
@@ -540,7 +617,7 @@ impl<const OPTIMIZE: bool> Writer<'_, OPTIMIZE> {
             self.buf.arg_counts[a][..len].fill(0);
             self.buf.arg_lens[a] = 0;
             if !entries.is_empty() {
-                arg_sparse.push((PRICE + COMMAND + a, entries));
+                arg_sparse.push((ranges[2].start + a, entries));
             }
         }
 
@@ -615,8 +692,7 @@ impl<const OPTIMIZE: bool> Writer<'_, OPTIMIZE> {
             }
         }
 
-        let family_ranges = [0..PRICE, PRICE..PRICE + COMMAND, PRICE + COMMAND..CONTEXTS];
-        for (range, &def) in family_ranges.into_iter().zip(&res.default_clusters) {
+        for (range, &def) in ranges.iter().cloned().zip(&res.default_clusters) {
             let tbl = if def == u16::MAX {
                 EncodeTable::default()
             } else if def < n_clusters {
@@ -655,6 +731,15 @@ impl<const OPTIMIZE: bool> Writer<'_, OPTIMIZE> {
         ] {
             write_compact_u16(&mut packed, arr)?;
         }
+        if OPTIMIZE
+            && self.grid.ordinal != 0
+            && (self.grid.dictionary.is_some() || !self.grid.exceptions.is_empty())
+        {
+            packed.push(GRID_MARKER);
+            for idx in self.grid.exceptions {
+                packed.extend_from_slice(&idx.to_le_bytes());
+            }
+        }
         let packed_len = u32::try_from(packed.len())
             .map_err(|_| Error::LimitExceeded("frequency table exceeds u32 length"))?;
         dst.extend_from_slice(&packed_len.to_le_bytes());
@@ -669,7 +754,8 @@ impl<const OPTIMIZE: bool> Writer<'_, OPTIMIZE> {
         let byte_len = self.tails_bits.div_ceil(8) as usize;
         dst.extend_from_slice(&self.buf.writer_tails[..byte_len]);
 
-        let price_models = &self.buf.models[..PRICE];
+        let [price, command, argument] = ranges;
+        let price_models = &self.buf.models[price];
         self.buf.price_symbols.truncate(self.price_pos);
         self.buf
             .price_symbols
@@ -681,13 +767,13 @@ impl<const OPTIMIZE: bool> Writer<'_, OPTIMIZE> {
             &self.buf.price_symbols,
         )?;
 
-        let cmd_models = &self.buf.models[PRICE..PRICE + COMMAND];
+        let cmd_models = &self.buf.models[command];
         self.buf
             .cmd_symbols
             .retain(|&e| !cmd_models[(e >> 8) as usize].is_const());
         Self::encode_lane(dst, &self.buf.enc_arena, cmd_models, &self.buf.cmd_symbols)?;
 
-        let arg_models = &self.buf.models[PRICE + COMMAND..];
+        let arg_models = &self.buf.models[argument];
         self.buf
             .arg_symbols
             .retain(|&e| !arg_models[(e >> 8) as usize].is_const());
@@ -699,6 +785,31 @@ impl<const OPTIMIZE: bool> Writer<'_, OPTIMIZE> {
 impl<const OPTIMIZE: bool> Stream for Writer<'_, OPTIMIZE> {
     const WRITE: bool = true;
     const OPTIMIZE: bool = OPTIMIZE;
+
+    fn is_v2(&self) -> bool {
+        OPTIMIZE
+    }
+
+    fn init_quantities(&mut self, values: &[u64], dict: usize) {
+        // All books in a part share the frequency tables and the literal stream.
+        if !OPTIMIZE || self.price_pos != 0 {
+            return;
+        }
+        let mut good = 0;
+        let mut count = 0;
+        for &q in values.iter().take(4096) {
+            good += usize::from(q != 0 && q.is_multiple_of(10));
+            count += usize::from(q != 0);
+        }
+        if good * 35 > count * 32 {
+            self.grid.dictionary = Some(dict as u64);
+        }
+    }
+
+    #[inline]
+    fn matches_at(&self, _pos: usize) -> (u8, u8) {
+        self.buf.matches[self.price_pos - 1]
+    }
 
     #[allow(clippy::inline_always)]
     #[inline(always)]
@@ -795,7 +906,17 @@ impl<const OPTIMIZE: bool> Stream for Writer<'_, OPTIMIZE> {
         }
         let (symbol, n) = token_with_bits(v, b);
         if n > 0 {
-            self.push_tail((v >> b) & ((1 << n) - 1), n);
+            let rank = v >> b;
+            let mid = rank & ((1 << n) - 1);
+            if OPTIMIZE
+                && let Some(len) = self.grid.dictionary
+                && aid < 2 * ARG_TAG_STRIDE
+                && rank - mid >= len
+            {
+                self.decimal_tail(rank, mid, n, len);
+            } else {
+                self.push_tail(mid, n);
+            }
         }
         if self.buf.arg_lens[aid] == 0 {
             self.buf.arg_touched.push(aid as u16);
@@ -847,7 +968,7 @@ pub(crate) fn validate_stream_envelope(mut bytes: &[u8]) -> Result<()> {
 pub(crate) struct DecodeBuffers {
     models: Vec<DecodeTable>,
     active: Vec<u16>,
-    default_filled: [bool; 3],
+    default_ranges: [std::ops::Range<usize>; 3],
     arena: DecodeArena,
 }
 
@@ -856,14 +977,21 @@ impl DecodeBuffers {
         Self {
             models: vec![DecodeTable::default(); CONTEXTS],
             active: Vec::new(),
-            default_filled: [false; 3],
+            default_ranges: Default::default(),
             arena: DecodeArena::default(),
         }
     }
 }
 
 pub(crate) struct Reader<'a, 'b> {
-    models: &'b [DecodeTable],
+    dictionary: Option<u64>,
+    ordinal: u32,
+    next_exception: u32,
+    misses: u32,
+    exceptions: &'a [u8],
+    price_models: &'b [DecodeTable],
+    cmd_models: &'b [DecodeTable],
+    arg_models: &'b [DecodeTable],
     arena: &'b DecodeArena,
     price_ans: rans::Decoder<'a>,
     cmd_ans: rans::Decoder<'a>,
@@ -874,13 +1002,64 @@ pub(crate) struct Reader<'a, 'b> {
 }
 
 impl<'a, 'b> Reader<'a, 'b> {
-    pub(crate) fn new_with(buf: &'b mut DecodeBuffers, mut bytes: &'a [u8]) -> Result<Self> {
-        let family_ranges = [0..PRICE, PRICE..PRICE + COMMAND, PRICE + COMMAND..CONTEXTS];
-        for (fi, range) in family_ranges.iter().cloned().enumerate() {
-            if buf.default_filled[fi] {
-                buf.models[range].fill(DecodeTable::default());
-                buf.default_filled[fi] = false;
+    fn read_decimal(&mut self, symbol: u64, b: u32, dict: u64) -> Result<u64> {
+        let token = symbol - SMALL;
+        let n = (token >> 2) as u32 + 3;
+        if n > 58 {
+            return Err(Error::corrupt("decimal tail too wide"));
+        }
+        let lo = ((4 | (token & 3)) >> b) << n;
+        if lo < dict {
+            return self.decode_symbol_tail(symbol, b);
+        }
+        let ord = self.ordinal;
+        self.ordinal += 1;
+        let mid = if ord == self.next_exception {
+            self.misses += 1;
+            if grid_deficit(self.ordinal, self.misses) {
+                self.dictionary = None;
             }
+            self.next_exception = if self.exceptions.is_empty() {
+                u32::MAX
+            } else {
+                let next = u32::from_le_bytes(take(&mut self.exceptions)?);
+                if next <= ord || next == u32::MAX {
+                    return Err(Error::corrupt("invalid decimal exception index"));
+                }
+                next
+            };
+            self.literal(n as usize)?
+        } else {
+            let start = lo - dict;
+            let first = start.div_ceil(10);
+            let count = (start + (1 << n)).div_ceil(10) - first;
+            if count == 0 {
+                return Err(Error::corrupt("empty decimal range"));
+            }
+            let k = count.ilog2();
+            let short = (2 << k) - count;
+            let head = self.literal(k as usize)?;
+            let idx = if head < short {
+                head
+            } else {
+                (head << 1) + self.literal(1)? - short
+            };
+            (first + idx) * 10 - start
+        };
+        Ok(((lo + mid) << b) | (token & ((1 << b) - 1)))
+    }
+
+    pub(crate) fn new_with(
+        buf: &'b mut DecodeBuffers,
+        mut bytes: &'a [u8],
+        version: u8,
+    ) -> Result<Self> {
+        let ranges = family_ranges(version == 2);
+        let contexts = ranges[2].end;
+        // Clear precisely the ranges filled by the previous block, even if it
+        // used a different layout or decoding failed after setting defaults.
+        for range in &mut buf.default_ranges {
+            buf.models[std::mem::take(range)].fill(DecodeTable::default());
         }
         for id in buf.active.drain(..) {
             buf.models[usize::from(id)] = DecodeTable::default();
@@ -894,7 +1073,7 @@ impl<'a, 'b> Reader<'a, 'b> {
         let mut cursor = packed;
         let n_clusters = u16::from_le_bytes(take(&mut cursor)?);
         let n_clusters_usize = usize::from(n_clusters);
-        if n_clusters_usize > CONTEXTS {
+        if n_clusters_usize > contexts {
             return Err(Error::corrupt("cluster count exceeds context count"));
         }
         let default_clusters = [
@@ -902,8 +1081,8 @@ impl<'a, 'b> Reader<'a, 'b> {
             u16::from_le_bytes(take(&mut cursor)?),
             u16::from_le_bytes(take(&mut cursor)?),
         ];
-        let active_deltas = read_compact_u16(&mut cursor, CONTEXTS)?;
-        let active_map = read_compact_u16(&mut cursor, CONTEXTS)?;
+        let active_deltas = read_compact_u16(&mut cursor, contexts)?;
+        let active_map = read_compact_u16(&mut cursor, contexts)?;
         if active_deltas.len() != active_map.len() {
             return Err(Error::corrupt("mismatched active context map lengths"));
         }
@@ -921,10 +1100,29 @@ impl<'a, 'b> Reader<'a, 'b> {
         let total_freqs = total_syms - n_clusters_usize;
         let cl_sym_deltas = read_compact_u16(&mut cursor, total_syms)?;
         let cl_freqs = read_compact_u16(&mut cursor, total_freqs)?;
-        if cl_sym_deltas.len() != total_syms || cl_freqs.len() != total_freqs || !cursor.is_empty()
-        {
+        if cl_sym_deltas.len() != total_syms || cl_freqs.len() != total_freqs {
             return Err(Error::corrupt("clustered frequency table length mismatch"));
         }
+        let dictionary = if cursor.is_empty() {
+            None
+        } else {
+            if version != 2
+                || take::<1>(&mut cursor)?[0] != GRID_MARKER
+                || !cursor.len().is_multiple_of(4)
+            {
+                return Err(Error::corrupt("invalid decimal exceptions"));
+            }
+            Some(0)
+        };
+        let next_exception = if cursor.is_empty() {
+            u32::MAX
+        } else {
+            let first = u32::from_le_bytes(take(&mut cursor)?);
+            if first == u32::MAX || first == 0 {
+                return Err(Error::corrupt("invalid decimal exception index"));
+            }
+            first
+        };
 
         let mut cluster_tables = Vec::with_capacity(n_clusters_usize);
         let mut syms = Vec::<u8>::with_capacity(256);
@@ -971,12 +1169,11 @@ impl<'a, 'b> Reader<'a, 'b> {
             }
         };
 
-        for (fam_idx, (range, &def)) in family_ranges.into_iter().zip(&default_clusters).enumerate()
-        {
+        for (fam_idx, (range, &def)) in ranges.iter().zip(&default_clusters).enumerate() {
             if def != u16::MAX {
                 let tbl = decode_mapping(def)?;
-                buf.models[range].fill(tbl);
-                buf.default_filled[fam_idx] = true;
+                buf.models[range.clone()].fill(tbl);
+                buf.default_ranges[fam_idx] = range.clone();
             }
         }
 
@@ -984,17 +1181,17 @@ impl<'a, 'b> Reader<'a, 'b> {
         for (&delta, &mapped) in active_deltas.iter().zip(&active_map) {
             id = id
                 .checked_add(usize::from(delta))
-                .filter(|&x| x < CONTEXTS)
+                .filter(|&x| x < contexts)
                 .ok_or_else(|| Error::corrupt("active context id out of bounds"))?;
             buf.models[id] = decode_mapping(mapped)?;
             let fam = if id < PRICE {
                 0
-            } else if id < PRICE + COMMAND {
+            } else if id < ranges[2].start {
                 1
             } else {
                 2
             };
-            if !buf.default_filled[fam] {
+            if buf.default_ranges[fam].is_empty() {
                 buf.active.push(id as u16);
             }
             id += 1;
@@ -1026,8 +1223,16 @@ impl<'a, 'b> Reader<'a, 'b> {
             return Err(Error::corrupt("trailing bytes after rANS stream"));
         }
 
+        let [price, command, argument] = ranges;
         Ok(Self {
-            models: &buf.models,
+            dictionary,
+            ordinal: 0,
+            misses: 0,
+            next_exception,
+            exceptions: cursor,
+            price_models: &buf.models[price],
+            cmd_models: &buf.models[command],
+            arg_models: &buf.models[argument],
             arena: &buf.arena,
             price_ans,
             cmd_ans,
@@ -1108,6 +1313,9 @@ impl<'a, 'b> Reader<'a, 'b> {
     }
 
     pub(crate) fn finish(self) -> Result<()> {
+        if self.next_exception != u32::MAX || !self.exceptions.is_empty() {
+            return Err(Error::corrupt("unused decimal exceptions"));
+        }
         if self.offset != self.bits {
             return Err(Error::corrupt("unconsumed literal bits"));
         }
@@ -1120,10 +1328,20 @@ impl<'a, 'b> Reader<'a, 'b> {
 impl Stream for Reader<'_, '_> {
     const WRITE: bool = false;
 
+    fn is_v2(&self) -> bool {
+        self.cmd_models.len() == COMMAND
+    }
+
+    fn init_quantities(&mut self, _values: &[u64], len: usize) {
+        if self.dictionary.is_some() {
+            self.dictionary = Some(len as u64);
+        }
+    }
+
     #[allow(clippy::inline_always)]
     #[inline(always)]
     fn price_code(&mut self, ctx: Ctx, _: u64) -> Result<u64> {
-        let table = self.models[index_price(ctx)];
+        let table = self.price_models[index_price(ctx)];
         let symbol = if table.is_const() {
             u64::from(table.const_sym())
         } else if table.is_active() {
@@ -1137,7 +1355,7 @@ impl Stream for Reader<'_, '_> {
     #[allow(clippy::inline_always)]
     #[inline(always)]
     fn command(&mut self, ctx: Ctx, _: u64) -> Result<u64> {
-        let table = self.models[PRICE + index_command(ctx)];
+        let table = self.cmd_models[index_command(ctx)];
         let symbol = if table.is_const() {
             u64::from(table.const_sym())
         } else if table.is_active() {
@@ -1154,7 +1372,7 @@ impl Stream for Reader<'_, '_> {
     #[allow(clippy::inline_always)]
     #[inline(always)]
     fn argument(&mut self, ctx: Ctx, _: u64) -> Result<u64> {
-        let table = self.models[PRICE + COMMAND + index_argument(ctx)];
+        let table = self.arg_models[index_argument(ctx)];
         let symbol = if table.is_const() {
             u64::from(table.const_sym())
         } else if table.is_active() {
@@ -1162,13 +1380,92 @@ impl Stream for Reader<'_, '_> {
         } else {
             return Err(Error::corrupt("missing rANS context"));
         };
-        self.decode_symbol_tail(symbol, arg_protected_bits(ctx))
+        let b = arg_protected_bits(ctx);
+        if let Some(dict) = self.dictionary
+            && ctx.0 < 34
+            && symbol >= SMALL
+        {
+            return self.read_decimal(symbol, b, dict);
+        }
+        self.decode_symbol_tail(symbol, b)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decimal_grid_stops_paying_for_exceptions_after_a_lot_step_change() -> Result<()> {
+        let mut enc = EncodeBuffers::new();
+        let mut dec = DecodeBuffers::new();
+        // The first book gives the selector a very strong grid. The next one has
+        // the same vocabulary and a completely different lot step.
+        let dict = 57;
+        let book_a: Vec<_> = (0..128).map(|i| 10_000_000 + 10 * i).collect();
+        let book_b: Vec<_> = (0..256).map(|i| 12_000_001 + 10 * i).collect();
+        let ctx = Ctx(32, 0, 0);
+        let mut w = enc.trainer().into_writer(book_a.len() + book_b.len());
+        for book in [&book_a, &book_b] {
+            w.init_quantities(book, dict);
+            for &q in book {
+                w.price_code(Ctx(0, 0, 0), 0)?;
+                w.argument(ctx, 2 * (dict as u64 + q) + 1)?;
+            }
+        }
+        // 128 aligned tails pay for twelve addresses. The thirteenth
+        // exception ends grid coding for the rest of the part.
+        assert_eq!(w.grid.exceptions.len(), 13);
+        assert_eq!(w.grid.dictionary, None);
+        let mut blob = Vec::new();
+        w.finish(&mut blob)?;
+        assert!(Reader::new_with(&mut dec, &blob, 1).is_err());
+        let mut reader = Reader::new_with(&mut dec, &blob, 2)?;
+        for book in [&book_a, &book_b] {
+            reader.init_quantities(&[], dict);
+            for &q in book {
+                assert_eq!(reader.price_code(Ctx(0, 0, 0), 0)?, 0);
+                assert_eq!(reader.argument(ctx, 0)?, 2 * (dict as u64 + q) + 1);
+            }
+        }
+        reader.finish()?;
+        let end = 4 + u32::from_le_bytes(blob[..4].try_into().unwrap()) as usize;
+        blob[end - 13 * 4..end - 12 * 4].fill(0);
+        assert!(Reader::new_with(&mut dec, &blob, 2).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn decimal_grid_recovers_signed_and_unsigned_interval_edges() -> Result<()> {
+        let mut enc = EncodeBuffers::new();
+        let mut dec = DecodeBuffers::new();
+        let dict = 45usize;
+        let mut cases = Vec::new();
+        for e in 6..59 {
+            let center = ((1u64 << e) - dict as u64).div_ceil(10) * 10;
+            for raw in [center - 10, center, center + 10] {
+                let rank = dict as u64 + raw;
+                cases.extend([
+                    (Ctx(30, 0, 0), rank),
+                    (Ctx(32, 0, 0), 2 * rank),
+                    (Ctx(32, 0, 0), 2 * rank + 1),
+                ]);
+            }
+        }
+        let mut writer = enc.trainer().into_writer(cases.len());
+        writer.init_quantities(&[10; 32], dict);
+        for &(c, v) in &cases {
+            writer.argument(c, v)?;
+        }
+        let mut bytes = Vec::new();
+        writer.finish(&mut bytes)?;
+        let mut reader = Reader::new_with(&mut dec, &bytes, 2)?;
+        reader.init_quantities(&[], dict);
+        for (c, v) in cases {
+            assert_eq!(reader.argument(c, 0)?, v);
+        }
+        reader.finish()
+    }
 
     fn emit(stream: &mut impl Stream, ctx: Ctx, v: u64) -> Result<u64> {
         if ctx.0 < 8 {
@@ -1225,7 +1522,7 @@ mod tests {
         writer.finish(&mut data)?;
 
         let mut dec_buf = DecodeBuffers::new();
-        let mut reader = Reader::new_with(&mut dec_buf, &data)?;
+        let mut reader = Reader::new_with(&mut dec_buf, &data, 2)?;
         for &(c, expected) in &items {
             assert_eq!(emit(&mut reader, c, 0)?, expected);
         }
@@ -1260,10 +1557,10 @@ mod tests {
 
         let mut bad = data.clone();
         bad.push(0);
-        assert!(Reader::new_with(&mut dec_buf, &bad).is_err());
+        assert!(Reader::new_with(&mut dec_buf, &bad, 2).is_err());
 
         // Reused DecodeBuffers must still decode cleanly after a prior error.
-        let mut reader2 = Reader::new_with(&mut dec_buf, &data)?;
+        let mut reader2 = Reader::new_with(&mut dec_buf, &data, 2)?;
         for &(c, expected) in &items {
             assert_eq!(emit(&mut reader2, c, 0)?, expected);
         }
@@ -1282,7 +1579,8 @@ mod tests {
         fast.finish(&mut fast_data)?;
         validate_stream_envelope(&fast_data)?;
         assert!(validate_stream_envelope(&fast_data[..fast_data.len() - 1]).is_err());
-        let mut reader3 = Reader::new_with(&mut dec_buf, &fast_data)?;
+        let mut reader3 = Reader::new_with(&mut dec_buf, &fast_data, 1)?;
+        assert!(!reader3.is_v2());
         for &(c, expected) in &items {
             assert_eq!(emit(&mut reader3, c, 0)?, expected);
         }
@@ -1300,6 +1598,12 @@ mod tests {
         let mut data3 = Vec::new();
         writer3.finish(&mut data3)?;
         assert_eq!(data, data3);
+        let mut reader4 = Reader::new_with(&mut dec_buf, &data3, 2)?;
+        assert!(reader4.is_v2());
+        for &(c, expected) in &items {
+            assert_eq!(emit(&mut reader4, c, 0)?, expected);
+        }
+        reader4.finish()?;
         Ok(())
     }
 
@@ -1339,35 +1643,52 @@ mod tests {
             [&[], &[], &[], &[], &[]],
             &[],
         )?;
-        assert!(Reader::new_with(&mut dec_buf, &bad_nc).is_err());
+        assert!(Reader::new_with(&mut dec_buf, &bad_nc, 2).is_err());
 
         // 2. Invalid default cluster symbol mapping >= n_clusters + 256.
         let bad_def = pack_freq(0, [256, u16::MAX, u16::MAX], [&[], &[], &[], &[], &[]], &[])?;
-        assert!(Reader::new_with(&mut dec_buf, &bad_def).is_err());
+        assert!(Reader::new_with(&mut dec_buf, &bad_def, 2).is_err());
 
         // 3. Cluster alphabet size < 2.
         let bad_k = pack_freq(1, no_def, [&[0], &[0], &[1], &[0], &[]], &[])?;
-        assert!(Reader::new_with(&mut dec_buf, &bad_k).is_err());
+        assert!(Reader::new_with(&mut dec_buf, &bad_k, 2).is_err());
 
         // 4. Symbol delta overflowing 255.
         let bad_sym = pack_freq(1, no_def, [&[0], &[0], &[2], &[250, 10], &[2048]], &[])?;
-        assert!(Reader::new_with(&mut dec_buf, &bad_sym).is_err());
+        assert!(Reader::new_with(&mut dec_buf, &bad_sym, 2).is_err());
 
         // 5. Constant symbol mapping >= n_clusters + 256.
         let bad_const = pack_freq(0, no_def, [&[0], &[256], &[], &[], &[]], &[])?;
-        assert!(Reader::new_with(&mut dec_buf, &bad_const).is_err());
+        assert!(Reader::new_with(&mut dec_buf, &bad_const, 2).is_err());
 
         // 6. Active context delta exceeding CONTEXTS.
         let bad_id = pack_freq(0, no_def, [&[CONTEXTS as u16], &[0], &[], &[], &[]], &[])?;
-        assert!(Reader::new_with(&mut dec_buf, &bad_id).is_err());
+        assert!(Reader::new_with(&mut dec_buf, &bad_id, 2).is_err());
+        let v2_only = pack_freq(0, no_def, [&[17_376], &[0], &[], &[], &[]], &[])?;
+        assert!(Reader::new_with(&mut dec_buf, &v2_only, 1).is_err());
+        Reader::new_with(&mut dec_buf, &v2_only, 2)?.finish()?;
 
         // 7. Trailing byte inside frequency table blob.
         let trailing = pack_freq(0, no_def, [&[0], &[0], &[], &[], &[]], &[0xAA])?;
-        assert!(Reader::new_with(&mut dec_buf, &trailing).is_err());
+        assert!(Reader::new_with(&mut dec_buf, &trailing, 2).is_err());
+
+        // A v2 command default covers wire ID 14,976, the first v1 argument.
+        // A rejected part must never supply a missing default to its successor.
+        let empty = pack_freq(0, no_def, [&[]; 5], &[])?;
+        let mut bad_v2 = pack_freq(0, [u16::MAX, 1, u16::MAX], [&[]; 5], &[])?;
+        bad_v2.push(0);
+        assert!(Reader::new_with(&mut dec_buf, &bad_v2, 2).is_err());
+        let mut v1 = Reader::new_with(&mut dec_buf, &empty, 1)?;
+        assert!(v1.argument(Ctx(30, 0, 0), 0).is_err());
+        let mut bad_v1 = pack_freq(0, [u16::MAX, u16::MAX, 1], [&[]; 5], &[])?;
+        bad_v1.push(0);
+        assert!(Reader::new_with(&mut dec_buf, &bad_v1, 1).is_err());
+        let mut v2 = Reader::new_with(&mut dec_buf, &empty, 2)?;
+        assert!(v2.command(Ctx(24, 0, 0), 0).is_err());
 
         // 8. Valid zero-cluster constant context succeeds after all errors.
         let valid = pack_freq(0, no_def, [&[0], &[7], &[], &[], &[]], &[])?;
-        let mut rdr = Reader::new_with(&mut dec_buf, &valid)?;
+        let mut rdr = Reader::new_with(&mut dec_buf, &valid, 2)?;
         assert_eq!(index_price(Ctx(0, 0, 128)), 0);
         assert_eq!(rdr.price_code(Ctx(0, 0, 128), 0)?, 7);
         rdr.finish()?;

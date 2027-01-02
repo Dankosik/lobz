@@ -5,10 +5,10 @@ use lobz::{
     core::{
         BookBbo, BookEvent, BookSeed, BookSeedLevel, BookSeedSlice, BookSlice, CORE_MAGIC,
         CORE_VERSION, EncodeMode, Frame, MAX_SCALE, MAX_SEED_LEVELS, MAX_TICKS, Scratch,
-        TicksBookSlice, decode_book, decode_book_seed, decode_events, decode_events_with,
-        decode_events_with_bbo, decode_events_with_seed, decode_meta, decode_ticks, encode_book,
-        encode_book_seeded, encode_book_with_mode, encode_ticks, encode_ticks_seeded,
-        encode_ticks_with_mode,
+        TicksBookSlice, decode_book, decode_book_seed, decode_book_with, decode_events,
+        decode_events_with, decode_events_with_bbo, decode_events_with_seed, decode_meta,
+        decode_ticks, encode_book, encode_book_seeded, encode_book_with_mode, encode_ticks,
+        encode_ticks_seeded, encode_ticks_with_mode,
     },
 };
 use proptest::prelude::*;
@@ -131,8 +131,11 @@ fn core_roundtrip_exercises_all_quantity_commands_and_ring_wrap() -> Result<()> 
         &mut scratch,
     )?;
 
-    for block in [&encoded, &encoded_fast] {
-        let decoded_fast_or_opt = decode_book(block, n)?;
+    assert_eq!(encoded[4..8], [2, 0x80, 0, 0]);
+    assert_eq!(encoded_fast[4..8], [1, 0, 0, 0]);
+    // Alternate versions on a populated decoder, including a return to the larger layout.
+    for block in [&encoded, &encoded_fast, &encoded] {
+        let decoded_fast_or_opt = decode_book_with(block, n, &mut scratch)?;
         assert_eq!(decoded_fast_or_opt.ts, ts);
         assert_eq!(decoded_fast_or_opt.cts, cts);
         assert_eq!(decoded_fast_or_opt.u, u);
@@ -523,16 +526,29 @@ fn core_rejects_header_mutations_truncation_and_trailing_bytes() -> Result<()> {
     }
 
     // Recomputing CRC after mutating version or reserved flags must still fail.
-    for (idx, val) in [(4usize, 2u8), (5, 1), (6, 1), (7, 1)] {
-        let mut mutated = encoded[..encoded.len() - 4].to_vec();
-        mutated[idx] = val;
-        let crc = crc32fast::hash(&mutated);
-        mutated.extend_from_slice(&crc.to_le_bytes());
-        std::assert_matches!(
-            decode_book(&mutated, 16),
-            Err(Error::CorruptData(_)),
-            "accepted header mutation at byte {idx}"
-        );
+    let legacy = include_bytes!("fixtures/golden_core.lobc");
+    for (source, other_version, flags) in [(encoded.as_slice(), 1, 0x80), (legacy.as_slice(), 2, 0)]
+    {
+        for (idx, val) in [
+            (4usize, 0u8),
+            (4, 3),
+            (4, other_version),
+            (5, flags ^ 0x80),
+            (5, flags | 1),
+            (6, 1),
+            (7, 1),
+        ] {
+            let mut mutated = source[..source.len() - 4].to_vec();
+            mutated[idx] = val;
+            let crc = crc32fast::hash(&mutated);
+            mutated.extend_from_slice(&crc.to_le_bytes());
+            std::assert_matches!(
+                decode_book(&mutated, 128),
+                Err(Error::CorruptData(_)),
+                "accepted header mutation at byte {idx}"
+            );
+            std::assert_matches!(decode_meta(&mutated, 128), Err(Error::CorruptData(_)));
+        }
     }
     Ok(())
 }
@@ -849,8 +865,12 @@ fn high_precision_scales_and_exact_ticks_api_roundtrip() -> Result<()> {
         qty_lots: &big_qtys,
     };
     let mut scratch = Scratch::default();
-    for mode in [EncodeMode::Optimal, EncodeMode::Fast] {
+    for (mode, header) in [
+        (EncodeMode::Optimal, [2, 0x80, 0, 0]),
+        (EncodeMode::Fast, [1, 0, 0, 0]),
+    ] {
         let enc = encode_ticks_with_mode(&ticks_slice, mode, &mut scratch)?;
+        assert_eq!(enc[4..8], header);
         let dec = decode_ticks(&enc, 16)?;
         assert_eq!(dec.p_scale, 18);
         assert_eq!(dec.q_scale, 18);
@@ -2091,5 +2111,148 @@ fn truncated_compact_dict_and_freq_streams_fail_closed_without_oom() -> Result<(
         decode_ticks(&bad_freq, n),
         Err(Error::CorruptData(_))
     ));
+    Ok(())
+}
+
+#[test]
+fn seeded_v2_history_decimal_tails_and_sparse_dense_roundtrip() -> Result<()> {
+    // Exercise seeded levels across (1) dense affine grid, (2) sparse affine grid
+    // (span > 4096 and span > 4 * rows), and (3) signed wide-span BODY_FLAG_PRICE_TABLE,
+    // driving v2 history (first decrease from seed, reversals, absolute returns to seeded
+    // quantity, repeats, removals, recreations) and v2 0xd1 decimal tails in both Optimal (v2)
+    // and Fast (v1) on a reused Scratch.
+    let cases: [(&str, i64, i64); 3] = [
+        ("dense_affine", 10_000, 2),
+        ("sparse_affine", 10_000, 50_000),
+        ("signed_wide_ptable", -50_000, 2_000_000),
+    ];
+    let mut scratch = Scratch::default();
+
+    for (label, base_p, spread) in cases {
+        let seed_bids = vec![
+            BookSeedLevel {
+                price_ticks: base_p - 2,
+                qty_lots: 100_000,
+            },
+            BookSeedLevel {
+                price_ticks: base_p,
+                qty_lots: 120_000,
+            },
+        ];
+        let seed_asks = vec![
+            BookSeedLevel {
+                price_ticks: base_p + 1,
+                qty_lots: 150_000,
+            },
+            BookSeedLevel {
+                price_ticks: base_p + spread,
+                qty_lots: 180_000,
+            },
+        ];
+        let seed = BookSeedSlice {
+            p_scale: 2,
+            q_scale: 3,
+            continues_snapshot: false,
+            bids: &seed_bids,
+            asks: &seed_asks,
+        };
+
+        let mut ts = Vec::new();
+        let mut is_bid = Vec::new();
+        let mut price_ticks = Vec::new();
+        let mut qty_lots = Vec::new();
+
+        // 48 frames x 4 rows = 192 rows: seeded levels immediately decrease, repeat,
+        // reverse, return to the seeded quantity, clear to 0, and recreate on a
+        // multiple-of-10 lot grid (with occasional non-10 exceptions).
+        for f in 0..48u64 {
+            let t = 1_760_000_000_000 + (f as i64) * 50;
+            let q_bid0 = match f % 8 {
+                0 | 1 => 90_000, // immediate decrease from seeded 120_000, then repeat
+                2 => 140_000,    // increase (+50_000)
+                3 => 170_000,    // +30_000
+                4 => 120_000,    // absolute return to seeded 120_000
+                5 => 100_000 + 790 * f,
+                6 => 0, // clear level
+                _ => 120_000 + u64::from(f == 7),
+            };
+            let q_ask0 = match f % 8 {
+                0 => 130_000, // immediate decrease from seeded 150_000
+                1 => 165_000,
+                2 => 145_000,     // reverse -20_000
+                3 | 4 => 150_000, // absolute return to seeded 150_000, then repeat
+                5 => 180_000 + 310 * f,
+                6 => 0,
+                _ => 150_000 + u64::from(f == 7),
+            };
+            for (bid, p, q) in [
+                (true, base_p, q_bid0),
+                (true, base_p - 2, 100_000 + 10 * (f % 5)),
+                (false, base_p + 1, q_ask0),
+                (false, base_p + spread, 180_000 + 20 * (f % 4)),
+            ] {
+                ts.push(t);
+                is_bid.push(bid);
+                price_ticks.push(p);
+                qty_lots.push(q);
+            }
+        }
+
+        let input = TicksBookSlice {
+            ts: &ts,
+            cts: None,
+            u: None,
+            seq: None,
+            is_snapshot: None,
+            is_bid: &is_bid,
+            p_scale: 2,
+            q_scale: 3,
+            price_ticks: &price_ticks,
+            qty_lots: &qty_lots,
+        };
+
+        let v2 = encode_ticks_seeded(&input, Some(&seed), EncodeMode::Optimal, &mut scratch)?;
+        let v1 = encode_ticks_seeded(&input, Some(&seed), EncodeMode::Fast, &mut scratch)?;
+        assert_eq!(v2[4..8], [2, 0x80, 0, 0], "{label}: expected v2 header");
+        assert_eq!(v1[4..8], [1, 0, 0, 0], "{label}: expected v1 header");
+        assert_eq!(v2[12] & 0x02, 0x02, "{label}: expected BOOK_SEED in v2");
+        assert_eq!(v1[12] & 0x02, 0x02, "{label}: expected BOOK_SEED in v1");
+
+        // Alternate v2 -> v1 -> v2 on the same reused Scratch!
+        for block in [v2.as_slice(), v1.as_slice(), v2.as_slice()] {
+            let dec = lobz::core::decode_ticks_with(block, ts.len(), &mut scratch)?;
+            assert_eq!(dec.ts, ts, "{label}");
+            assert_eq!(dec.is_bid, is_bid, "{label}");
+            assert_eq!(dec.price_ticks, price_ticks, "{label}");
+            assert_eq!(dec.qty_lots, qty_lots, "{label}");
+
+            let got_seed = decode_book_seed(block, ts.len(), MAX_SEED_LEVELS)?
+                .expect("seeded block must decode seed");
+            assert_eq!(got_seed.bids, seed_bids, "{label}");
+            assert_eq!(got_seed.asks, seed_asks, "{label}");
+
+            let mut ev_idx = 0usize;
+            let mut saw_seed = false;
+            decode_events_with_seed(
+                block,
+                ts.len(),
+                &mut scratch,
+                |s| {
+                    let s = s.expect("expected BookSeed");
+                    assert_eq!(s.bids, seed_bids, "{label}");
+                    assert_eq!(s.asks, seed_asks, "{label}");
+                    saw_seed = true;
+                    Ok(())
+                },
+                |ev, _bbo| {
+                    assert_eq!(ev.price_ticks, price_ticks[ev_idx], "{label}");
+                    assert_eq!(ev.qty_lots, qty_lots[ev_idx], "{label}");
+                    ev_idx += 1;
+                    Ok(())
+                },
+            )?;
+            assert!(saw_seed && ev_idx == ts.len(), "{label}");
+        }
+    }
     Ok(())
 }

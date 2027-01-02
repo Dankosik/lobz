@@ -3,7 +3,7 @@
 //! Ordered prices are encoded as active-level ranks, inactive-level ranks
 //! (`select_inactive`), or signed offsets from the best price, outer edge, or
 //! preceding update. Each price level remembers its last two quantities, 12
-//! recent signed quantity deltas (order lifetimes), and shares a 4,096-entry
+//! recent reversals (v2 also supports absolute returns), and shares a 4,096-entry
 //! recent-lot ring plus a frequency-ordered, equal-code-length bucket-sorted
 //! group vocabulary.
 
@@ -749,21 +749,118 @@ impl Grid {
 struct Level {
     last: u64,
     older: u64,
-    recent: [i64; 12],
-    previous: usize,
+    // Both readers and the v2 trainer retain previous distinct amounts.
+    // Fast writes v1 and stores the reverse deltas directly for its linear search.
+    recent: [u64; 12],
+    previous: u32,
+    head: u8,
+    len: u8,
 }
 
 impl Level {
+    /// One scan finds both a reverse move and a return to a previous quantity.
+    /// A zero terminates a level's history; removal is always a separate tag.
     #[inline]
-    fn observe(&mut self, v: u64) {
+    fn matches(&self, q: u64) -> (u8, u8) {
+        let wanted = q.wrapping_sub(self.last);
+        // Build independent masks so the compiler can run comparisons in parallel.
+        // Slot zero of the absolute history is already covered by the first delta.
+        let mut reverse = 0u32;
+        let mut prior = 0u32;
+        let mut newer = self.last;
+        for (i, &v) in self.recent.iter().enumerate() {
+            reverse |= u32::from(v.wrapping_sub(newer) == wanted) << i;
+            prior |= u32::from(v == q) << i;
+            newer = v;
+        }
+        prior &= !1;
+        (
+            if reverse == 0 {
+                0
+            } else {
+                reverse.trailing_zeros() as u8 + 1
+            },
+            if prior == 0 {
+                0
+            } else {
+                prior.trailing_zeros() as u8 + 12
+            },
+        )
+    }
+
+    #[inline]
+    fn past(&self, i: usize) -> u64 {
+        let index = self.head as usize + i;
+        self.recent[if index >= 12 { index - 12 } else { index }]
+    }
+
+    #[inline]
+    fn restore<const V2: bool>(&self, slot: u64) -> Result<u64> {
+        match slot {
+            0 => Ok(self.past(0)),
+            1..=11 => {
+                let i = slot as usize;
+                let delta = self.past(i) as i64 - self.past(i - 1) as i64;
+                self.last
+                    .checked_add_signed(delta)
+                    .ok_or_else(|| Error::corrupt("lifetime quantity overflow"))
+            }
+            12..=22 if V2 => {
+                let v = self.past(slot as usize - 11);
+                if v == 0 {
+                    return Err(Error::corrupt("missing previous quantity"));
+                }
+                Ok(v)
+            }
+            _ => Err(Error::corrupt("invalid lifetime slot")),
+        }
+    }
+
+    #[inline]
+    fn observe<const WRITING: bool, const V2: bool>(&mut self, v: u64) {
         if v == 0 {
             self.recent = [0; 12];
         } else if v != self.last {
-            self.recent.rotate_right(1);
-            self.recent[0] = self.last as i64 - v as i64;
+            if WRITING {
+                self.recent.copy_within(..11, 1);
+                self.recent[0] = if V2 {
+                    self.last
+                } else {
+                    self.last.wrapping_sub(v)
+                };
+            } else {
+                self.head = if self.head == 0 { 11 } else { self.head - 1 };
+                self.recent[usize::from(self.head)] = self.last;
+            }
+        }
+        self.advance::<V2>(v);
+    }
+
+    // Optimal reuses recorded matches, so its context must not read recent.
+    #[inline]
+    fn advance<const V2: bool>(&mut self, v: u64) {
+        if V2 {
+            self.len = if v == 0 {
+                0
+            } else {
+                (self.len + u8::from(v != self.last)).min(12)
+            };
         }
         self.older = self.last;
         self.last = v;
+    }
+
+    #[inline]
+    fn lifetime_place(&self) -> u32 {
+        // Absolute returns and reverse moves share the same history depths.
+        // After a repeat, older equals last and tag 1 no longer covers slot 0.
+        let skip = u8::from(self.last != self.older);
+        match self.len.saturating_sub(skip) {
+            0 | 1 => 0,
+            2 => 1,
+            3..=5 => 2,
+            _ => 3,
+        }
     }
 }
 
@@ -1079,9 +1176,15 @@ impl Dictionary {
 
 // Quantity commands:
 // 0 remove, 1 restore, 2 unchanged, 3 amount, 4 delta,
-// 5 recent amount, 6 recent delta, 7 close an opposite move.
+// 5 recent amount, 6 recent delta, 7 reverse a move or restore a prior amount.
 #[inline]
-fn choice(l: &Level, dict: &Dictionary, recent: &Lots, q: u64) -> (u64, u64) {
+fn choice<const V2: bool>(
+    l: &Level,
+    dict: &Dictionary,
+    recent: &Lots,
+    q: u64,
+    matches: (u8, u8),
+) -> (u64, u64) {
     if q == 0 {
         return (0, 0);
     }
@@ -1116,10 +1219,19 @@ fn choice(l: &Level, dict: &Dictionary, recent: &Lots, q: u64) -> (u64, u64) {
             value = 2 * age + sign;
         }
         if value > 15 {
-            let d = q as i64 - l.last as i64;
-            if let Some(i) = l.recent.iter().position(|&x| x == d) {
-                tag = 7;
-                value = i as u64;
+            if V2 {
+                let (reverse, prior) = matches;
+                if reverse > 0 {
+                    return (7, u64::from(reverse - 1));
+                }
+                if prior > 0 {
+                    return (7, u64::from(prior - 1));
+                }
+            } else {
+                let delta = q.wrapping_sub(l.last);
+                if let Some(i) = l.recent.iter().position(|&x| x == delta) {
+                    return (7, i as u64);
+                }
             }
         }
     }
@@ -1234,11 +1346,19 @@ impl State {
         if dense {
             for &(slot, qty) in seed.bids {
                 debug_assert!((slot as usize) < span && qty > 0);
-                self.dense[slot as usize].last = qty;
+                let level = &mut self.dense[slot as usize];
+                level.last = qty;
+                // A resting seeded level is already live (equivalent to 0 -> qty);
+                // setting len = 1 preserves the v2 command-band invariant when it
+                // first decreases (len > 1 => older decreasing band) and is
+                // ignored by v1.
+                level.len = 1;
             }
             for &(slot, qty) in seed.asks {
                 debug_assert!((slot as usize) < span && qty > 0);
-                self.dense[span + slot as usize].last = qty;
+                let level = &mut self.dense[span + slot as usize];
+                level.last = qty;
+                level.len = 1;
             }
         } else {
             for &(slot, qty) in seed.bids {
@@ -1249,6 +1369,7 @@ impl State {
                 self.touched.push(key as u32);
                 self.pool.push(Level {
                     last: qty,
+                    len: 1,
                     ..Level::default()
                 });
             }
@@ -1260,6 +1381,7 @@ impl State {
                 self.touched.push(key as u32);
                 self.pool.push(Level {
                     last: qty,
+                    len: 1,
                     ..Level::default()
                 });
             }
@@ -1463,6 +1585,7 @@ pub(crate) fn transfer<C: Stream, S: RowSink>(
     if C::TRAIN_ONLY {
         io.prepare_price_plan(rows);
     }
+    io.init_quantities(in_qs, dict.symbols.len());
     if dense {
         let mut levels = DenseLevels(&mut state.dense);
         dispatch_transfer::<C, _, S, false>(
@@ -1528,6 +1651,7 @@ pub(crate) fn transfer_snapshot_diff<C: Stream, S: RowSink>(
     if C::TRAIN_ONLY {
         io.prepare_price_plan(diff_rows);
     }
+    io.init_quantities(in_qs, dict.symbols.len());
     if dense {
         let mut levels = DenseLevels(&mut state.dense);
         dispatch_transfer::<C, _, S, true>(
@@ -1599,47 +1723,34 @@ fn dispatch_transfer<C: Stream, L: LevelAccess, R: RowSink, const SNAP_DIFF: boo
     dict: &Dictionary,
     sink: &mut R,
 ) -> Result<()> {
+    // Choose the model once per book, outside the per-row predictor.
+    macro_rules! run {
+        ($v2:literal) => {
+            transfer_with::<C, L, R, SNAP_DIFF, $v2>(
+                io,
+                grids,
+                history,
+                levels,
+                lots,
+                snap_books,
+                snap_deltas,
+                snap_next,
+                frames,
+                diff_counts,
+                in_ps,
+                in_qs,
+                span,
+                dict,
+                sink,
+            )
+        };
+    }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        let simd_level = SimdLevel::new();
-        dispatch!(simd_level, _ => transfer_with::<C, L, R, SNAP_DIFF>(
-            io,
-            grids,
-            history,
-            levels,
-            lots,
-            snap_books,
-            snap_deltas,
-            snap_next,
-            frames,
-            diff_counts,
-            in_ps,
-            in_qs,
-            span,
-            dict,
-            sink,
-        ))
+        dispatch!(SimdLevel::new(), _ => if io.is_v2() { run!(true) } else { run!(false) })
     }
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-    {
-        transfer_with::<C, L, R, SNAP_DIFF>(
-            io,
-            grids,
-            history,
-            levels,
-            lots,
-            snap_books,
-            snap_deltas,
-            snap_next,
-            frames,
-            diff_counts,
-            in_ps,
-            in_qs,
-            span,
-            dict,
-            sink,
-        )
-    }
+    if io.is_v2() { run!(true) } else { run!(false) }
 }
 
 #[cfg_attr(
@@ -1651,7 +1762,7 @@ fn dispatch_transfer<C: Stream, L: LevelAccess, R: RowSink, const SNAP_DIFF: boo
     clippy::too_many_arguments,
     reason = "hot inner loop avoids bundling disjoint mutable borrows into a wrapper struct"
 )]
-fn transfer_with<C: Stream, L: LevelAccess, R: RowSink, const SNAP_DIFF: bool>(
+fn transfer_with<C: Stream, L: LevelAccess, R: RowSink, const SNAP_DIFF: bool, const V2: bool>(
     io: &mut C,
     grids: &mut [Grid; 2],
     history: &mut [History; 2],
@@ -1711,7 +1822,7 @@ fn transfer_with<C: Stream, L: LevelAccess, R: RowSink, const SNAP_DIFF: bool>(
             }
             let hist = &mut history[side];
             let mut last = 0;
-            let density = if C::TRAIN_ONLY || count == 0 {
+            let count_log = if C::TRAIN_ONLY || count == 0 {
                 0
             } else {
                 count.ilog2()
@@ -1727,6 +1838,11 @@ fn transfer_with<C: Stream, L: LevelAccess, R: RowSink, const SNAP_DIFF: bool>(
                     2
                 } else {
                     3
+                };
+                let density = if V2 && !C::TRAIN_ONLY && place == 3 {
+                    (count - step_idx).ilog2()
+                } else {
+                    count_log
                 };
                 let (code, idx, price, depth) = if C::OPTIMIZE {
                     let plan = io.price_plan(pos);
@@ -1840,9 +1956,12 @@ fn transfer_with<C: Stream, L: LevelAccess, R: RowSink, const SNAP_DIFF: bool>(
                 let state = if level.last == 0 {
                     u32::from(level.older != 0)
                 } else {
-                    2 + (width_old / 3).min(6) + 7 * u32::from(level.last < level.older)
+                    // A fresh live level can only follow zero or a repeat. Its
+                    // first decrease therefore already belongs to the older band.
+                    let band = u32::from(V2 && level.len > 1) + u32::from(level.last < level.older);
+                    2 + (width_old / 3).min(6) + 7 * band
                 };
-                let age = match pos + 1 - level.previous {
+                let age = match pos + 1 - level.previous as usize {
                     0..=16 => 0,
                     17..=128 => 1,
                     _ => 2,
@@ -1853,9 +1972,14 @@ fn transfer_with<C: Stream, L: LevelAccess, R: RowSink, const SNAP_DIFF: bool>(
                     gap + 64 * depth + 256 * age,
                 );
                 let arg_ctx = |tag: u64| {
+                    let p = if V2 && tag == 7 {
+                        level.lifetime_place()
+                    } else {
+                        place
+                    };
                     Ctx(
                         24 + tag as u32 * 2 + u32::from(level.last == 0),
-                        width_old / 3 + 32 * place,
+                        width_old / 3 + 32 * p,
                         hist.tag + 16 * gap + 1024 * depth,
                     )
                 };
@@ -1877,6 +2001,14 @@ fn transfer_with<C: Stream, L: LevelAccess, R: RowSink, const SNAP_DIFF: bool>(
                             gap,
                             depth,
                         );
+                        let arg_id = |tag: u64| {
+                            let base = if V2 && tag == 7 {
+                                arg_context_base(0, width_old, level.lifetime_place(), gap, depth)
+                            } else {
+                                a3
+                            };
+                            base + (tag as usize - 3) * ARG_TAG_STRIDE
+                        };
                         let v3 = dict.rank(qty_in);
                         let mut best = (u32::from(cmd[3]) + io.price_at(a3, 0, v3), 3u64, v3);
                         let c5 = u32::from(cmd[5]);
@@ -1912,22 +2044,23 @@ fn transfer_with<C: Stream, L: LevelAccess, R: RowSink, const SNAP_DIFF: bool>(
                                     best = (cost, 6, v6);
                                 }
                             }
-                            let c7 = u32::from(cmd[7]);
-                            let a7 = a3 + 4 * ARG_TAG_STRIDE;
-                            if c7 + io.min_arg_cost_at(a7) < best.0 {
-                                let delta_signed = qty_in as i64 - level.last as i64;
-                                if let Some(slot_k) =
-                                    level.recent.iter().position(|&x| x == delta_signed)
-                                {
-                                    let cost = c7 + io.price_at(a7, 0, slot_k as u64);
-                                    if cost < best.0 {
-                                        best = (cost, 7, slot_k as u64);
+                            let (reverse, prior) = io.matches_at(pos);
+                            if reverse | prior != 0 {
+                                let c7 = u32::from(cmd[7]);
+                                let a7 = arg_id(7);
+                                for slot in [reverse, prior] {
+                                    if slot != 0 {
+                                        let value = u64::from(slot - 1);
+                                        let cost = c7 + io.price_at(a7, 0, value);
+                                        if cost < best.0 {
+                                            best = (cost, 7, value);
+                                        }
                                     }
                                 }
                             }
                         }
                         io.command_at(cid, best.1)?;
-                        let aid = a3 + (best.1 as usize - 3) * ARG_TAG_STRIDE;
+                        let aid = arg_id(best.1);
                         let b = u32::from(best.1 == 4 || best.1 == 6);
                         io.argument_at(aid, b, best.2)?;
                         (best.1, best.2)
@@ -1938,7 +2071,23 @@ fn transfer_with<C: Stream, L: LevelAccess, R: RowSink, const SNAP_DIFF: bool>(
                     (tag, value)
                 } else {
                     let (tag, value) = if C::WRITE {
-                        choice(level, dict, lots, in_qs[pos])
+                        let q = in_qs[pos];
+                        let matches = if C::TRAIN_ONLY {
+                            let slots = if level.last > 0
+                                && q != 0
+                                && q != level.older
+                                && q != level.last
+                            {
+                                level.matches(q)
+                            } else {
+                                (0, 0)
+                            };
+                            io.record_matches(pos, slots);
+                            slots
+                        } else {
+                            (0, 0)
+                        };
+                        choice::<V2>(level, dict, lots, q, matches)
                     } else {
                         (0, 0)
                     };
@@ -1973,15 +2122,7 @@ fn transfer_with<C: Stream, L: LevelAccess, R: RowSink, const SNAP_DIFF: bool>(
                             .ok_or_else(|| Error::corrupt("quantity delta overflow"))?
                         }
                         5 => lots.get(value)?,
-                        7 => level
-                            .last
-                            .checked_add_signed(
-                                *level
-                                    .recent
-                                    .get(value as usize)
-                                    .ok_or_else(|| Error::corrupt("invalid lifetime slot"))?,
-                            )
-                            .ok_or_else(|| Error::corrupt("lifetime quantity overflow"))?,
+                        7 => level.restore::<V2>(value)?,
                         _ => return Err(Error::corrupt("invalid quantity command tag")),
                     }
                 };
@@ -2004,8 +2145,14 @@ fn transfer_with<C: Stream, L: LevelAccess, R: RowSink, const SNAP_DIFF: bool>(
                         grid.set(idx, true);
                     }
                 }
-                level.observe(qty_out);
-                level.previous = pos + 1;
+                if C::OPTIMIZE {
+                    level.advance::<V2>(qty_out);
+                } else if C::WRITE {
+                    level.observe::<true, V2>(qty_out);
+                } else {
+                    level.observe::<false, V2>(qty_out);
+                }
+                level.previous = (pos + 1) as u32;
                 hist.gap = gap;
                 hist.tag = tag as u32;
                 if SNAP_DIFF {
@@ -2139,6 +2286,91 @@ fn transfer_with<C: Stream, L: LevelAccess, R: RowSink, const SNAP_DIFF: bool>(
 mod tests {
     use super::*;
     use crate::codec::MAX_PRICE_SPAN;
+
+    #[test]
+    fn v1_uses_only_reverse_moves_and_rejects_v2_slots() -> Result<()> {
+        let mut writer = Level::default();
+        let mut reader = Level::default();
+        let mut lots = Lots::default();
+        lots.reset(true);
+        let dict = Dictionary {
+            symbols: Vec::new(),
+            index: DictIndex::Empty,
+        };
+        for q in [100, 137, 125, 125] {
+            writer.observe::<true, false>(q);
+            reader.observe::<false, false>(q);
+        }
+        for (q, slot) in [(137, 0), (88, 1), (25, 2)] {
+            assert_eq!(choice::<false>(&writer, &dict, &lots, q, (0, 0)), (7, slot));
+            assert_eq!(reader.restore::<false>(slot)?, q);
+        }
+        // The return to 100 is a signed delta in v1, an absolute return in v2.
+        assert_eq!(choice::<false>(&writer, &dict, &lots, 100, (0, 0)), (4, 51));
+        assert!(reader.restore::<false>(12).is_err());
+        assert!(reader.restore::<false>(22).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn lifetime_context_counts_changes_and_skips_only_a_redundant_first_slot() {
+        let mut writer = Level::default();
+        let mut reader = Level::default();
+        let mut optimal = Level::default();
+        for (q, len, place) in [
+            (100, 1, 0),
+            (100, 1, 0),
+            (137, 2, 0),
+            (137, 2, 1),
+            (125, 3, 1),
+            (125, 3, 2),
+            (110, 4, 2),
+            (113, 5, 2),
+            (140, 6, 2),
+            (160, 7, 3),
+            (0, 0, 0),
+            (0, 0, 0),
+            (160, 1, 0),
+        ] {
+            writer.observe::<true, true>(q);
+            reader.observe::<false, true>(q);
+            optimal.advance::<true>(q);
+            for level in [&writer, &reader, &optimal] {
+                assert_eq!((level.len, level.lifetime_place()), (len, place));
+            }
+        }
+    }
+
+    #[test]
+    fn lifetime_and_absolute_returns_survive_repeats_wrap_and_reset() -> Result<()> {
+        let mut writer = Level::default();
+        let mut reader = Level::default();
+        for q in [100, 137, 125, 125] {
+            writer.observe::<true, true>(q);
+            reader.observe::<false, true>(q);
+        }
+        assert_eq!(writer.matches(100).1, 13);
+        assert_eq!(reader.restore::<true>(12)?, 100);
+        assert_eq!(reader.restore::<true>(0)?, 137);
+        assert_eq!(reader.restore::<true>(1)?, 88);
+        // A reversal can undo the very first move from zero.
+        assert_eq!(writer.matches(25).0, 3);
+        assert_eq!(reader.restore::<true>(2)?, 25);
+        for q in 200..240 {
+            writer.observe::<true, true>(q);
+            reader.observe::<false, true>(q);
+        }
+        assert_eq!(writer.len, 12);
+        assert_eq!(reader.len, 12);
+        assert_eq!(writer.matches(227).1, 23);
+        assert_eq!(reader.restore::<true>(22)?, 227);
+        assert_eq!(writer.matches(226).1, 0);
+        reader.observe::<false, true>(0);
+        reader.observe::<false, true>(251);
+        assert!(reader.restore::<true>(12).is_err());
+        assert!(reader.restore::<true>(23).is_err());
+        Ok(())
+    }
 
     #[test]
     fn reused_state_cannot_reference_previous_lots() {

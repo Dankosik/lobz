@@ -44,7 +44,7 @@ enum Command {
         /// Write a single standalone LOBP part instead of a LOBZ container.
         #[arg(long)]
         single: bool,
-        /// Use fast single-pass encoding (higher write throughput, wire-compatible v1 output).
+        /// Use single-pass encoding and write v1 parts for older readers.
         #[arg(long)]
         fast: bool,
         /// Embed starting resting book seeds into each LOBZ part for O(1) mid-file BBO seeking.

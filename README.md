@@ -8,7 +8,16 @@
 
 `lobz` models the live state of an order book — active price levels, best-price anchors, per-level quantity history, short-lived order cancellations, and recent lot sizes — then entropy-codes the residuals with a self-contained, deterministic 12-bit rANS coder and Pcodec metadata lanes.
 
-- **~3.3× smaller than Parquet + Zstd-12** and **~1.6× smaller than Pcodec** (and **13.0% smaller than Aura 1.1.0**) on real multi-million-row exchange L2 feeds — bit-exact down to IEEE-754 `f64` bit patterns, exact signed integer ticks (`TicksBookSlice`), Arrow `Int64`/`UInt64`/`Decimal128` (`0..=18` decimals), and `Utf8View`/`LargeUtf8` columns.
+> **Wire format versions.** The default two-pass `Optimal` encoder writes
+> history-aware **v2** `LOBC` blocks and `LOBP` parts (`22,752` contexts,
+> level-history reversals & absolute returns, `0xd1` decimal tails, and v2
+> metadata modes). For single-pass encoding or older v1 readers (`cfd1f4a`),
+> use `EncodeMode::Fast`, `lobz pack --fast`, or Python `fast=True` to write
+> **v1** blocks/parts. Readers accept **both** v1 and v2 transparently, and the
+> seekable `LOBZ` container stays at **v1** in both modes. See
+> [SPEC.md](https://github.com/Dankosik/lobz/blob/main/SPEC.md).
+
+- **~3.3× smaller than Parquet + Zstd-12** and **~1.6× smaller than Pcodec** (and **13.0% smaller than Aura 1.1.0**) on real multi-million-row exchange L2 feeds (pre-merge v1 `Optimal` baseline; history-aware v2 compresses further) — bit-exact down to IEEE-754 `f64` bit patterns, exact signed integer ticks (`TicksBookSlice`), Arrow `Int64`/`UInt64`/`Decimal128` (`0..=18` decimals), and `Utf8View`/`LargeUtf8` columns.
 - **Universal L2 coverage:** automatically detects periodic Top-N snapshots (`BODY_FLAG_SNAPSHOT_DIFF`, up to **522×** on synthetic Top-20 and **2.1×–4.0× smaller than Parquet** on real exchange snapshots), handles **negative calendar-spread prices and wide outlier spans `> 2^20` ticks** via automatic sorted price tables (`BODY_FLAG_PRICE_TABLE`), preserves **arbitrary typed & nullable side columns** (`PART_FLAG_SIDE_COLUMNS` — CME `orders`, `flags`, `Decimal128`, `Float32/64`, strings, binary) and nullable optional core columns (`cts`/`u`/`seq`/`is_snapshot`), and packs multi-symbol / multi-exchange tables into seekable `LOBP`/`LOBZ` archives.
 - **O(1) mid-file resting book & BBO seeking (`--seed`):** embeds compact per-part resting L2 book seeds (`BODY_FLAG_BOOK_SEED` / `CONTAINER_FLAG_SEEDED`) at only **+0.11% (+33 KB across 15.8M rows)** overhead for instant mid-stream `seed` and exact live `bbo` replay (`5.0 ms` in-memory 1% BBO seek via `lobz_py`).
 - **Fast parallel packing, low RSS & crash-safe recovery:** packs 15.8M rows in **1.38 s** (`1.08 s` `--fast`, **0.85 s** zero-copy `lobz_py` at 4t) with **187 / 114 MiB** 1t CLI peak RSS, supports O(1) `LOBX` time & symbol slicing and metadata-only `decode_meta` / `lobz meta` scans, and recovers intact prefixes of truncated or partially corrupted `.lobz` files via `salvage`.
@@ -46,6 +55,8 @@ Or build from source (requires Rust `1.101+` and `maturin`): `maturin develop --
 ---
 
 ## Benchmarks
+
+> **Measurement baseline:** The tables below and [`bench/RESULTS.md`](https://github.com/Dankosik/lobz/blob/main/bench/RESULTS.md) were measured on pre-merge commit `190e3ed` (v1 `Optimal` baseline, before merging upstream `81cc29d`'s history-aware v2 compression for `Optimal`).
 
 Measured on **Apple M5 Pro** (`macOS-26.6-arm64`, 15 logical cores, 48 GiB RAM, Rust `1.101.0`, Python `3.15.3`, PyArrow `27.0.0`, Polars `2.2.0`, DuckDB `2.0.1`, Aura `1.1.0`) using [`bench/run_bench.py`](https://github.com/Dankosik/lobz/blob/main/bench/README.md). Every codec passed strict pre-timing bit-exact roundtrip verification (schema, row order, exact IEEE-754 `f64` bit patterns, null bitmaps, 1% time slices, and reference BBO checks).
 
@@ -161,7 +172,7 @@ python bench/run_bench.py --synthetic --rows 100000 --rounds 1
 # Compress an Arrow IPC table into a seekable LOBZ container (524k rows/part, 4 workers)
 lobz pack --workers 4 --rows 524288 book.ipc book.lobz
 
-# Fast single-pass packing (higher write throughput, 100% wire-compatible LOBZ v1)
+# Fast single-pass packing (v1 parts in a LOBZ v1 container)
 lobz pack --fast --workers 4 --rows 524288 book.ipc book.lobz
 
 # Embed per-part starting resting book seeds (+~0.11% size) for O(1) mid-file BBO replay
@@ -239,9 +250,10 @@ let ticks = TicksBookSlice {
     qty_lots: &qty_lots,
 };
 
+// Default 2-pass Optimal writes LOBC v2; Fast writes single-pass LOBC v1.
 let bytes = encode_ticks_seeded(&ticks, Some(&seed), EncodeMode::Optimal, &mut scratch)?;
 
-// Or encode f64 slices with optional resting seed:
+// Or encode f64 slices with optional resting seed (LOBC v1 via EncodeMode::Fast):
 let price = [-1.25, 100_000.0];
 let qty = [1.5, 2.0];
 let f64_bytes = encode_book_seeded(
@@ -387,15 +399,15 @@ Arrow RecordBatch / BookSlice / TicksBookSlice
           ├─► Optional per-part resting L2 book seed (BODY_FLAG_BOOK_SEED / CONTAINER_FLAG_SEEDED)
           └─► Stateful L2 predictor (per side, auto BODY_FLAG_SNAPSHOT_DIFF for Top-N snapshots):
                 • Active-level 3-tier bitmap (active & inactive rank/select + best/edge offsets)
-                • Per-level state (last, older, 12-slot signed lifetime FIFO)
+                • Per-level state (last, older, 12 changes of quantity — reversals & v2 returns)
                 • 4,096-entry recent-lot ring + equal-code-length bucket-sorted vocabulary
-                └─► 2-pass cost-minimizing encoder (or 1-pass --fast)
-                      └─► 17,376 contexts → MDL clustering + zero-bit constants
-                            └─► 3-stream 4-way sparse alias-table 12-bit rANS + split literal bit tape
+                └─► 2-pass cost-minimizing encoder (v2) or 1-pass --fast (v1)
+                      └─► 22,752 contexts (17,376 in v1) → MDL clustering + zero-bit constants
+                            └─► 3-stream 4-way sparse alias-table 12-bit rANS + split literal/decimal bit tape
                                   └─► Self-contained CRC32 LOBP parts + LOBX time/symbol index (salvageable)
 ```
 
-For the frozen v1.0 bit-level wire format and conformance vectors, see [SPEC.md](https://github.com/Dankosik/lobz/blob/main/SPEC.md).
+For the frozen bit-level wire format (LOBZ v1 + LOBP/LOBC v1 & v2) and conformance vectors, see [SPEC.md](https://github.com/Dankosik/lobz/blob/main/SPEC.md).
 
 ---
 
@@ -410,7 +422,7 @@ cargo test --all-features
 cargo test --doc --all-features
 ```
 
-Seven golden wire-conformance fixtures live in `tests/fixtures/` (`tests/conformance.rs`), and `libFuzzer` targets (`decode_core` and `decode_container`) live under `fuzz/`. See [SECURITY.md](https://github.com/Dankosik/lobz/blob/main/SECURITY.md) for decoder safety bounds.
+Twelve golden wire-conformance fixtures (covering both v1 `Fast` and v2 `Optimal` layouts) live in `tests/fixtures/` (`tests/conformance.rs`), and `libFuzzer` targets (`decode_core` and `decode_container`) live under `fuzz/`. See [SECURITY.md](https://github.com/Dankosik/lobz/blob/main/SECURITY.md) for decoder safety bounds.
 
 ---
 

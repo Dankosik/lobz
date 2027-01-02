@@ -718,32 +718,30 @@ impl<'a> Encoder<'a> {
         let mut s1 = self.states[1];
         let mut s0 = self.states[0];
 
-        let mut packed = 0u64;
-        let mut shift = 0u32;
-        if (s3 >> 20) >= f3 {
-            packed |= u64::from(s3 as u16) << shift;
-            shift += 16;
-            s3 >>= 16;
+        // Prepend lanes 1..3 so the retained words are in reverse lane order.
+        // When lane 0 emits nothing its bits sit above the retained prefix.
+        let b0 = (s0 >> 20) >= f0;
+        let b1 = (s1 >> 20) >= f1;
+        let b2 = (s2 >> 20) >= f2;
+        let b3 = (s3 >> 20) >= f3;
+        let mut packed = u64::from(s0 as u16);
+        if b1 {
+            packed = packed << 16 | u64::from(s1 as u16);
         }
-        if (s2 >> 20) >= f2 {
-            packed |= u64::from(s2 as u16) << shift;
-            shift += 16;
-            s2 >>= 16;
+        if b2 {
+            packed = packed << 16 | u64::from(s2 as u16);
         }
-        if (s1 >> 20) >= f1 {
-            packed |= u64::from(s1 as u16) << shift;
-            shift += 16;
-            s1 >>= 16;
+        if b3 {
+            packed = packed << 16 | u64::from(s3 as u16);
         }
-        if (s0 >> 20) >= f0 {
-            packed |= u64::from(s0 as u16) << shift;
-            shift += 16;
-            s0 >>= 16;
-        }
-        if shift != 0 {
-            let bytes = packed.to_le_bytes();
-            self.dst.extend_from_slice(&bytes[..(shift >> 3) as usize]);
-        }
+        let count = usize::from(b0) + usize::from(b1) + usize::from(b2) + usize::from(b3);
+        s0 = if b0 { s0 >> 16 } else { s0 };
+        s1 = if b1 { s1 >> 16 } else { s1 };
+        s2 = if b2 { s2 >> 16 } else { s2 };
+        s3 = if b3 { s3 >> 16 } else { s3 };
+        let used = self.dst.len() + 2 * count;
+        self.dst.extend_from_slice(&packed.to_le_bytes());
+        self.dst.truncate(used);
 
         let q3 = ((u128::from(s3) * u128::from(e3.rcp)) >> 63) as u32;
         let q2 = ((u128::from(s2) * u128::from(e2.rcp)) >> 63) as u32;
@@ -1022,6 +1020,32 @@ mod tests {
                 }
                 assert!(seen_slot.iter().all(|&x| x));
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quad_output_matches_scalar_for_every_renormalization_mask() -> Result<()> {
+        let mut arena = EncodeArena::default();
+        let table = arena.build_sparse(&[0, 1], &[2, 4094], true)?;
+        for mask in 0u32..16 {
+            let states = std::array::from_fn(|lane| {
+                let high = 1 + ((mask >> lane) & 1);
+                (high << 20) | (0x1234 + lane as u32)
+            });
+            let mut reference = vec![0x42];
+            let mut scalar = Encoder::new(&mut reference, 4);
+            scalar.states = states;
+            for lane in (0..4).rev() {
+                scalar.encode_lane_sym(lane, &arena, table, 0)?;
+            }
+            scalar.finish();
+            let mut actual = vec![0x42];
+            let mut quad = Encoder::new(&mut actual, 4);
+            quad.states = states;
+            quad.encode_quad(&arena, [table; 4], [0; 4])?;
+            quad.finish();
+            assert_eq!(actual, reference, "mask {mask:04b}");
         }
         Ok(())
     }

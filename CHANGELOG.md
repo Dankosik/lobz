@@ -6,8 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ## [1.0.0] - 2027-01-02
 
-Initial stable `1.0.0` release with a **frozen v1.0 wire format** (`LOBZ` v1,
-`LOBX`, `LOBP` v1, and `LOBC` v1 — specified in `SPEC.md`).
+Initial stable `1.0.0` release with a **frozen wire format specification**
+(`LOBZ` v1, `LOBX`, and dual v1/v2 `LOBP`/`LOBC` — specified in `SPEC.md`).
 
 ### Added
 - **Standalone `lobz` Rust crate & CLI** (Edition 2024, `#![forbid(unsafe_code)]`,
@@ -15,6 +15,21 @@ Initial stable `1.0.0` release with a **frozen v1.0 wire format** (`LOBZ` v1,
   (`--no-default-features`, depending only on `pco`, `crc32fast`,
   `fearless_simd`, and `strength_reduce`) and a default Apache Arrow container
   layer (`feature = "arrow"`, `feature = "cli"`).
+- **History-aware v2 blocks for `Optimal` with v1 compatibility for `Fast`:**
+  - The default 2-pass `EncodeMode::Optimal` encoder writes `LOBC` blocks and
+    `LOBP` parts in **v2** (22,752 contexts, `EXTENDED_CONTEXTS = 0x80`):
+    distinguishes fresh vs older price levels, conditions interior price codes
+    on remaining updates in the side, uses per-level quantity history for both
+    reverse moves (`0..=11`) and absolute returns (`12..=22`), reuses Pass-1
+    history matches in Pass 2, adds optional `0xd1` decimal-grid literal tails,
+    and introduces v2 metadata modes (queue-based lag prediction mode 3,
+    repeated-timestamp side-count splits mode 3, and elapsed/size-conditioned
+    sequence residuals mode 4).
+  - Readers accept **both** v2 and v1 (`cfd1f4a` + additive v1.0 flags)
+    including mixed-version `LOBZ` containers and reused `Scratch` buffers.
+    Select `EncodeMode::Fast` (`lobz pack --fast` or `fast=True`) to write
+    single-pass v1 blocks/parts. The seekable `LOBZ` container and `LOBX`
+    footer stay at v1 in both modes.
 - **Wide price spans & signed prices (`BODY_FLAG_PRICE_TABLE`, `1 << 2`):**
   automatically encodes a compact sorted distinct-price table (`ptable_bytes`)
   whenever `price_lo < 0` or `(price_hi - price_lo) / price_step >= 2^20`,
@@ -59,15 +74,14 @@ Initial stable `1.0.0` release with a **frozen v1.0 wire format** (`LOBZ` v1,
   `LOBX_EXT_SYMBOLS`) and container CRC-32 preserving `CONTAINER_FLAG_SEEDED`.
 - **Seekable `LOBZ` v1 containers & multi-symbol indexing (`PART_FLAG_MULTI_BOOK`,
   `LOBX_EXT_SYMBOLS`):**
-  self-contained CRC32-checked `LOBP` v1 parts with a trailing `LOBX` per-part
+  self-contained CRC32-checked `LOBP` v1/v2 parts with a trailing `LOBX` per-part
   `[min_ts, max_ts]` and symbol index for O(1) `Options::inspect`,
   `Options::{decode_range, decode_filtered, decode_events_range,
   decode_events_filtered, decode_meta_range, decode_meta_filtered}`, CLI
   `--from-ts`/`--to-ts`/`--symbol`, and Python `lobz.scan(..., symbol=...)`.
 - **Streaming replay, metadata-only scans & single-pass `--fast` mode:**
   zero-allocation `decode_events*`, rANS-skipping `decode_meta*` / `lobz meta`,
-  and wire-compatible single-pass `EncodeMode::Fast` (`lobz pack --fast`,
-  `lobz.pack(..., fast=True)`).
+  and single-pass `EncodeMode::Fast` (`lobz pack --fast`, `lobz.pack(..., fast=True)`).
 - **Zero-copy Python bindings (`python/`):**
   Arrow PyCapsule Interface (`__arrow_c_schema__`, `__arrow_c_stream__`) for
   Polars, PyArrow, and DuckDB (`lobz.scan`, `lobz.bbo`, `lobz.seed`,
@@ -87,23 +101,26 @@ Initial stable `1.0.0` release with a **frozen v1.0 wire format** (`LOBZ` v1,
 ### Security & Conformance
 - **Frozen wire specification & golden conformance suite (`SPEC.md`,
   `tests/conformance.rs`, `tests/fixtures/`):**
-  froze `LOBZ` v1 / `LOBX` / `LOBP` v1 / `LOBC` v1 wire layouts backed by 7
-  committed binary conformance fixtures (`golden_core.lobc`,
-  `golden_snapshot_diff.lobc`, `golden_wide_signed.lobc`,
-  `golden_single.lobp`, `golden_blocked.lobz`, `golden_seeded.lobz`,
-  `golden_multi_side.lobz`) and negative fail-closed mutation conformance tests
-  (bad magic, version `2`, reserved flag bits, mutually exclusive
-  `SNAPSHOT_DIFF | BOOK_SEED`, bad CRC-32, trailing bytes, non-`RANS_L` EOF
-  sentinel, and `LOBX` symbol mismatch).
+  froze `LOBZ` v1 / `LOBX` / `LOBP` v1 & v2 / `LOBC` v1 & v2 wire layouts
+  backed by 12 committed binary conformance fixtures (`golden_core.lobc`,
+  `golden_core_v2.lobc`, `history_v1.lobc`, `history_v2.lobc`,
+  `golden_snapshot_diff.lobc`, `golden_wide_signed.lobc`, `golden_single.lobp`,
+  `golden_single_v2.lobp`, `golden_blocked.lobz`, `golden_blocked_v2.lobz`,
+  `golden_seeded.lobz`, `golden_multi_side.lobz`) and negative fail-closed
+  mutation conformance tests (bad magic, unsupported version `3`, untagged
+  version `2`, reserved flag bits, mutually exclusive `SNAPSHOT_DIFF | BOOK_SEED`,
+  bad CRC-32, trailing bytes, non-`RANS_L` EOF sentinel, and `LOBX` symbol
+  mismatch).
 - **Cumulative pre-allocation budgets & decompression-bomb hardening (`SECURITY.md`):**
   every `LOBP` decode, verify, event, metadata, and seed path enforces a
   cumulative `Options::max_bytes` auxiliary budget across single-book and
-  multi-book parts, charging each book's `price_table` (`price_span * 8`) and
-  `seed_bytes` (`(bid_count + ask_count) * 16`) before allocation; `Tag 0x00`
-  constant lanes validate bounds with zero allocation before reserving buffers;
-  symbol-filtered Arrow reads charge variable-width side columns strictly for
-  matching `out_rows`; and `Decimal128` precision/scale bounds are enforced on
-  both core and side columns.
+  multi-book parts, charging each book's `price_table` (`price_span * 8`),
+  `seed_bytes` (`(bid_count + ask_count) * 16`), and frame metadata before
+  allocation; `Tag 0x00` constant lanes validate bounds with zero allocation
+  before reserving buffers; symbol-filtered Arrow reads charge variable-width
+  side columns strictly for matching `out_rows`; `parse_part_prefix` bounds row
+  counts before decoding schemas/strings; and `Decimal128` precision/scale
+  bounds are enforced on both core and side columns.
 - **Expanded fuzzing & property testing:**
   extended `proptest` suites (`tests/core_api.rs`, `tests/container_api.rs`)
   and `cargo-fuzz` (`libFuzzer`) targets (`fuzz/fuzz_targets/decode_core.rs`,
@@ -114,8 +131,8 @@ Initial stable `1.0.0` release with a **frozen v1.0 wire format** (`LOBZ` v1,
 
 ### Compression
 - **Deterministic MDL context clustering & zero-bit constant contexts (`src/cluster.rs`, `src/model.rs`, `src/rans.rs`):**
-  merges sparse contexts across 17,376 fixed contexts using pure-integer Q16
-  `log2` MDL criteria, routes single-symbol contexts to zero-bit constants,
+  merges sparse contexts across 22,752 contexts (17,376 in v1) using pure-integer
+  Q16 `log2` MDL criteria, routes single-symbol contexts to zero-bit constants,
   quantizes frequencies with deterministic 128-bit Padé KL ratios, compacts
   sparse alias tables to `n_active.next_power_of_two()` buckets, and adds
   per-family default clusters + compact LEB128 varint sub-tables and 0-byte

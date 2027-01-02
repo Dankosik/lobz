@@ -93,14 +93,17 @@ rows = duckdb.sql("SELECT side, count(*) FROM stream GROUP BY side").fetchall()
 - `lobz.info(path, *, rows=2_097_152, max_bytes=134_217_728) -> dict`
   O(1) metadata inspection returning `format` (`"single"` | `"blocked"`),
   `version`, `total_bytes`, `total_rows`, `min_ts`, `max_ts`, `parts`,
-  `columns`, `symbols`, and `seeded`.
+  `columns`, `symbols`, and `seeded`. For `"single"`, `version` identifies the
+  stored `LOBP` part (`1` or `2`). For `"blocked"` it identifies the `LOBZ`
+  container (`1` in both packing modes).
 - `lobz.pack(data, path, *, rows=524_288, workers=1, single=False, fast=False, seed=False, max_bytes=134_217_728) -> list[dict]`
   Imports any `__arrow_c_stream__` object (normalizing `Utf8View`/`LargeUtf8`
   to `Utf8` and `BinaryView`/`LargeBinary` to `Binary` while preserving null
   buffers, typed side columns, and nullable optional core columns) and writes
   atomically via a temporary file in the destination directory followed by
-  rename. Pass `fast=True` for single-pass `EncodeMode::Fast` encoding and
-  `seed=True` to embed per-part starting resting book seeds.
+  rename. Default `Optimal` writes history-aware `LOBP` v2 parts; pass
+  `fast=True` for single-pass `EncodeMode::Fast` with v1 parts (readers accept
+  both versions). Pass `seed=True` to embed per-part starting resting book seeds.
 - `lobz.verify(path, *, workers=1, rows=2_097_152, max_bytes=134_217_728) -> dict`
   Full checksum and lossless decode verification; returns the file info dict
   (including `seeded`) or raises `ValueError` / `OSError`.

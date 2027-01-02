@@ -17,8 +17,10 @@ use pco::{
 
 /// Magic header for standalone Arrow-free core blocks produced by [`encode_book`].
 pub const CORE_MAGIC: &[u8; 4] = b"LOBC";
-/// Wire format version for `LOBC` core blocks.
-pub const CORE_VERSION: u8 = 1;
+/// Default `LOBC` writer version. Fast encoding retains version 1.
+pub const CORE_VERSION: u8 = 2;
+// Prevent confusing the new context layout with untagged v2 research blocks.
+const EXTENDED_CONTEXTS: u8 = 1 << 7;
 /// Maximum number of distinct tick slots allowed in one price grid (`2^20`).
 pub const MAX_PRICE_SPAN: usize = 1 << 20;
 /// Maximum supported base-10 decimal scale (`18`, i.e., `10^-18` resolution).
@@ -91,10 +93,10 @@ pub(crate) fn pow10_f64(scale: u8) -> f64 {
         .unwrap_or_else(|| 10f64.powi(i32::from(scale)))
 }
 
-/// Encoding speed/compression trade-off for `LOBC`, `LOBP`, and `LOBZ` v1.
+/// Encoding speed/compression trade-off for `LOBC`, `LOBP`, and `LOBZ`.
 ///
-/// Both modes emit 100% wire-compatible v1 bitstreams decodable by any standard
-/// v1 decoder.
+/// Optimal writes v2 blocks and parts. Fast retains the v1 wire format.
+/// The seekable container stays at v1 in both modes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EncodeMode {
     /// Default 2-pass cost-minimizing encoder (maximum compression ratio).
@@ -103,6 +105,42 @@ pub enum EncodeMode {
     /// Single-pass heuristic encoder skipping Pass-1 training and Pass-2
     /// candidate cost search for higher write throughput.
     Fast,
+}
+
+impl EncodeMode {
+    pub(crate) fn wire_header(self, flags: u8) -> [u8; 4] {
+        match self {
+            Self::Fast => [1, flags, 0, 0],
+            Self::Optimal => [CORE_VERSION, flags | EXTENDED_CONTEXTS, 0, 0],
+        }
+    }
+}
+
+pub(crate) fn parse_wire_header(
+    [version, flags, r0, r1]: [u8; 4],
+    allowed: u8,
+) -> Result<(u8, u8)> {
+    let required = match version {
+        1 => 0,
+        CORE_VERSION => EXTENDED_CONTEXTS,
+        _ => {
+            return Err(Error::corrupt(format!(
+                "unsupported block version {version}"
+            )));
+        }
+    };
+    if flags & !allowed != required || r0 != 0 || r1 != 0 {
+        return Err(Error::corrupt("invalid block flags or reserved bytes"));
+    }
+    Ok((version, flags))
+}
+
+/// Keep the validated envelope version with the remaining bytes through
+/// metadata, dictionary and entropy decoding, even across mixed-version parts.
+#[derive(Clone, Copy)]
+pub(crate) struct BlockBody<'a> {
+    pub(crate) version: u8,
+    pub(crate) bytes: &'a [u8],
 }
 
 /// Metadata for one grouped L2 update frame (consecutive rows sharing the same
@@ -1701,6 +1739,7 @@ pub(crate) fn decode_seed_from_bytes(
 
 /// Parsed per-book header and zero-copy payload slices returned by [`parse_body_meta`].
 pub(crate) struct ParsedBodyMeta<'a> {
+    pub(crate) version: u8,
     pub(crate) header: BookHeader,
     pub(crate) frames: Vec<Frame>,
     pub(crate) ptable_bytes: Option<&'a [u8]>,
@@ -1711,11 +1750,12 @@ pub(crate) struct ParsedBodyMeta<'a> {
 
 pub(crate) fn parse_body_meta_with_limits<'a>(
     rows: usize,
-    mut data: &'a [u8],
+    body: BlockBody<'a>,
     max_seed_levels: usize,
     expected_frames: Option<usize>,
     aux_budget: Option<&mut usize>,
 ) -> Result<ParsedBodyMeta<'a>> {
+    let mut data = body.bytes;
     let [body_flags, p_scale, q_scale] = take(&mut data)?;
     if body_flags & !BODY_FLAGS_KNOWN != 0 {
         return Err(Error::corrupt("non-zero reserved flags in core payload"));
@@ -1801,7 +1841,7 @@ pub(crate) fn parse_body_meta_with_limits<'a>(
             take_aux_bytes(aux_budget, frame_bytes)?;
         }
     }
-    let frames = meta::unpack(metadata, rows)?;
+    let frames = meta::unpack(metadata, rows, body.version)?;
     let entries = frames.iter().try_fold(0usize, |acc, frame| {
         acc.checked_add(frame.asks as usize)?
             .checked_add(frame.bids as usize)
@@ -1850,6 +1890,7 @@ pub(crate) fn parse_body_meta_with_limits<'a>(
         has_price_table,
     };
     Ok(ParsedBodyMeta {
+        version: body.version,
         header,
         frames,
         ptable_bytes,
@@ -1859,16 +1900,16 @@ pub(crate) fn parse_body_meta_with_limits<'a>(
     })
 }
 
-pub(crate) fn parse_body_meta(rows: usize, data: &[u8]) -> Result<ParsedBodyMeta<'_>> {
-    parse_body_meta_with_limits(rows, data, MAX_SEED_LEVELS, None, None)
+pub(crate) fn parse_body_meta(rows: usize, body: BlockBody<'_>) -> Result<ParsedBodyMeta<'_>> {
+    parse_body_meta_with_limits(rows, body, MAX_SEED_LEVELS, None, None)
 }
 
 pub(crate) fn parse_body_meta_budgeted<'a>(
     rows: usize,
-    data: &'a [u8],
+    body: BlockBody<'a>,
     aux_budget: Option<&mut usize>,
 ) -> Result<ParsedBodyMeta<'a>> {
-    parse_body_meta_with_limits(rows, data, MAX_SEED_LEVELS, None, aux_budget)
+    parse_body_meta_with_limits(rows, body, MAX_SEED_LEVELS, None, aux_budget)
 }
 
 fn validate_parsed_body_envelope(
@@ -1928,10 +1969,10 @@ pub(crate) fn validate_body_envelope_tail(mut rest: &[u8]) -> Result<()> {
 
 pub(crate) fn validate_body_meta(
     rows: usize,
-    data: &[u8],
+    body: BlockBody<'_>,
     mut aux_budget: Option<usize>,
 ) -> Result<(BookHeader, Vec<Frame>)> {
-    let parsed = parse_body_meta_budgeted(rows, data, aux_budget.as_mut())?;
+    let parsed = parse_body_meta_budgeted(rows, body, aux_budget.as_mut())?;
     validate_parsed_body_envelope(&parsed, MAX_SEED_LEVELS, aux_budget.as_mut())?;
     Ok((parsed.header, parsed.frames))
 }
@@ -2079,26 +2120,42 @@ fn index_price_ticks_with_seed(
 
     let anchor = ticks[0];
     let (mut lo, mut hi, mut step) = (anchor, anchor, 0u64);
-    for &scaled in &ticks[1..] {
+    let mut prices = ticks[1..].iter();
+    for &scaled in prices.by_ref() {
         lo = lo.min(scaled);
         hi = hi.max(scaled);
-        if step != 1 {
-            let d = scaled.abs_diff(anchor);
-            if d != 0 {
-                step = if step == 0 { d } else { gcd(d, step) };
+        let d = scaled.abs_diff(anchor);
+        if d != 0 {
+            step = if step == 0 { d } else { gcd(d, step) };
+            if step == 1 {
+                break;
             }
         }
     }
-    for &lvl in seed_bids.iter().chain(seed_asks) {
-        let scaled = lvl.price_ticks;
+    // The GCD cannot change after reaching one. Vectorize the remaining min/max.
+    for &scaled in prices {
         lo = lo.min(scaled);
         hi = hi.max(scaled);
-        if step != 1 {
+    }
+    let mut seed_iter = seed_bids.iter().chain(seed_asks);
+    if step != 1 {
+        for &lvl in seed_iter.by_ref() {
+            let scaled = lvl.price_ticks;
+            lo = lo.min(scaled);
+            hi = hi.max(scaled);
             let d = scaled.abs_diff(anchor);
             if d != 0 {
                 step = if step == 0 { d } else { gcd(d, step) };
+                if step == 1 {
+                    break;
+                }
             }
         }
+    }
+    for &lvl in seed_iter {
+        let scaled = lvl.price_ticks;
+        lo = lo.min(scaled);
+        hi = hi.max(scaled);
     }
     let step = step.max(1);
 
@@ -2384,7 +2441,7 @@ impl Scratch {
         )?;
 
         let frames = build_frames(input);
-        let timing = meta::pack(&frames)?;
+        let timing = meta::pack(&frames, mode)?;
         let snap_diff = if active_seed.is_some() {
             None
         } else {
@@ -2581,7 +2638,7 @@ impl Scratch {
     pub(crate) fn unpack_body_raw(
         &mut self,
         rows: usize,
-        data: &[u8],
+        data: BlockBody<'_>,
         mut aux_budget: Option<usize>,
     ) -> Result<(BookHeader, Vec<Frame>)> {
         let parsed = parse_body_meta_budgeted(rows, data, aux_budget.as_mut())?;
@@ -2598,7 +2655,7 @@ impl Scratch {
         let dec_buf = self
             .decode_model
             .get_or_insert_with(|| Box::new(model::DecodeBuffers::new()));
-        let mut reader = model::Reader::new_with(dec_buf, model_bytes)?;
+        let mut reader = model::Reader::new_with(dec_buf, model_bytes, parsed.version)?;
         let mut sink = levels::SliceSink {
             ps: &mut self.prices,
             qs: &mut self.quantities,
@@ -2666,7 +2723,7 @@ impl Scratch {
     }
 
     /// Decodes one validated L2 block body expecting exactly `rows` rows.
-    pub(crate) fn unpack_body(&mut self, rows: usize, data: &[u8]) -> Result<DecodedBook> {
+    pub(crate) fn unpack_body(&mut self, rows: usize, data: BlockBody<'_>) -> Result<DecodedBook> {
         let (header, frames) = self.unpack_body_raw(rows, data, None)?;
         let f = expand_frames(rows, &frames);
         let price_out = self.decode_prices_f64(header);
@@ -2688,7 +2745,7 @@ impl Scratch {
     pub(crate) fn unpack_ticks_body(
         &mut self,
         rows: usize,
-        data: &[u8],
+        data: BlockBody<'_>,
     ) -> Result<DecodedTicksBook> {
         let (header, frames) = self.unpack_body_raw(rows, data, None)?;
         let f = expand_frames(rows, &frames);
@@ -2730,7 +2787,7 @@ impl Scratch {
         let dec_buf = self
             .decode_model
             .get_or_insert_with(|| Box::new(model::DecodeBuffers::new()));
-        let mut reader = model::Reader::new_with(dec_buf, model_bytes)?;
+        let mut reader = model::Reader::new_with(dec_buf, model_bytes, parsed.version)?;
         let price_map = PriceMap::from_header(parsed.header, &self.price_table);
         let mut sink = EventSink {
             header: parsed.header,
@@ -2787,7 +2844,7 @@ impl Scratch {
         let dec_buf = self
             .decode_model
             .get_or_insert_with(|| Box::new(model::DecodeBuffers::new()));
-        let mut reader = model::Reader::new_with(dec_buf, model_bytes)?;
+        let mut reader = model::Reader::new_with(dec_buf, model_bytes, parsed.version)?;
         let price_map = PriceMap::from_header(parsed.header, &self.price_table);
 
         let book_seed = parsed.header.has_seed.then(|| {
@@ -2862,7 +2919,7 @@ impl Scratch {
         let dec_buf = self
             .decode_model
             .get_or_insert_with(|| Box::new(model::DecodeBuffers::new()));
-        let mut reader = model::Reader::new_with(dec_buf, model_bytes)?;
+        let mut reader = model::Reader::new_with(dec_buf, model_bytes, parsed.version)?;
         let price_map = PriceMap::from_header(parsed.header, &self.price_table);
         let mut sink = RangeEventSink {
             header: parsed.header,
@@ -2923,7 +2980,7 @@ impl Scratch {
         let dec_buf = self
             .decode_model
             .get_or_insert_with(|| Box::new(model::DecodeBuffers::new()));
-        let mut reader = model::Reader::new_with(dec_buf, model_bytes)?;
+        let mut reader = model::Reader::new_with(dec_buf, model_bytes, parsed.version)?;
         let price_map = PriceMap::from_header(parsed.header, &self.price_table);
         let seed_slots = parsed.header.has_seed.then_some(levels::SeedSlots {
             bids: &self.seed_bids,
@@ -3055,10 +3112,20 @@ pub(crate) struct ExpandedFrames {
 }
 
 pub(crate) fn expand_frames(rows: usize, frames: &[Frame]) -> ExpandedFrames {
+    expand_present(rows, frames, true, true, true)
+}
+
+pub(crate) fn expand_present(
+    rows: usize,
+    frames: &[Frame],
+    cts_present: bool,
+    u_present: bool,
+    seq_present: bool,
+) -> ExpandedFrames {
     let mut ts = vec![0i64; rows];
-    let mut cts = vec![0i64; rows];
-    let mut update_ids = vec![0i64; rows];
-    let mut seq = vec![0i64; rows];
+    let mut cts = vec![0i64; if cts_present { rows } else { 0 }];
+    let mut update_ids = vec![0i64; if u_present { rows } else { 0 }];
+    let mut seq = vec![0i64; if seq_present { rows } else { 0 }];
     let mut is_snapshot = vec![false; rows];
     let mut is_bid = vec![false; rows];
     let mut pos = 0usize;
@@ -3067,9 +3134,15 @@ pub(crate) fn expand_frames(rows: usize, frames: &[Frame]) -> ExpandedFrames {
         let count = bids + frame.asks as usize;
         let end = pos + count;
         ts[pos..end].fill(frame.ts as i64);
-        cts[pos..end].fill(frame.cts as i64);
-        update_ids[pos..end].fill(frame.u as i64);
-        seq[pos..end].fill(frame.seq as i64);
+        if cts_present {
+            cts[pos..end].fill(frame.cts as i64);
+        }
+        if u_present {
+            update_ids[pos..end].fill(frame.u as i64);
+        }
+        if seq_present {
+            seq[pos..end].fill(frame.seq as i64);
+        }
         if frame.snap != 0 {
             is_snapshot[pos..end].fill(true);
         }
@@ -3088,7 +3161,7 @@ pub(crate) fn expand_frames(rows: usize, frames: &[Frame]) -> ExpandedFrames {
     }
 }
 
-fn parse_core_header(bytes: &[u8], max_rows: usize) -> Result<(usize, &[u8])> {
+fn parse_core_header(bytes: &[u8], max_rows: usize) -> Result<(usize, BlockBody<'_>)> {
     let (data, crc_bytes) = bytes
         .split_last_chunk::<4>()
         .ok_or_else(|| Error::corrupt("truncated LOBC checksum"))?;
@@ -3098,15 +3171,7 @@ fn parse_core_header(bytes: &[u8], max_rows: usize) -> Result<(usize, &[u8])> {
     let mut body = data
         .strip_prefix(CORE_MAGIC)
         .ok_or_else(|| Error::corrupt("invalid LOBC magic"))?;
-    let [version, flags, r0, r1] = take(&mut body)?;
-    if version != CORE_VERSION {
-        return Err(Error::corrupt(format!(
-            "unsupported LOBC version {version} (expected {CORE_VERSION})"
-        )));
-    }
-    if flags != 0 || r0 != 0 || r1 != 0 {
-        return Err(Error::corrupt("non-zero reserved flags in LOBC header"));
-    }
+    let (version, _) = parse_wire_header(take(&mut body)?, 0)?;
     let rows = u32::from_le_bytes(take(&mut body)?) as usize;
     if rows == 0 || rows > i32::MAX as usize {
         return Err(Error::corrupt("invalid LOBC row count"));
@@ -3114,11 +3179,17 @@ fn parse_core_header(bytes: &[u8], max_rows: usize) -> Result<(usize, &[u8])> {
     if rows > max_rows {
         return Err(Error::LimitExceeded("LOBC row count exceeds max_rows"));
     }
-    Ok((rows, body))
+    Ok((
+        rows,
+        BlockBody {
+            version,
+            bytes: body,
+        },
+    ))
 }
 
 /// Compresses one ordered L2 book slice into a self-contained checksummed `LOBC`
-/// v1 binary block (no Apache Arrow dependency).
+/// v2 binary block (no Apache Arrow dependency).
 pub fn encode_book(input: &BookSlice<'_>) -> Result<Vec<u8>> {
     let mut scratch = Scratch::default();
     encode_book_with(input, &mut scratch)
@@ -3169,7 +3240,7 @@ pub fn encode_book_seeded(
 
     let mut out = Vec::new();
     out.extend_from_slice(CORE_MAGIC);
-    out.extend_from_slice(&[CORE_VERSION, 0, 0, 0]);
+    out.extend_from_slice(&mode.wire_header(0));
     out.extend_from_slice(&(n as u32).to_le_bytes());
 
     let raw = RawInput {
@@ -3189,7 +3260,7 @@ pub fn encode_book_seeded(
 }
 
 /// Compresses one ordered L2 book slice supplied as exact integer ticks and
-/// lots into a self-contained checksummed `LOBC` v1 binary block (no Apache
+/// lots into a self-contained checksummed `LOBC` v2 binary block (no Apache
 /// Arrow dependency, zero floating-point conversion).
 pub fn encode_ticks(input: &TicksBookSlice<'_>) -> Result<Vec<u8>> {
     let mut scratch = Scratch::default();
@@ -3241,7 +3312,7 @@ pub fn encode_ticks_seeded(
 
     let mut out = Vec::new();
     out.extend_from_slice(CORE_MAGIC);
-    out.extend_from_slice(&[CORE_VERSION, 0, 0, 0]);
+    out.extend_from_slice(&mode.wire_header(0));
     out.extend_from_slice(&(n as u32).to_le_bytes());
 
     let raw = RawInput {
@@ -3266,7 +3337,7 @@ pub fn encode_ticks_seeded(
     Ok(out)
 }
 
-/// Decodes a `LOBC` v1 core block created by [`encode_book`] or [`encode_ticks`]
+/// Decodes a `LOBC` v1 or v2 block created by [`encode_book`] or [`encode_ticks`]
 /// into exact integer ticks and lots without performing `f64` divisions.
 pub fn decode_ticks(bytes: &[u8], max_rows: usize) -> Result<DecodedTicksBook> {
     let mut scratch = Scratch::default();
@@ -3283,7 +3354,7 @@ pub fn decode_ticks_with(
     scratch.unpack_ticks_body(rows, body)
 }
 
-/// Decodes a `LOBC` v1 core block created by [`encode_book`], enforcing `max_rows`
+/// Decodes a `LOBC` v1 or v2 block created by [`encode_book`], enforcing `max_rows`
 /// before allocating output buffers and verifying its CRC32 checksum.
 pub fn decode_book(bytes: &[u8], max_rows: usize) -> Result<DecodedBook> {
     let mut scratch = Scratch::default();
@@ -3301,7 +3372,7 @@ pub fn decode_book_with(
 }
 
 /// Decodes and validates the optional starting resting [`BookSeed`] embedded in
-/// a `LOBC` v1 block without decoding vocabulary or `rANS` streams.
+/// a `LOBC` v1 or v2 block without decoding vocabulary or `rANS` streams.
 ///
 /// Returns `Ok(None)` when the block has no embedded book seed. Enforces both
 /// `max_rows` and `max_seed_levels` before allocating seed buffers.
@@ -3333,7 +3404,7 @@ pub fn decode_book_seed(
     }
 }
 
-/// Streams decoded L2 updates from a `LOBC` v1 core block directly into
+/// Streams decoded L2 updates from a `LOBC` v1 or v2 core block directly into
 /// `consume` without allocating output column vectors or performing per-row
 /// `f64` divisions.
 ///
@@ -3392,7 +3463,7 @@ pub fn decode_events_with_seed(
 }
 
 /// Decodes and validates only the header, price-grid bounds, and `Pcodec` frame
-/// metadata of a `LOBC` v1 block, skipping vocabulary decompression, `rANS`
+/// metadata of a `LOBC` v1 or v2 block, skipping vocabulary decompression, `rANS`
 /// decoding, and the L2 book predictor.
 pub fn decode_meta(bytes: &[u8], max_rows: usize) -> Result<DecodedMeta> {
     let (rows, body) = parse_core_header(bytes, max_rows)?;
@@ -3759,9 +3830,10 @@ pub(crate) fn build_multi_book_input(
 pub(crate) fn parse_multi_body_meta(
     total_rows: usize,
     num_books: usize,
-    mut data: &[u8],
+    body: BlockBody<'_>,
     mut aux_budget: usize,
-) -> Result<(Vec<u32>, Vec<ParsedMultiBook>, &[u8])> {
+) -> Result<(Vec<u32>, Vec<ParsedMultiBook>, BlockBody<'_>)> {
+    let mut data = body.bytes;
     if num_books < 2 || num_books > total_rows {
         return Err(Error::corrupt("invalid multi-book count"));
     }
@@ -3803,7 +3875,10 @@ pub(crate) fn parse_multi_body_meta(
         row_sum += book_rows;
         let parsed = parse_body_meta_with_limits(
             book_rows,
-            cursor,
+            BlockBody {
+                bytes: cursor,
+                ..body
+            },
             MAX_SEED_LEVELS,
             Some(expected_frames),
             None,
@@ -3883,19 +3958,26 @@ pub(crate) fn parse_multi_body_meta(
             "sum of per-book rows mismatches part row count",
         ));
     }
-    Ok((frame_book_ids, books, cursor))
+    Ok((
+        frame_book_ids,
+        books,
+        BlockBody {
+            bytes: cursor,
+            ..body
+        },
+    ))
 }
 
 #[cfg(feature = "arrow")]
 pub(crate) fn validate_multi_body_meta(
     total_rows: usize,
     num_books: usize,
-    data: &[u8],
+    data: BlockBody<'_>,
     aux_budget: usize,
 ) -> Result<(Vec<u32>, Vec<ParsedMultiBook>)> {
-    let (frame_book_ids, books, rest) =
+    let (frame_book_ids, books, body) =
         parse_multi_body_meta(total_rows, num_books, data, aux_budget)?;
-    validate_body_envelope_tail(rest)?;
+    validate_body_envelope_tail(body.bytes)?;
     Ok((frame_book_ids, books))
 }
 
@@ -3931,7 +4013,7 @@ impl Scratch {
         for book in books {
             let book_rows = u32::try_from(book.prices.len())
                 .map_err(|_| Error::LimitExceeded("book row count exceeds u32"))?;
-            let timing = meta::pack(&book.frames)?;
+            let timing = meta::pack(&book.frames, mode)?;
             let active_seed = book.seed.as_ref().filter(|s| !s.is_empty());
             let has_price_table = !book.price_table.is_empty();
             let snap_diff = if active_seed.is_some() {
@@ -4155,7 +4237,7 @@ impl Scratch {
         &mut self,
         frame_book_ids: &[u32],
         books: &[ParsedMultiBook],
-        mut rest: &[u8],
+        body: BlockBody<'_>,
         book_mask: Option<&[bool]>,
         price_kind: MultiNumericKind,
         qty_kind: MultiNumericKind,
@@ -4164,6 +4246,7 @@ impl Scratch {
         self.seed_bids.clear();
         self.seed_asks.clear();
 
+        let mut rest = body.bytes;
         let vocab_len = u32::from_le_bytes(take(&mut rest)?) as usize;
         let (symbols, model_bytes) = rest
             .split_at_checked(vocab_len)
@@ -4241,7 +4324,7 @@ impl Scratch {
         let dec_buf = self
             .decode_model
             .get_or_insert_with(|| Box::new(model::DecodeBuffers::new()));
-        let mut reader = model::Reader::new_with(dec_buf, model_bytes)?;
+        let mut reader = model::Reader::new_with(dec_buf, model_bytes, body.version)?;
 
         for (b, book) in books.iter().enumerate() {
             if !is_selected(b) {
@@ -4379,7 +4462,7 @@ impl Scratch {
         &mut self,
         frame_book_ids: &[u32],
         books: &[ParsedMultiBook],
-        mut rest: &[u8],
+        body: BlockBody<'_>,
         book_mask: Option<&[bool]>,
         min_ts: Option<i64>,
         max_ts: Option<i64>,
@@ -4389,6 +4472,7 @@ impl Scratch {
         self.seed_bids.clear();
         self.seed_asks.clear();
 
+        let mut rest = body.bytes;
         let vocab_len = u32::from_le_bytes(take(&mut rest)?) as usize;
         let (symbols, model_bytes) = rest
             .split_at_checked(vocab_len)
@@ -4420,7 +4504,7 @@ impl Scratch {
         let dec_buf = self
             .decode_model
             .get_or_insert_with(|| Box::new(model::DecodeBuffers::new()));
-        let mut reader = model::Reader::new_with(dec_buf, model_bytes)?;
+        let mut reader = model::Reader::new_with(dec_buf, model_bytes, body.version)?;
 
         if is_grouped {
             for (b, book) in books.iter().enumerate() {
@@ -4682,7 +4766,7 @@ impl Scratch {
     pub(crate) fn verify_multi_body(
         &mut self,
         books: &[ParsedMultiBook],
-        mut rest: &[u8],
+        body: BlockBody<'_>,
         price_limit: u64,
         qty_limit: u64,
     ) -> Result<()> {
@@ -4690,6 +4774,7 @@ impl Scratch {
         self.seed_bids.clear();
         self.seed_asks.clear();
 
+        let mut rest = body.bytes;
         let vocab_len = u32::from_le_bytes(take(&mut rest)?) as usize;
         let (symbols, model_bytes) = rest
             .split_at_checked(vocab_len)
@@ -4702,7 +4787,7 @@ impl Scratch {
         let dec_buf = self
             .decode_model
             .get_or_insert_with(|| Box::new(model::DecodeBuffers::new()));
-        let mut reader = model::Reader::new_with(dec_buf, model_bytes)?;
+        let mut reader = model::Reader::new_with(dec_buf, model_bytes, body.version)?;
 
         let check_limits = price_limit < MAX_QTY || qty_limit < MAX_QTY;
         for book in books {
@@ -5241,8 +5326,19 @@ mod tests {
         for mode in [EncodeMode::Optimal, EncodeMode::Fast] {
             let mut body = Vec::new();
             enc_scratch.pack_multi_body(&frame_book_ids, &books, mode, &mut body)?;
-
-            let (fids, parsed_books, rest) = parse_multi_body_meta(8, 2, &body, 1 << 20)?;
+            let version = match mode {
+                EncodeMode::Optimal => CORE_VERSION,
+                EncodeMode::Fast => 1,
+            };
+            let (fids, parsed_books, rest) = parse_multi_body_meta(
+                8,
+                2,
+                BlockBody {
+                    version,
+                    bytes: &body,
+                },
+                1 << 20,
+            )?;
             assert_eq!(fids, frame_book_ids);
             assert!(parsed_books[0].header.has_seed);
             assert!(parsed_books[0].header.has_price_table);

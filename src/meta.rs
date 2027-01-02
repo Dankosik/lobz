@@ -2,7 +2,9 @@
 //! counts, update IDs, and sequence counters) built on Pcodec.
 
 use crate::{
-    codec::{Frame, gcd, read_pco, read_varint, take, unzig_i64, write_varint, zig_i64},
+    codec::{
+        EncodeMode, Frame, gcd, read_pco, read_varint, take, unzig_i64, write_varint, zig_i64,
+    },
     error::{Error, Result},
 };
 use pco::{
@@ -279,14 +281,17 @@ fn read_buckets<const K: usize>(src: &mut &[u8], total_expected: usize) -> Resul
 fn select_mode(
     out: &mut Vec<u8>,
     rows: &[Frame],
+    encoding: EncodeMode,
     modes: &[u8],
     mut encode: impl FnMut(&[Frame], u8, Option<usize>) -> Result<Option<Vec<u8>>>,
 ) -> Result<()> {
-    debug_assert!(modes.len() <= 4);
     let mut best_mode = modes[0];
     let mut best_bytes: Option<Vec<u8>> = None;
 
-    if rows.len() > PROBE_THRESHOLD && modes.len() > 1 {
+    // Keep Fast's v1 selection, including its 3% tie break, byte-for-byte.
+    let probe = rows.len() > PROBE_THRESHOLD && modes.len() > 1;
+    if probe && encoding == EncodeMode::Fast {
+        debug_assert!(modes.len() <= 4);
         let w0_start = rows.len() / 6;
         let w1_start = (2 * rows.len()) / 3;
         let w0 = &rows[w0_start..w0_start + PROBE_WINDOW];
@@ -312,6 +317,22 @@ fn select_mode(
                 best_bytes = Some(bytes);
             }
         }
+    } else if probe {
+        // Optimal samples one window away from the initial snapshot.
+        // A later clock reset can invalidate the winner, so retain the
+        // full selection below if that transform fails.
+        let start = rows.len() / 6;
+        let probe = &rows[start..start + PROBE_WINDOW];
+        let mut min_probe = usize::MAX;
+        for &m in modes {
+            if let Some(bytes) = encode(probe, m, Some(4))?
+                && bytes.len() < min_probe
+            {
+                best_mode = m;
+                min_probe = bytes.len();
+            }
+        }
+        best_bytes = encode(rows, best_mode, None)?;
     }
     if best_bytes.is_none() {
         for &m in modes {
@@ -379,6 +400,60 @@ fn dt_group(rows: &[Frame], i: usize) -> u8 {
     }
 }
 
+// For closely spaced clock ticks the previous receipt time may be a
+// better predictor than the minimum lag in the part. Store the residual
+// even on clock resets. Wrapping makes negative jumps unambiguous.
+fn queue_lag(
+    rows: &[Frame],
+    values: &mut [i64],
+    groups: &mut Vec<u8>,
+    level: Option<usize>,
+) -> Result<Vec<u8>> {
+    let floor = rows
+        .iter()
+        .map(|r| r.cts.wrapping_sub(r.ts) as i64)
+        .min()
+        .unwrap_or(0);
+    groups.clear();
+    let mut previous = 0u64;
+    for (i, (v, r)) in values.iter_mut().zip(rows).enumerate() {
+        let predicted = if i == 0 {
+            0
+        } else {
+            floor.max(previous.wrapping_sub(r.ts) as i64)
+        };
+        *v = (r.cts.wrapping_sub(r.ts) as i64).wrapping_sub(predicted);
+        groups.push(dt_group(rows, i));
+        previous = r.cts;
+    }
+    let mut out = floor.to_le_bytes().to_vec();
+    out.extend(grouped_level(values, groups, true, false, level)?);
+    Ok(out)
+}
+
+fn read_queue_lag(
+    data: &mut &[u8],
+    rows: &mut [Frame],
+    values: &mut [i64],
+    groups: &mut Vec<u8>,
+) -> Result<()> {
+    let floor = i64::from_le_bytes(take(data)?);
+    groups.clear();
+    groups.extend((0..rows.len()).map(|i| dt_group(rows, i)));
+    spread(data, values, groups)?;
+    let mut previous = 0u64;
+    for (i, (r, &residual)) in rows.iter_mut().zip(values.iter()).enumerate() {
+        let predicted = if i == 0 {
+            0
+        } else {
+            floor.max(previous.wrapping_sub(r.ts) as i64)
+        };
+        r.cts = r.ts.wrapping_add_signed(predicted.wrapping_add(residual));
+        previous = r.cts;
+    }
+    Ok(())
+}
+
 #[inline]
 fn div_round_i128(num: i128, den: i128) -> i128 {
     if num >= 0 {
@@ -396,6 +471,17 @@ fn elapsed_group(rows: &[Frame], i: usize, step: StrengthReducedU64) -> u8 {
     (delta.saturating_mul(8) / step).min(15) as u8
 }
 
+fn sequence_group(rows: &[Frame], i: usize, step: StrengthReducedU64, total: u64) -> u8 {
+    let elapsed = elapsed_group(rows, i, step) / 4;
+    let count = match total {
+        0..=1 => 0,
+        2..=3 => 1,
+        4..=8 => 2,
+        _ => 3,
+    };
+    4 * elapsed + count
+}
+
 fn forecast(rows: &[Frame], i: usize) -> u64 {
     if i < 2 {
         return 0;
@@ -411,7 +497,72 @@ fn forecast(rows: &[Frame], i: usize) -> u64 {
     ((u128::from(ds) * u128::from(elapsed)) / u128::from(span)) as u64
 }
 
-pub(crate) fn pack(rows: &[Frame]) -> Result<Vec<u8>> {
+// Mode 3 splits both sets of mode 2 buckets at repeated timestamps.
+fn write_side_counts<const B: usize, const A: usize>(
+    buf: &mut Vec<u8>,
+    slice: &[Frame],
+    vals: &mut [i64],
+    groups: &mut Vec<u8>,
+    level: Option<usize>,
+) -> Result<()> {
+    let mut pb = 0u32;
+    let mut pa = 0u32;
+    for (i, (x, r)) in vals.iter_mut().zip(slice).enumerate() {
+        let repeat = u32::from(B == 16 && i > 0 && r.ts == slice[i - 1].ts);
+        *x = i64::from(r.bids);
+        groups.push((pb.min(3) + 4 * u32::from(pa > 0) + 8 * repeat) as u8);
+        pb = r.bids;
+        pa = r.asks;
+    }
+    buf.extend(grouped_self_level::<B>(vals, groups, false, false, level)?);
+    groups.clear();
+    pa = 0;
+    for (i, (x, r)) in vals.iter_mut().zip(slice).enumerate() {
+        let repeat = u32::from(B == 16 && i > 0 && r.ts == slice[i - 1].ts);
+        *x = i64::from(r.asks);
+        groups.push((r.bids.min(2) + 3 * pa.min(2) + 9 * repeat) as u8);
+        pa = r.asks;
+    }
+    buf.extend(grouped_self_level::<A>(vals, groups, false, false, level)?);
+    Ok(())
+}
+
+fn read_side_counts<const B: usize, const A: usize>(
+    data: &mut &[u8],
+    rows: &mut [Frame],
+) -> Result<()> {
+    let bid_buckets = read_buckets::<B>(data, rows.len())?;
+    let ask_buckets = read_buckets::<A>(data, rows.len())?;
+    let mut bc = [0usize; B];
+    let mut ac = [0usize; A];
+    let mut pb = 0u32;
+    let mut pa = 0u32;
+    let mut previous_ts = None;
+    for r in rows {
+        let repeat = u32::from(B == 16 && previous_ts == Some(r.ts));
+        previous_ts = Some(r.ts);
+        let gb = (pb.min(3) + 4 * u32::from(pa > 0) + 8 * repeat) as usize;
+        let bv = *bid_buckets[gb]
+            .get(bc[gb])
+            .ok_or_else(|| Error::corrupt("causal bid bucket underflow"))?;
+        bc[gb] += 1;
+        r.bids = u32::try_from(bv).map_err(|_| Error::corrupt("negative bid count"))?;
+        let ga = (r.bids.min(2) + 3 * pa.min(2) + 9 * repeat) as usize;
+        let av = *ask_buckets[ga]
+            .get(ac[ga])
+            .ok_or_else(|| Error::corrupt("causal ask bucket underflow"))?;
+        ac[ga] += 1;
+        r.asks = u32::try_from(av).map_err(|_| Error::corrupt("negative ask count"))?;
+        if r.asks == 0 && r.bids == 0 {
+            return Err(Error::corrupt("empty L2 frame"));
+        }
+        pb = r.bids;
+        pa = r.asks;
+    }
+    Ok(())
+}
+
+pub(crate) fn pack(rows: &[Frame], encoding: EncodeMode) -> Result<Vec<u8>> {
     let n_u32 =
         u32::try_from(rows.len()).map_err(|_| Error::LimitExceeded("frame count exceeds u32"))?;
     let mut out = n_u32.to_le_bytes().to_vec();
@@ -429,7 +580,7 @@ pub(crate) fn pack(rows: &[Frame]) -> Result<Vec<u8>> {
     } else {
         &[0, 1]
     };
-    select_mode(&mut out, rows, ts_modes, |slice, mode, level| {
+    select_mode(&mut out, rows, encoding, ts_modes, |slice, mode, level| {
         let vals = &mut v[..slice.len()];
         let mut buf = Vec::new();
         match mode {
@@ -514,7 +665,7 @@ pub(crate) fn pack(rows: &[Frame]) -> Result<Vec<u8>> {
     })?;
     drop(phases);
 
-    // 2. Side counts & snapshot flag (0: bids|snap, 1: sep snap + Hawkes, 2: sep snap + 1-sided Markov)
+    // 2. Side counts and snapshot flag. Mode 3 splits mode 2 by repeated timestamps.
     for r in rows {
         if r.snap > 1 || (r.bids == 0 && r.asks == 0) {
             return Err(Error::invalid_input(
@@ -522,7 +673,16 @@ pub(crate) fn pack(rows: &[Frame]) -> Result<Vec<u8>> {
             ));
         }
     }
-    select_mode(&mut out, rows, &[0, 1, 2], |slice, mode, level| {
+    let long_optimal = encoding == EncodeMode::Optimal && rows.len() > PROBE_THRESHOLD;
+    let sides: &[u8] = if !long_optimal {
+        &[0, 1, 2]
+    } else if rows.windows(2).any(|p| p[0].ts == p[1].ts) {
+        &[3]
+    } else {
+        // Without repeats, mode 3 is mode 2 plus 17 empty length fields.
+        &[2]
+    };
+    select_mode(&mut out, rows, encoding, sides, |slice, mode, level| {
         let vals = &mut v[..slice.len()];
         groups.clear();
         let mut buf = Vec::new();
@@ -566,35 +726,29 @@ pub(crate) fn pack(rows: &[Frame]) -> Result<Vec<u8>> {
                     *x = i64::from(r.snap);
                 }
                 write_lane_level(&mut buf, vals, false, false, level)?;
-                let mut pb = 0u32;
-                let mut pa = 0u32;
-                for (x, r) in vals.iter_mut().zip(slice) {
-                    *x = i64::from(r.bids);
-                    groups.push((pb.min(3) + 4 * u32::from(pa > 0)) as u8);
-                    pb = r.bids;
-                    pa = r.asks;
+                if mode == 3 {
+                    write_side_counts::<16, 18>(&mut buf, slice, vals, &mut groups, level)?;
+                } else {
+                    write_side_counts::<8, 9>(&mut buf, slice, vals, &mut groups, level)?;
                 }
-                buf.extend(grouped_self_level::<8>(vals, &groups, false, false, level)?);
-                groups.clear();
-                pa = 0;
-                for (x, r) in vals.iter_mut().zip(slice) {
-                    *x = i64::from(r.asks);
-                    groups.push((r.bids.min(2) + 3 * pa.min(2)) as u8);
-                    pa = r.asks;
-                }
-                buf.extend(grouped_self_level::<9>(vals, &groups, false, false, level)?);
             }
         }
         Ok(Some(buf))
     })?;
 
-    // 3. Latency (cts - ts): 0: single lane, 1: lag_group, 2: d_lag | dt_group
+    // 3. Latency (cts - ts): 0: single lane, 1: lag_group, 2: d_lag | dt_group, 3: queue lag
     let lag_const = rows.first().is_none_or(|first| {
         let lag0 = first.cts.wrapping_sub(first.ts);
         rows.iter().all(|r| r.cts.wrapping_sub(r.ts) == lag0)
     });
-    let lag_modes: &[u8] = if lag_const { &[0] } else { &[0, 1, 2] };
-    select_mode(&mut out, rows, lag_modes, |slice, mode, level| {
+    let lag_modes: &[u8] = if lag_const {
+        &[0]
+    } else if encoding == EncodeMode::Fast {
+        &[0, 1, 2]
+    } else {
+        &[0, 1, 2, 3]
+    };
+    select_mode(&mut out, rows, encoding, lag_modes, |slice, mode, level| {
         let vals = &mut v[..slice.len()];
         match mode {
             0 => {
@@ -613,6 +767,7 @@ pub(crate) fn pack(rows: &[Frame]) -> Result<Vec<u8>> {
                 }
                 Ok(Some(grouped_level(vals, &groups, true, true, level)?))
             }
+            3 => Ok(Some(queue_lag(slice, vals, &mut groups, level)?)),
             _ => {
                 groups.clear();
                 let mut prev_lag = 0i64;
@@ -635,10 +790,16 @@ pub(crate) fn pack(rows: &[Frame]) -> Result<Vec<u8>> {
     }
     write_lane(&mut out, &mut v, false, false)?;
 
-    // 5. Sequence number: 0: single, 1: elapsed_group, 2: forecast|elapsed, 3: dseq-tot|count_group
+    // 5. Sequence number. Modes 3 and 4 group dseq-total by size or by elapsed time and size.
     let seq_all_zero = rows.iter().all(|r| r.seq == 0);
-    let seq_modes: &[u8] = if seq_all_zero { &[0] } else { &[0, 1, 2, 3] };
-    select_mode(&mut out, rows, seq_modes, |slice, mode, level| {
+    let seq_modes: &[u8] = if seq_all_zero {
+        &[0]
+    } else if long_optimal {
+        &[0, 1, 2, 3, 4]
+    } else {
+        &[0, 1, 2, 3]
+    };
+    select_mode(&mut out, rows, encoding, seq_modes, |slice, mode, level| {
         let vals = &mut v[..slice.len()];
         let mut p = 0u64;
         for (x, r) in vals.iter_mut().zip(slice) {
@@ -663,10 +824,14 @@ pub(crate) fn pack(rows: &[Frame]) -> Result<Vec<u8>> {
             }
             _ => {
                 groups.clear();
-                for (x, r) in vals.iter_mut().zip(slice) {
+                for (i, (x, r)) in vals.iter_mut().zip(slice).enumerate() {
                     let tot = u64::from(r.bids) + u64::from(r.asks);
                     *x = x.wrapping_sub_unsigned(tot);
-                    groups.push(count_group(tot));
+                    groups.push(if mode == 4 {
+                        sequence_group(slice, i, step_div, tot)
+                    } else {
+                        count_group(tot)
+                    });
                 }
                 Ok(Some(grouped_level(vals, &groups, false, false, level)?))
             }
@@ -675,7 +840,7 @@ pub(crate) fn pack(rows: &[Frame]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-pub(crate) fn unpack(mut data: &[u8], max_rows: usize) -> Result<Vec<Frame>> {
+pub(crate) fn unpack(mut data: &[u8], max_rows: usize, version: u8) -> Result<Vec<Frame>> {
     let n = count(&mut data)?;
     if n > max_rows {
         return Err(Error::LimitExceeded("frame header count exceeds row limit"));
@@ -822,7 +987,7 @@ pub(crate) fn unpack(mut data: &[u8], max_rows: usize) -> Result<Vec<Frame>> {
                 }
             }
         }
-        2 => {
+        2 | 3 if mode == 2 || version == 2 => {
             read_lane(&mut data, &mut v)?;
             for (r, &x) in rows.iter_mut().zip(&v) {
                 if !(0..=1).contains(&x) {
@@ -830,30 +995,10 @@ pub(crate) fn unpack(mut data: &[u8], max_rows: usize) -> Result<Vec<Frame>> {
                 }
                 r.snap = x as u8;
             }
-            let bid_buckets = read_buckets::<8>(&mut data, n)?;
-            let ask_buckets = read_buckets::<9>(&mut data, n)?;
-            let mut bc = [0usize; 8];
-            let mut ac = [0usize; 9];
-            let mut pb = 0u32;
-            let mut pa = 0u32;
-            for r in &mut rows {
-                let gb = (pb.min(3) + 4 * u32::from(pa > 0)) as usize;
-                let bv = *bid_buckets[gb]
-                    .get(bc[gb])
-                    .ok_or_else(|| Error::corrupt("causal bid bucket underflow"))?;
-                bc[gb] += 1;
-                r.bids = u32::try_from(bv).map_err(|_| Error::corrupt("negative bid count"))?;
-                let ga = (r.bids.min(2) + 3 * pa.min(2)) as usize;
-                let av = *ask_buckets[ga]
-                    .get(ac[ga])
-                    .ok_or_else(|| Error::corrupt("causal ask bucket underflow"))?;
-                ac[ga] += 1;
-                r.asks = u32::try_from(av).map_err(|_| Error::corrupt("negative ask count"))?;
-                if r.asks == 0 && r.bids == 0 {
-                    return Err(Error::corrupt("empty L2 frame"));
-                }
-                pb = r.bids;
-                pa = r.asks;
+            if mode == 3 {
+                read_side_counts::<16, 18>(&mut data, &mut rows)?;
+            } else {
+                read_side_counts::<8, 9>(&mut data, &mut rows)?;
             }
         }
         _ => return Err(Error::corrupt("invalid frame count mode")),
@@ -885,6 +1030,7 @@ pub(crate) fn unpack(mut data: &[u8], max_rows: usize) -> Result<Vec<Frame>> {
                 r.cts = r.ts.wrapping_add_signed(prev_lag);
             }
         }
+        3 if version == 2 => read_queue_lag(&mut data, &mut rows, &mut v, &mut groups)?,
         _ => return Err(Error::corrupt("invalid lag encoding mode")),
     }
 
@@ -914,6 +1060,14 @@ pub(crate) fn unpack(mut data: &[u8], max_rows: usize) -> Result<Vec<Frame>> {
             );
             spread(&mut data, &mut v, &groups)?;
         }
+        4 if version == 2 => {
+            let step_div = StrengthReducedU64::new(step);
+            groups.clear();
+            groups.extend(rows.iter().enumerate().map(|(i, r)| {
+                sequence_group(&rows, i, step_div, u64::from(r.bids) + u64::from(r.asks))
+            }));
+            spread(&mut data, &mut v, &groups)?;
+        }
         _ => return Err(Error::corrupt("invalid sequence encoding mode")),
     }
     prev = 0;
@@ -931,7 +1085,7 @@ pub(crate) fn unpack(mut data: &[u8], max_rows: usize) -> Result<Vec<Frame>> {
                 rows[i].seq = prev;
             }
         }
-        3 => {
+        3 | 4 => {
             for (i, x) in v.into_iter().enumerate() {
                 let tot = u64::from(rows[i].bids) + u64::from(rows[i].asks);
                 prev = prev.wrapping_add(tot).wrapping_add_signed(x);
@@ -992,6 +1146,104 @@ mod tests {
     use super::*;
 
     #[test]
+    fn long_optimal_side_counts_follow_timestamp_repeats() -> Result<()> {
+        let mut rows = vec![
+            Frame {
+                bids: 1,
+                ..Frame::default()
+            };
+            PROBE_THRESHOLD + 1
+        ];
+        // A constant timestamp delta has a two-byte lane after the clock mode.
+        // The frame count, clock period and clock mode occupy 4 + 8 + 1 bytes.
+        let count_offset = 4 + 8 + 1 + 2;
+        let short = pack(&rows[..PROBE_THRESHOLD], EncodeMode::Optimal)?;
+        assert_eq!(short[count_offset], 0);
+        let fast = pack(&rows, EncodeMode::Fast)?;
+        assert_eq!(fast[count_offset], 0);
+        assert_eq!(unpack(&fast, rows.len(), 1)?, rows);
+        let repeated = pack(&rows, EncodeMode::Optimal)?;
+        assert_eq!(repeated[count_offset], 3);
+        assert_eq!(unpack(&repeated, rows.len(), 2)?, rows);
+        assert!(unpack(&repeated, rows.len(), 1).is_err());
+        for (i, row) in rows.iter_mut().enumerate() {
+            row.ts = i as u64 + 1;
+            row.cts = row.ts;
+        }
+        let distinct = pack(&rows, EncodeMode::Optimal)?;
+        assert_eq!(distinct[count_offset], 2);
+        assert_eq!(unpack(&distinct, rows.len(), 2)?, rows);
+        Ok(())
+    }
+
+    #[test]
+    fn queue_lag_and_elapsed_size_residuals_require_v2() -> Result<()> {
+        // One frame at ts=1, with one bid and no asks. Each lane is constant.
+        let mut header = 1u32.to_le_bytes().to_vec();
+        header.extend_from_slice(&1u64.to_le_bytes());
+        header.extend_from_slice(&[0, 0, 2, 0, 0, 2, 0, 0]);
+        let expected = [Frame {
+            ts: 1,
+            cts: 8,
+            bids: 1,
+            seq: 6,
+            ..Frame::default()
+        }];
+        // First encode lag 7 with queue mode and dseq 6 directly. Then encode
+        // lag directly and dseq minus one using the elapsed/size context.
+        let mut queue = header.clone();
+        queue.push(3);
+        queue.extend_from_slice(&7i64.to_le_bytes());
+        queue.extend_from_slice(&[0, 14, 0, 0, 0, 0, 12]);
+        let mut residual = header;
+        residual.extend_from_slice(&[0, 0, 14, 0, 0, 4, 0, 10]);
+        for bytes in [queue, residual] {
+            assert_eq!(unpack(&bytes, 1, 2)?, expected);
+            assert!(unpack(&bytes, 1, 1).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lindley_drain_burst_and_reset() -> Result<()> {
+        let rows: Vec<Frame> = [
+            (100, 112),
+            (101, 112),
+            (102, 113),
+            (110, 115),
+            (120, 130),
+            (120, 130),
+            (99, 114),
+            (u64::MAX, 1),
+        ]
+        .into_iter()
+        .map(|(ts, cts)| Frame {
+            ts,
+            cts,
+            bids: 1,
+            ..Frame::default()
+        })
+        .collect();
+        let mut v = vec![0; rows.len()];
+        let mut groups = Vec::new();
+        let encoded = queue_lag(&rows, &mut v, &mut groups, None)?;
+        // The last frame has lag +2 through wrapping. The first six
+        // predictions are 0, 11, 10, 3, 2 and 10 respectively.
+        assert_eq!(&v[..6], &[12, 0, 1, 2, 8, 0]);
+        let mut restored: Vec<_> = rows
+            .iter()
+            .map(|r| Frame {
+                ts: r.ts,
+                ..Frame::default()
+            })
+            .collect();
+        read_queue_lag(&mut encoded.as_slice(), &mut restored, &mut v, &mut groups)?;
+        assert!(rows.iter().zip(&restored).all(|(a, b)| a.cts == b.cts));
+        assert!(read_queue_lag(&mut &encoded[..7], &mut restored, &mut v, &mut groups).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn correlated_clocks_counts_and_counters() -> Result<()> {
         let mut rows = Vec::new();
         let mut seq = 0u64;
@@ -1015,8 +1267,10 @@ mod tests {
             });
             prior = cts;
         }
-        let b = pack(&rows)?;
-        assert_eq!(unpack(&b, rows.len())?, rows);
+        for (mode, version) in [(EncodeMode::Fast, 1), (EncodeMode::Optimal, 2)] {
+            let b = pack(&rows, mode)?;
+            assert_eq!(unpack(&b, rows.len(), version)?, rows);
+        }
         Ok(())
     }
 
@@ -1061,15 +1315,15 @@ mod tests {
             asks: 1 + (i % 7) as u32,
         }));
         for n in [0, 1, 3, frames.len()] {
-            let b = pack(&frames[..n])?;
-            assert_eq!(unpack(&b, n)?, &frames[..n]);
-            assert!(unpack(&b[..b.len() - 1], n).is_err());
+            let b = pack(&frames[..n], EncodeMode::Optimal)?;
+            assert_eq!(unpack(&b, n, 2)?, &frames[..n]);
+            assert!(unpack(&b[..b.len() - 1], n, 2).is_err());
             if n > 0 {
-                assert!(unpack(&b, n - 1).is_err());
+                assert!(unpack(&b, n - 1, 2).is_err());
             }
             let mut bad = b;
             bad.push(0);
-            assert!(unpack(&bad, n).is_err());
+            assert!(unpack(&bad, n, 2).is_err());
         }
         Ok(())
     }
@@ -1111,8 +1365,8 @@ mod tests {
                 asks,
             });
         }
-        let packed = pack(&frames)?;
-        assert_eq!(unpack(&packed, frames.len())?, frames);
+        let packed = pack(&frames, EncodeMode::Optimal)?;
+        assert_eq!(unpack(&packed, frames.len(), 2)?, frames);
 
         // 2. Pure 1-sided alternating streaks exercising 1-sided Markov counts mode.
         let mut onesided = Vec::with_capacity(2048);
@@ -1128,8 +1382,8 @@ mod tests {
                 asks: u32::from(!bid_run),
             });
         }
-        let packed2 = pack(&onesided)?;
-        assert_eq!(unpack(&packed2, onesided.len())?, onesided);
+        let packed2 = pack(&onesided, EncodeMode::Optimal)?;
+        assert_eq!(unpack(&packed2, onesided.len(), 2)?, onesided);
         Ok(())
     }
 }

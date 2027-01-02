@@ -539,3 +539,132 @@ def test_string_view_and_large_utf8_fast_paths_and_slices(tmp_path: Path) -> Non
         lobz.pack(sliced_large, p_large, rows=100, workers=2)
         got_large = pl.DataFrame(lobz.scan(p_large, workers=2))
         assert got_large.equals(sliced_df)
+
+
+def test_multi_symbol_pack_info_and_symbol_scan(tmp_path: Path) -> None:
+    rows_ts: list[int] = []
+    rows_exch: list[str] = []
+    rows_sym: list[str] = []
+    rows_snap: list[bool] = []
+    rows_side: list[str] = []
+    rows_price: list[float] = []
+    rows_qty: list[float] = []
+
+    for f in range(40):
+        t = 1_700_000_000_000 + f * 100
+        # Periodic top-5 snapshot for BTC-USDT (Snapshot-Diff path)
+        for lvl in range(5):
+            rows_ts.append(t)
+            rows_exch.append("binance")
+            rows_sym.append("BTC-USDT")
+            rows_snap.append(True)
+            rows_side.append("bid")
+            rows_price.append(90_000.0 - lvl * 0.5)
+            rows_qty.append(1.5 + (lvl % 3) * 0.25 if f % 3 != 0 or lvl != 0 else 2.25)
+        for lvl in range(5):
+            rows_ts.append(t)
+            rows_exch.append("binance")
+            rows_sym.append("BTC-USDT")
+            rows_snap.append(True)
+            rows_side.append("ask")
+            rows_price.append(90_000.5 + lvl * 0.5)
+            rows_qty.append(2.0 + lvl * 0.1)
+        # Delta feed for ETH-USDT
+        rows_ts.extend([t + 10, t + 10])
+        rows_exch.extend(["okx", "okx"])
+        rows_sym.extend(["ETH-USDT", "ETH-USDT"])
+        rows_snap.extend([f == 0, f == 0])
+        rows_side.extend(["bid", "ask"])
+        rows_price.extend([3200.0 + (f % 4) * 0.05, 3200.5 + (f % 3) * 0.05])
+        rows_qty.extend([0.0 if f % 4 == 3 else 10.5, 8.25])
+        # 12-decimal meme coin for PEPE-USDT
+        rows_ts.extend([t + 20, t + 20])
+        rows_exch.extend(["kraken", "kraken"])
+        rows_sym.extend(["PEPE-USDT", "PEPE-USDT"])
+        rows_snap.extend([f == 0, f == 0])
+        rows_side.extend(["bid", "ask"])
+        rows_price.extend(
+            [0.000000009120 + (f % 3) * 1e-12, 0.000000009130 + (f % 2) * 1e-12]
+        )
+        rows_qty.extend([1_000_000.0, 2_000_000.0])
+
+    df = pl.DataFrame(
+        {
+            "ts": pl.Series(rows_ts, dtype=pl.Int64),
+            "exchange": pl.Series(rows_exch, dtype=pl.String),
+            "symbol": pl.Series(rows_sym, dtype=pl.String),
+            "is_snapshot": pl.Series(rows_snap, dtype=pl.Boolean),
+            "side": pl.Series(rows_side, dtype=pl.String),
+            "price": pl.Series(rows_price, dtype=pl.Float64),
+            "qty": pl.Series(rows_qty, dtype=pl.Float64),
+        }
+    )
+
+    out = tmp_path / "multi.lobz"
+    lobz.pack(df, out, rows=200, workers=2)
+    meta = lobz.info(out)
+    assert meta["symbols"] == ["BTC-USDT", "ETH-USDT", "PEPE-USDT"]
+    assert lobz.verify(out)["symbols"] == ["BTC-USDT", "ETH-USDT", "PEPE-USDT"]
+
+    full = pl.DataFrame(lobz.scan(out, workers=2))
+    assert full.equals(df)
+
+    # Filter by symbol + time range
+    lo = 1_700_000_000_500
+    hi = 1_700_000_002_500
+    stream = lobz.scan(out, from_ts=lo, to_ts=hi, symbol="PEPE-USDT", workers=2)
+    assert stream.symbol == "PEPE-USDT"
+    assert stream.symbols == ["BTC-USDT", "ETH-USDT", "PEPE-USDT"]
+    got_pepe = pl.DataFrame(stream)
+    exp_pepe = df.filter(
+        (pl.col("symbol") == "PEPE-USDT") & (pl.col("ts") >= lo) & (pl.col("ts") <= hi)
+    )
+    assert got_pepe.equals(exp_pepe)
+
+    # Unknown symbol yields 0 rows with intact schema
+    empty_df = pl.DataFrame(lobz.scan(out, symbol="DOGE-USDT"))
+    assert empty_df.height == 0
+    assert empty_df.schema == df.schema
+
+    # Filtering by symbol on a file with no `symbol` column raises ValueError
+    no_sym_path = tmp_path / "no_sym.lobz"
+    lobz.pack(make_synthetic_l2(100, with_constants=False), no_sym_path)
+    with pytest.raises(ValueError, match="no `symbol` column"):
+        lobz.scan(no_sym_path, symbol="BTC-USDT")
+
+
+def test_decimal128_and_integer_tick_columns_roundtrip(tmp_path: Path) -> None:
+    from decimal import Decimal
+
+    dec_df = pl.DataFrame(
+        {
+            "ts": pl.Series([100, 100, 200, 200], dtype=pl.Int64),
+            "side": pl.Series(["bid", "ask", "bid", "ask"], dtype=pl.String),
+            "price": pl.Series(
+                [Decimal("90000.00000001"), Decimal("90000.00000005"), Decimal("90000.00000002"), Decimal("90000.00000009")],
+                dtype=pl.Decimal(20, 8),
+            ),
+            "qty": pl.Series(
+                [Decimal("12.345678901234"), Decimal("0.000000000001"), Decimal("0.000000000000"), Decimal("999.999999999999")],
+                dtype=pl.Decimal(24, 12),
+            ),
+        }
+    )
+    dec_path = tmp_path / "decimal.lobz"
+    lobz.pack(dec_df, dec_path)
+    assert lobz.verify(dec_path)["total_rows"] == 4
+    restored_dec = pl.DataFrame(lobz.scan(dec_path))
+    assert restored_dec.equals(dec_df)
+
+    int_df = pl.DataFrame(
+        {
+            "ts": pl.Series([10, 10, 20, 20], dtype=pl.Int64),
+            "side_is_bid": pl.Series([True, False, True, False], dtype=pl.Boolean),
+            "price": pl.Series([500_000, 500_010, 499_995, 500_020], dtype=pl.Int64),
+            "qty": pl.Series([100, 250, 0, 999_999_999_999], dtype=pl.UInt64),
+        }
+    )
+    int_path = tmp_path / "int_ticks.lobz"
+    lobz.pack(int_df, int_path)
+    restored_int = pl.DataFrame(lobz.scan(int_path))
+    assert restored_int.equals(int_df)

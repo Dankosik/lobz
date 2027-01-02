@@ -66,9 +66,11 @@ pub use error::{Error, Result};
 pub mod core {
     pub use crate::codec::{
         BookBbo, BookEvent, BookHeader, BookSlice, CORE_MAGIC, CORE_VERSION, DecodedBook,
-        DecodedMeta, EncodeMode, Frame, MAX_PRICE_SPAN, Scratch, decode_book, decode_book_with,
-        decode_events, decode_events_with, decode_events_with_bbo, decode_meta, encode_book,
-        encode_book_with, encode_book_with_mode,
+        DecodedMeta, DecodedTicksBook, EncodeMode, Frame, MAX_PRICE_SPAN, MAX_SCALE, MAX_TICKS,
+        Scratch, TicksBookSlice, decode_book, decode_book_with, decode_events, decode_events_with,
+        decode_events_with_bbo, decode_meta, decode_ticks, decode_ticks_with, encode_book,
+        encode_book_with, encode_book_with_mode, encode_ticks, encode_ticks_with,
+        encode_ticks_with_mode,
     };
 }
 
@@ -78,7 +80,9 @@ pub use crate::part::{PART_MAGIC, PART_VERSION};
 #[cfg(feature = "arrow")]
 mod container {
     use crate::{
-        codec::{BookEvent, BookHeader, EncodeMode, Frame, Scratch, take},
+        codec::{
+            BookEvent, BookHeader, EncodeMode, Frame, Scratch, read_varint, take, write_varint,
+        },
         error::{Error, Result},
         part::{self, PART_MAGIC, PartStats},
         workers,
@@ -87,7 +91,10 @@ mod container {
     use arrow_schema::{DataType, SchemaRef};
     use arrow_select::concat::concat_batches;
     use crc32fast::Hasher;
-    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::{
+        collections::{HashMap, HashSet},
+        io::{Read, Seek, SeekFrom, Write},
+    };
 
     /// Magic bytes prefixing every blocked `LOBZ` v1 container.
     pub const CONTAINER_MAGIC: &[u8; 4] = b"LOBZ";
@@ -100,6 +107,7 @@ mod container {
     const FOOTER_ENTRY_LEN: usize = 32;
     const FOOTER_TRAILER_LEN: u64 = 12;
     const MAX_FOOTER_BYTES: usize = 64 << 20;
+    const LOBX_EXT_SYMBOLS: u8 = 1;
 
     /// Container layout produced by [`Options::encode`].
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,6 +145,113 @@ mod container {
         pub max_ts: i64,
         pub schema: SchemaRef,
         pub parts: Vec<PartMeta>,
+        /// Deduplicated values of the `symbol` column across the archive (empty
+        /// when the schema has no `symbol` column).
+        pub symbols: Vec<String>,
+    }
+
+    struct ContainerIndex {
+        header: [u8; 8],
+        version: u8,
+        parts: Vec<PartMeta>,
+        symbols: Vec<String>,
+        part_symbol_ids: Vec<Vec<u32>>,
+        footer: Vec<u8>,
+        footer_len_bytes: [u8; 4],
+        file_crc: u32,
+    }
+
+    impl ContainerIndex {
+        fn select_parts(
+            &self,
+            min_ts: Option<i64>,
+            max_ts: Option<i64>,
+            symbol: Option<&str>,
+        ) -> Option<Vec<(usize, PartMeta)>> {
+            let lo = min_ts.unwrap_or(i64::MIN);
+            let hi = max_ts.unwrap_or(i64::MAX);
+            let target_sym_id = if let Some(target) = symbol {
+                if self.symbols.is_empty() {
+                    return None;
+                }
+                let Some(idx) = self.symbols.iter().position(|s| s == target) else {
+                    return Some(Vec::new());
+                };
+                Some(idx as u32)
+            } else {
+                None
+            };
+            let selected = self
+                .parts
+                .iter()
+                .enumerate()
+                .filter(|&(idx, p)| {
+                    p.max_ts >= lo
+                        && p.min_ts <= hi
+                        && target_sym_id
+                            .is_none_or(|tid| self.part_symbol_ids[idx].binary_search(&tid).is_ok())
+                })
+                .map(|(idx, &p)| (idx, p))
+                .collect();
+            Some(selected)
+        }
+
+        fn resolve_parts(
+            &self,
+            src: &mut (impl Read + Seek),
+            min_ts: Option<i64>,
+            max_ts: Option<i64>,
+            symbol: Option<&str>,
+            max_bytes: usize,
+        ) -> Result<Vec<(usize, PartMeta)>> {
+            if let Some(selected) = self.select_parts(min_ts, max_ts, symbol) {
+                return Ok(selected);
+            }
+            // Container has no LOBX symbol index: verify whether schema has `symbol`.
+            let first = self.parts[0];
+            let mut first_bytes = Vec::new();
+            read_indexed_part(src, first, &mut first_bytes, max_bytes)?;
+            let hdr = part::inspect_part(&first_bytes)?;
+            if hdr.schema.index_of("symbol").is_err() {
+                return Err(Error::InvalidOptions(
+                    "cannot filter by symbol: schema has no `symbol` column",
+                ));
+            }
+            let lo = min_ts.unwrap_or(i64::MIN);
+            let hi = max_ts.unwrap_or(i64::MAX);
+            Ok(self
+                .parts
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.max_ts >= lo && p.min_ts <= hi)
+                .map(|(i, &p)| (i, p))
+                .collect())
+        }
+
+        fn verify_part_symbols(&self, part_idx: usize, actual: &[String]) -> Result<()> {
+            if self.symbols.is_empty() {
+                return Ok(());
+            }
+            let expected_ids = &self.part_symbol_ids[part_idx];
+            if actual.len() != expected_ids.len() {
+                return Err(Error::corrupt(
+                    "decoded part symbols mismatch LOBZ footer symbol index",
+                ));
+            }
+            let mut expected: Vec<&str> = expected_ids
+                .iter()
+                .map(|&id| self.symbols[id as usize].as_str())
+                .collect();
+            let mut got: Vec<&str> = actual.iter().map(String::as_str).collect();
+            expected.sort_unstable();
+            got.sort_unstable();
+            if expected != got {
+                return Err(Error::corrupt(
+                    "decoded part symbols mismatch LOBZ footer symbol index",
+                ));
+            }
+            Ok(())
+        }
     }
 
     /// Decoded per-part header and frame metadata returned by
@@ -239,6 +354,7 @@ mod container {
             }
 
             let mut parts: Vec<PartMeta> = Vec::new();
+            let mut part_symbols: Vec<Vec<String>> = Vec::new();
             workers::ordered(
                 if format == Format::Single {
                     1
@@ -273,6 +389,7 @@ mod container {
                             min_ts: stats.min_ts,
                             max_ts: stats.max_ts,
                         });
+                        part_symbols.push(stats.symbols);
                     } else {
                         if !parts.is_empty() {
                             return Err(Error::LimitExceeded(
@@ -308,6 +425,55 @@ mod container {
                     footer.extend_from_slice(&p.min_ts.to_le_bytes());
                     footer.extend_from_slice(&p.max_ts.to_le_bytes());
                 }
+                if part_symbols.iter().any(|s| !s.is_empty()) {
+                    let mut sym_map: HashMap<&str, u32> = HashMap::new();
+                    let mut global_syms: Vec<&str> = Vec::new();
+                    let mut part_ids: Vec<Vec<u32>> = Vec::with_capacity(part_symbols.len());
+                    for syms in &part_symbols {
+                        let mut ids = Vec::with_capacity(syms.len());
+                        for sym in syms {
+                            let id = if let Some(&id) = sym_map.get(sym.as_str()) {
+                                id
+                            } else {
+                                let id = u32::try_from(global_syms.len()).map_err(|_| {
+                                    Error::LimitExceeded("symbol count exceeds u32")
+                                })?;
+                                global_syms.push(sym.as_str());
+                                sym_map.insert(sym.as_str(), id);
+                                id
+                            };
+                            ids.push(id);
+                        }
+                        ids.sort_unstable();
+                        ids.dedup();
+                        part_ids.push(ids);
+                    }
+                    footer.push(LOBX_EXT_SYMBOLS);
+                    let sym_count = u32::try_from(global_syms.len())
+                        .map_err(|_| Error::LimitExceeded("symbol count exceeds u32"))?;
+                    footer.extend_from_slice(&sym_count.to_le_bytes());
+                    for sym in &global_syms {
+                        let slen = u32::try_from(sym.len())
+                            .map_err(|_| Error::LimitExceeded("symbol string exceeds u32"))?;
+                        footer.extend_from_slice(&slen.to_le_bytes());
+                        footer.extend_from_slice(sym.as_bytes());
+                    }
+                    if global_syms.len() > 1 {
+                        for ids in &part_ids {
+                            write_varint(&mut footer, ids.len() as u64);
+                            let mut prev = 0u64;
+                            for (i, &id) in ids.iter().enumerate() {
+                                let v = u64::from(id);
+                                if i == 0 {
+                                    write_varint(&mut footer, v);
+                                } else {
+                                    write_varint(&mut footer, v - prev - 1);
+                                }
+                                prev = v;
+                            }
+                        }
+                    }
+                }
                 let footer_len = u32::try_from(footer.len())
                     .map_err(|_| Error::LimitExceeded("footer index exceeds u32 length"))?;
                 dst.write_all(&footer)?;
@@ -323,8 +489,8 @@ mod container {
             Ok(parts)
         }
 
-        /// Reads metadata (`Format`, schema, row count, timestamp bounds, and part
-        /// index) in O(1) without decoding compressed part payloads.
+        /// Reads metadata (`Format`, schema, row count, timestamp bounds, part
+        /// index, and symbols) in O(1) without decoding compressed part payloads.
         pub fn inspect(self, mut src: impl Read + Seek) -> Result<FileInfo> {
             self.validate()?;
             let total_bytes = src.seek(SeekFrom::End(0))?;
@@ -355,11 +521,12 @@ mod container {
                             min_ts: hdr.min_ts,
                             max_ts: hdr.max_ts,
                         }],
+                        symbols: hdr.symbols,
                     })
                 }
                 CONTAINER_MAGIC => {
-                    let (version, parts) = read_container_index(&mut src, total_bytes)?;
-                    let first = parts[0];
+                    let index = read_container_index(&mut src, total_bytes)?;
+                    let first = index.parts[0];
                     src.seek(SeekFrom::Start(first.offset))?;
                     let mut first_bytes = Vec::new();
                     read_part(
@@ -375,25 +542,32 @@ mod container {
                     {
                         return Err(Error::corrupt("LOBZ footer mismatches first part header"));
                     }
+                    index.verify_part_symbols(0, &hdr.symbols)?;
                     let mut total_rows = 0u64;
                     let mut min_ts = i64::MAX;
                     let mut max_ts = i64::MIN;
-                    for p in &parts {
+                    for p in &index.parts {
                         total_rows = total_rows
                             .checked_add(u64::from(p.rows))
                             .ok_or(Error::LimitExceeded("total row count overflow"))?;
                         min_ts = min_ts.min(p.min_ts);
                         max_ts = max_ts.max(p.max_ts);
                     }
+                    let symbols = if index.symbols.is_empty() {
+                        hdr.symbols
+                    } else {
+                        index.symbols
+                    };
                     Ok(FileInfo {
                         format: Format::Blocked,
-                        version,
+                        version: index.version,
                         total_bytes,
                         total_rows,
                         min_ts,
                         max_ts,
                         schema: hdr.schema,
-                        parts,
+                        parts: index.parts,
+                        symbols,
                     })
                 }
                 _ => Err(Error::corrupt("unrecognized LOBP/LOBZ file magic")),
@@ -427,7 +601,7 @@ mod container {
                 _ => return Err(Error::corrupt("unrecognized LOBP/LOBZ file magic")),
             }
 
-            let (_, parts) = read_container_index(&mut src, total_bytes)?;
+            let index = read_container_index(&mut src, total_bytes)?;
             verify_container_crc(&mut src, total_bytes)?;
 
             let mut schema = None;
@@ -435,14 +609,15 @@ mod container {
             workers::ordered(
                 self.workers,
                 |bytes| {
-                    let Some(&meta) = parts.get(idx) else {
+                    let Some(&meta) = index.parts.get(idx) else {
                         return Ok(None);
                     };
+                    let part_idx = idx;
                     idx += 1;
                     read_indexed_part(&mut src, meta, bytes, self.max_bytes)?;
-                    Ok(Some(meta))
+                    Ok(Some((part_idx, meta)))
                 },
-                |meta, scratch, bytes| {
+                |(part_idx, meta), scratch, bytes| {
                     let (batch, stats) = part::decode(bytes, self.rows, self.max_bytes, scratch)?;
                     if stats.rows != meta.rows
                         || stats.min_ts != meta.min_ts
@@ -452,6 +627,7 @@ mod container {
                             "decoded part metadata mismatches LOBZ footer",
                         ));
                     }
+                    index.verify_part_symbols(part_idx, &stats.symbols)?;
                     Ok(batch)
                 },
                 |batch, _| {
@@ -469,9 +645,25 @@ mod container {
         /// CRC32 and header verification.
         pub fn decode_range(
             self,
+            src: impl Read + Seek,
+            min_ts: Option<i64>,
+            max_ts: Option<i64>,
+            consume: impl FnMut(RecordBatch) -> Result<()>,
+        ) -> Result<()> {
+            self.decode_filtered(src, min_ts, max_ts, None, consume)
+        }
+
+        /// Decodes only rows matching an optional `[min_ts, max_ts]` timestamp
+        /// range and an optional `symbol` filter.
+        ///
+        /// On `LOBZ` v1 containers, uses the `LOBX` footer time and symbol
+        /// index to skip every non-matching part in O(1) via `Seek`.
+        pub fn decode_filtered(
+            self,
             mut src: impl Read + Seek,
             min_ts: Option<i64>,
             max_ts: Option<i64>,
+            symbol: Option<&str>,
             mut consume: impl FnMut(RecordBatch) -> Result<()>,
         ) -> Result<()> {
             self.validate()?;
@@ -480,7 +672,7 @@ mod container {
             {
                 return Err(Error::InvalidOptions("min_ts must be <= max_ts"));
             }
-            if min_ts.is_none() && max_ts.is_none() {
+            if min_ts.is_none() && max_ts.is_none() && symbol.is_none() {
                 return self.decode(src, consume);
             }
 
@@ -497,11 +689,27 @@ mod container {
                     let mut bytes = Vec::new();
                     read_part(&mut src, &mut bytes, total_bytes, self.max_bytes)?;
                     let hdr = part::inspect_part(&bytes)?;
-                    if hdr.max_ts < lo || hdr.min_ts > hi {
+                    if symbol.is_some() && hdr.schema.index_of("symbol").is_err() {
+                        return Err(Error::InvalidOptions(
+                            "cannot filter by symbol: schema has no `symbol` column",
+                        ));
+                    }
+                    if hdr.max_ts < lo
+                        || hdr.min_ts > hi
+                        || symbol.is_some_and(|s| !hdr.symbols.iter().any(|x| x == s))
+                    {
                         return Ok(());
                     }
-                    let (batch, _) =
-                        part::decode(&bytes, self.rows, self.max_bytes, &mut Scratch::default())?;
+                    let (batch, _) = part::decode_filtered(
+                        &bytes,
+                        self.rows,
+                        self.max_bytes,
+                        symbol,
+                        &mut Scratch::default(),
+                    )?;
+                    if batch.num_rows() == 0 {
+                        return Ok(());
+                    }
                     let filtered = part::filter_time_range(&batch, min_ts, max_ts)?;
                     if filtered.num_rows() > 0 {
                         consume(filtered)?;
@@ -509,11 +717,9 @@ mod container {
                     Ok(())
                 }
                 CONTAINER_MAGIC => {
-                    let (_, parts) = read_container_index(&mut src, total_bytes)?;
-                    let selected: Vec<PartMeta> = parts
-                        .into_iter()
-                        .filter(|p| p.max_ts >= lo && p.min_ts <= hi)
-                        .collect();
+                    let index = read_container_index(&mut src, total_bytes)?;
+                    let selected =
+                        index.resolve_parts(&mut src, min_ts, max_ts, symbol, self.max_bytes)?;
                     if selected.is_empty() {
                         return Ok(());
                     }
@@ -522,16 +728,21 @@ mod container {
                     workers::ordered(
                         self.workers,
                         |bytes| {
-                            let Some(&meta) = selected.get(idx) else {
+                            let Some(&(part_idx, meta)) = selected.get(idx) else {
                                 return Ok(None);
                             };
                             idx += 1;
                             read_indexed_part(&mut src, meta, bytes, self.max_bytes)?;
-                            Ok(Some(meta))
+                            Ok(Some((part_idx, meta)))
                         },
-                        |meta, scratch, bytes| {
-                            let (batch, stats) =
-                                part::decode(bytes, self.rows, self.max_bytes, scratch)?;
+                        |(part_idx, meta), scratch, bytes| {
+                            let (batch, stats) = part::decode_filtered(
+                                bytes,
+                                self.rows,
+                                self.max_bytes,
+                                symbol,
+                                scratch,
+                            )?;
                             if stats.rows != meta.rows
                                 || stats.min_ts != meta.min_ts
                                 || stats.max_ts != meta.max_ts
@@ -539,6 +750,10 @@ mod container {
                                 return Err(Error::corrupt(
                                     "decoded part metadata mismatches LOBZ footer",
                                 ));
+                            }
+                            index.verify_part_symbols(part_idx, &stats.symbols)?;
+                            if batch.num_rows() == 0 {
+                                return Ok(batch);
                             }
                             part::filter_time_range(&batch, min_ts, max_ts)
                         },
@@ -586,14 +801,25 @@ mod container {
                         None,
                         None,
                         None,
+                        None,
                         consume,
                     )?;
                     Ok(())
                 }
                 CONTAINER_MAGIC => {
-                    let (_, parts) = read_container_index(&mut src, total_bytes)?;
+                    let index = read_container_index(&mut src, total_bytes)?;
                     verify_container_crc(&mut src, total_bytes)?;
-                    self.stream_container_events(&mut src, &parts, None, None, &mut consume)
+                    let selected: Vec<(usize, PartMeta)> =
+                        index.parts.iter().copied().enumerate().collect();
+                    self.stream_container_events(
+                        &mut src,
+                        &index,
+                        &selected,
+                        None,
+                        None,
+                        None,
+                        &mut consume,
+                    )
                 }
                 _ => Err(Error::corrupt("unrecognized LOBP/LOBZ file magic")),
             }
@@ -607,9 +833,22 @@ mod container {
         /// and schema consistency for every selected part.
         pub fn decode_events_range(
             self,
+            src: impl Read + Seek,
+            min_ts: Option<i64>,
+            max_ts: Option<i64>,
+            consume: impl FnMut(BookEvent) -> Result<()>,
+        ) -> Result<()> {
+            self.decode_events_filtered(src, min_ts, max_ts, None, consume)
+        }
+
+        /// Streams decoded [`BookEvent`] updates matching an optional
+        /// `[min_ts, max_ts]` timestamp range and an optional `symbol` filter.
+        pub fn decode_events_filtered(
+            self,
             mut src: impl Read + Seek,
             min_ts: Option<i64>,
             max_ts: Option<i64>,
+            symbol: Option<&str>,
             mut consume: impl FnMut(BookEvent) -> Result<()>,
         ) -> Result<()> {
             self.validate()?;
@@ -618,7 +857,7 @@ mod container {
             {
                 return Err(Error::InvalidOptions("min_ts must be <= max_ts"));
             }
-            if min_ts.is_none() && max_ts.is_none() {
+            if min_ts.is_none() && max_ts.is_none() && symbol.is_none() {
                 return self.decode_events(src, consume);
             }
 
@@ -635,7 +874,15 @@ mod container {
                     let mut bytes = Vec::new();
                     read_part(&mut src, &mut bytes, total_bytes, self.max_bytes)?;
                     let hdr = part::inspect_part(&bytes)?;
-                    if hdr.max_ts < lo || hdr.min_ts > hi {
+                    if symbol.is_some() && hdr.schema.index_of("symbol").is_err() {
+                        return Err(Error::InvalidOptions(
+                            "cannot filter by symbol: schema has no `symbol` column",
+                        ));
+                    }
+                    if hdr.max_ts < lo
+                        || hdr.min_ts > hi
+                        || symbol.is_some_and(|s| !hdr.symbols.iter().any(|x| x == s))
+                    {
                         return Ok(());
                     }
                     part::decode_events(
@@ -646,54 +893,67 @@ mod container {
                         None,
                         min_ts,
                         max_ts,
+                        symbol,
                         consume,
                     )?;
                     Ok(())
                 }
                 CONTAINER_MAGIC => {
-                    let (_, parts) = read_container_index(&mut src, total_bytes)?;
-                    let selected: Vec<PartMeta> = parts
-                        .into_iter()
-                        .filter(|p| p.max_ts >= lo && p.min_ts <= hi)
-                        .collect();
+                    let index = read_container_index(&mut src, total_bytes)?;
+                    let selected =
+                        index.resolve_parts(&mut src, min_ts, max_ts, symbol, self.max_bytes)?;
                     if selected.is_empty() {
                         return Ok(());
                     }
-                    self.stream_container_events(&mut src, &selected, min_ts, max_ts, &mut consume)
+                    self.stream_container_events(
+                        &mut src,
+                        &index,
+                        &selected,
+                        min_ts,
+                        max_ts,
+                        symbol,
+                        &mut consume,
+                    )
                 }
                 _ => Err(Error::corrupt("unrecognized LOBP/LOBZ file magic")),
             }
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn stream_container_events(
             self,
             src: &mut (impl Read + Seek),
-            parts: &[PartMeta],
+            index: &ContainerIndex,
+            parts: &[(usize, PartMeta)],
             min_ts: Option<i64>,
             max_ts: Option<i64>,
+            symbol: Option<&str>,
             consume: &mut impl FnMut(BookEvent) -> Result<()>,
         ) -> Result<()> {
             let mut schema: Option<SchemaRef> = None;
             if self.workers == 1 {
                 let mut scratch = Scratch::default();
                 let mut bytes = Vec::new();
-                for &meta in parts {
+                for &(part_idx, meta) in parts {
                     read_indexed_part(src, meta, &mut bytes, self.max_bytes)?;
                     let expected = PartStats {
                         rows: meta.rows,
                         min_ts: meta.min_ts,
                         max_ts: meta.max_ts,
+                        symbols: Vec::new(),
                     };
-                    let (_, part_schema) = part::decode_events(
+                    let (stats, part_schema) = part::decode_events(
                         &bytes,
                         self.rows,
                         &mut scratch,
-                        Some(expected),
+                        Some(&expected),
                         schema.as_ref(),
                         min_ts,
                         max_ts,
+                        symbol,
                         &mut *consume,
                     )?;
+                    index.verify_part_symbols(part_idx, &stats.symbols)?;
                     if schema.is_none() {
                         schema = Some(part_schema);
                     }
@@ -705,31 +965,33 @@ mod container {
             workers::ordered_with_buf::<(Vec<u8>, Vec<BookEvent>), _, _>(
                 self.workers,
                 |buf| {
-                    let Some(&meta) = parts.get(idx) else {
+                    let Some(&(part_idx, meta)) = parts.get(idx) else {
                         return Ok(None);
                     };
                     idx += 1;
                     read_indexed_part(src, meta, &mut buf.0, self.max_bytes)?;
-                    Ok(Some(meta))
+                    Ok(Some((part_idx, meta)))
                 },
-                |meta, scratch, buf| {
+                |(part_idx, meta), scratch, buf| {
                     let expected = PartStats {
                         rows: meta.rows,
                         min_ts: meta.min_ts,
                         max_ts: meta.max_ts,
+                        symbols: Vec::new(),
                     };
                     // Defer allocation until the first emitted event, after `part::decode_events`
                     // has verified part CRC32, `rows <= self.rows`, `stats == expected`, and headers.
                     buf.1.clear();
-                    let full_part = min_ts.is_none() && max_ts.is_none();
-                    let (_, part_schema) = part::decode_events(
+                    let full_part = min_ts.is_none() && max_ts.is_none() && symbol.is_none();
+                    let (stats, part_schema) = part::decode_events(
                         &buf.0,
                         self.rows,
                         scratch,
-                        Some(expected),
+                        Some(&expected),
                         None,
                         min_ts,
                         max_ts,
+                        symbol,
                         |ev| {
                             if buf.1.is_empty()
                                 && full_part
@@ -741,6 +1003,7 @@ mod container {
                             Ok(())
                         },
                     )?;
+                    index.verify_part_symbols(part_idx, &stats.symbols)?;
                     Ok(part_schema)
                 },
                 |part_schema, buf| {
@@ -772,7 +1035,7 @@ mod container {
                     src.rewind()?;
                     let mut bytes = Vec::new();
                     read_part(&mut src, &mut bytes, total_bytes, self.max_bytes)?;
-                    let (stats, _, header, frames) = part::decode_meta(&bytes, self.rows)?;
+                    let (stats, _, header, frames) = part::decode_meta(&bytes, self.rows, None)?;
                     let len = u32::try_from(total_bytes)
                         .map_err(|_| Error::LimitExceeded("LOBP part exceeds u32 length"))?;
                     consume(PartFrames {
@@ -788,9 +1051,19 @@ mod container {
                     })
                 }
                 CONTAINER_MAGIC => {
-                    let (_, parts) = read_container_index(&mut src, total_bytes)?;
+                    let index = read_container_index(&mut src, total_bytes)?;
                     verify_container_crc(&mut src, total_bytes)?;
-                    self.stream_container_meta(&mut src, &parts, None, None, &mut consume)
+                    let selected: Vec<(usize, PartMeta)> =
+                        index.parts.iter().copied().enumerate().collect();
+                    self.stream_container_meta(
+                        &mut src,
+                        &index,
+                        &selected,
+                        None,
+                        None,
+                        None,
+                        &mut consume,
+                    )
                 }
                 _ => Err(Error::corrupt("unrecognized LOBP/LOBZ file magic")),
             }
@@ -802,9 +1075,24 @@ mod container {
         /// and skipping vocabulary/`rANS` decoding completely.
         pub fn decode_meta_range(
             self,
+            src: impl Read + Seek,
+            min_ts: Option<i64>,
+            max_ts: Option<i64>,
+            consume: impl FnMut(PartFrames) -> Result<()>,
+        ) -> Result<()> {
+            self.decode_meta_filtered(src, min_ts, max_ts, None, consume)
+        }
+
+        /// Decodes per-part [`PartFrames`] metadata filtered to frames matching
+        /// an optional `[min_ts, max_ts]` range and an optional `symbol`,
+        /// skipping non-matching parts via the `LOBX` index and skipping
+        /// vocabulary/`rANS` decoding completely.
+        pub fn decode_meta_filtered(
+            self,
             mut src: impl Read + Seek,
             min_ts: Option<i64>,
             max_ts: Option<i64>,
+            symbol: Option<&str>,
             mut consume: impl FnMut(PartFrames) -> Result<()>,
         ) -> Result<()> {
             self.validate()?;
@@ -813,7 +1101,7 @@ mod container {
             {
                 return Err(Error::InvalidOptions("min_ts must be <= max_ts"));
             }
-            if min_ts.is_none() && max_ts.is_none() {
+            if min_ts.is_none() && max_ts.is_none() && symbol.is_none() {
                 return self.decode_meta(src, consume);
             }
 
@@ -830,10 +1118,19 @@ mod container {
                     let mut bytes = Vec::new();
                     read_part(&mut src, &mut bytes, total_bytes, self.max_bytes)?;
                     let hdr = part::inspect_part(&bytes)?;
-                    if hdr.max_ts < lo || hdr.min_ts > hi {
+                    if symbol.is_some() && hdr.schema.index_of("symbol").is_err() {
+                        return Err(Error::InvalidOptions(
+                            "cannot filter by symbol: schema has no `symbol` column",
+                        ));
+                    }
+                    if hdr.max_ts < lo
+                        || hdr.min_ts > hi
+                        || symbol.is_some_and(|s| !hdr.symbols.iter().any(|x| x == s))
+                    {
                         return Ok(());
                     }
-                    let (stats, _, header, mut frames) = part::decode_meta(&bytes, self.rows)?;
+                    let (stats, _, header, mut frames) =
+                        part::decode_meta(&bytes, self.rows, symbol)?;
                     if stats.min_ts < lo || stats.max_ts > hi {
                         frames.retain(|f| {
                             let t = f.ts as i64;
@@ -858,26 +1155,35 @@ mod container {
                     })
                 }
                 CONTAINER_MAGIC => {
-                    let (_, parts) = read_container_index(&mut src, total_bytes)?;
-                    let selected: Vec<PartMeta> = parts
-                        .into_iter()
-                        .filter(|p| p.max_ts >= lo && p.min_ts <= hi)
-                        .collect();
+                    let index = read_container_index(&mut src, total_bytes)?;
+                    let selected =
+                        index.resolve_parts(&mut src, min_ts, max_ts, symbol, self.max_bytes)?;
                     if selected.is_empty() {
                         return Ok(());
                     }
-                    self.stream_container_meta(&mut src, &selected, min_ts, max_ts, &mut consume)
+                    self.stream_container_meta(
+                        &mut src,
+                        &index,
+                        &selected,
+                        min_ts,
+                        max_ts,
+                        symbol,
+                        &mut consume,
+                    )
                 }
                 _ => Err(Error::corrupt("unrecognized LOBP/LOBZ file magic")),
             }
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn stream_container_meta(
             self,
             src: &mut (impl Read + Seek),
-            parts: &[PartMeta],
+            index: &ContainerIndex,
+            parts: &[(usize, PartMeta)],
             min_ts: Option<i64>,
             max_ts: Option<i64>,
+            symbol: Option<&str>,
             consume: &mut impl FnMut(PartFrames) -> Result<()>,
         ) -> Result<()> {
             let lo = min_ts.unwrap_or(i64::MIN);
@@ -888,16 +1194,16 @@ mod container {
             workers::ordered(
                 self.workers,
                 |bytes| {
-                    let Some(&meta) = parts.get(idx) else {
+                    let Some(&(part_idx, meta)) = parts.get(idx) else {
                         return Ok(None);
                     };
                     idx += 1;
                     read_indexed_part(src, meta, bytes, self.max_bytes)?;
-                    Ok(Some(meta))
+                    Ok(Some((part_idx, meta)))
                 },
-                |meta, _, bytes| {
+                |(part_idx, meta), _, bytes| {
                     let (stats, part_schema, header, mut frames) =
-                        part::decode_meta(bytes, self.rows)?;
+                        part::decode_meta(bytes, self.rows, symbol)?;
                     if stats.rows != meta.rows
                         || stats.min_ts != meta.min_ts
                         || stats.max_ts != meta.max_ts
@@ -906,6 +1212,7 @@ mod container {
                             "decoded part metadata mismatches LOBZ footer",
                         ));
                     }
+                    index.verify_part_symbols(part_idx, &stats.symbols)?;
                     if filtered && (stats.min_ts < lo || stats.max_ts > hi) {
                         frames.retain(|f| {
                             let t = f.ts as i64;
@@ -968,15 +1275,17 @@ mod container {
                             min_ts: stats.min_ts,
                             max_ts: stats.max_ts,
                         }],
+                        symbols: stats.symbols,
                     })
                 }
                 CONTAINER_MAGIC => {
-                    let index = read_container_index_raw(&mut src, total_bytes)?;
+                    let index = read_container_index(&mut src, total_bytes)?;
                     let mut container_crc = Hasher::new();
                     container_crc.update(&index.header);
                     src.seek(SeekFrom::Start(CONTAINER_HEADER_LEN))?;
 
                     let mut schema: Option<SchemaRef> = None;
+                    let mut first_part_symbols: Option<Vec<String>> = None;
                     let mut total_rows = 0u64;
                     let mut min_ts = i64::MAX;
                     let mut max_ts = i64::MIN;
@@ -987,6 +1296,7 @@ mod container {
                             let Some(&meta) = index.parts.get(idx) else {
                                 return Ok(None);
                             };
+                            let part_idx = idx;
                             idx += 1;
                             let mut len_buf = [0u8; 4];
                             src.read_exact(&mut len_buf)?;
@@ -996,9 +1306,9 @@ mod container {
                                 ));
                             }
                             read_part(&mut src, bytes, u64::from(meta.len), self.max_bytes)?;
-                            Ok(Some(meta))
+                            Ok(Some((part_idx, meta)))
                         },
-                        |meta, scratch, bytes| {
+                        |(part_idx, meta), scratch, bytes| {
                             let (stats, part_schema, part_crc) =
                                 part::verify_part(bytes, self.rows, self.max_bytes, scratch)?;
                             if stats.rows != meta.rows
@@ -1009,10 +1319,14 @@ mod container {
                                     "decoded part metadata mismatches LOBZ footer",
                                 ));
                             }
-                            Ok((meta, part_schema, part_crc))
+                            index.verify_part_symbols(part_idx, &stats.symbols)?;
+                            Ok((meta, part_schema, part_crc, stats.symbols))
                         },
-                        |(meta, part_schema, part_crc), _| {
+                        |(meta, part_schema, part_crc, part_symbols), _| {
                             check_schema_ref(&mut schema, &part_schema)?;
+                            if first_part_symbols.is_none() {
+                                first_part_symbols = Some(part_symbols);
+                            }
                             total_rows = total_rows
                                 .checked_add(u64::from(meta.rows))
                                 .ok_or(Error::LimitExceeded("total row count overflow"))?;
@@ -1031,6 +1345,11 @@ mod container {
                     }
                     let schema =
                         schema.ok_or_else(|| Error::corrupt("LOBZ container contains no parts"))?;
+                    let symbols = if index.symbols.is_empty() {
+                        first_part_symbols.unwrap_or_default()
+                    } else {
+                        index.symbols
+                    };
                     Ok(FileInfo {
                         format: Format::Blocked,
                         version: index.version,
@@ -1040,20 +1359,12 @@ mod container {
                         max_ts,
                         schema,
                         parts: index.parts,
+                        symbols,
                     })
                 }
                 _ => Err(Error::corrupt("unrecognized LOBP/LOBZ file magic")),
             }
         }
-    }
-
-    struct RawContainerIndex {
-        header: [u8; 8],
-        version: u8,
-        parts: Vec<PartMeta>,
-        footer: Vec<u8>,
-        footer_len_bytes: [u8; 4],
-        file_crc: u32,
     }
 
     fn combine_part_crc(crc: &mut Hasher, part_body_crc: u32, part_len: usize) {
@@ -1066,15 +1377,7 @@ mod container {
     fn read_container_index(
         src: &mut (impl Read + Seek),
         total_bytes: u64,
-    ) -> Result<(u8, Vec<PartMeta>)> {
-        let index = read_container_index_raw(src, total_bytes)?;
-        Ok((index.version, index.parts))
-    }
-
-    fn read_container_index_raw(
-        src: &mut (impl Read + Seek),
-        total_bytes: u64,
-    ) -> Result<RawContainerIndex> {
+    ) -> Result<ContainerIndex> {
         let min_len = CONTAINER_HEADER_LEN + 4 + 4 + FOOTER_ENTRY_LEN as u64 + FOOTER_TRAILER_LEN;
         if total_bytes < min_len {
             return Err(Error::corrupt("truncated LOBZ container"));
@@ -1105,10 +1408,7 @@ mod container {
             return Err(Error::corrupt("missing LOBX footer magic"));
         }
         let file_crc = u32::from_le_bytes(take::<4>(&mut trailer_body)?);
-        if footer_len < 4 + FOOTER_ENTRY_LEN
-            || !(footer_len - 4).is_multiple_of(FOOTER_ENTRY_LEN)
-            || footer_len > MAX_FOOTER_BYTES
-        {
+        if !(4 + FOOTER_ENTRY_LEN..=MAX_FOOTER_BYTES).contains(&footer_len) {
             return Err(Error::corrupt("invalid LOBX footer length"));
         }
         let footer_start = total_bytes
@@ -1119,13 +1419,19 @@ mod container {
         src.seek(SeekFrom::Start(footer_start))?;
         let mut footer = vec![0u8; footer_len];
         src.read_exact(&mut footer)?;
-        let (&part_count_bytes, entries_bytes) = footer
+        let (&part_count_bytes, after_count) = footer
             .split_first_chunk::<4>()
             .ok_or_else(|| Error::corrupt("invalid LOBX footer length"))?;
         let part_count = u32::from_le_bytes(part_count_bytes) as usize;
-        if part_count == 0 || 4 + part_count * FOOTER_ENTRY_LEN != footer_len {
+        let entries_len = part_count
+            .checked_mul(FOOTER_ENTRY_LEN)
+            .ok_or_else(|| Error::corrupt("LOBX part count overflow"))?;
+        if part_count == 0 || 4 + entries_len > footer_len {
             return Err(Error::corrupt("LOBX part count mismatches footer length"));
         }
+        let (entries_bytes, mut ext) = after_count
+            .split_at_checked(entries_len)
+            .ok_or_else(|| Error::corrupt("truncated LOBX part index"))?;
 
         let mut parts = Vec::with_capacity(part_count);
         let mut expected_cursor = CONTAINER_HEADER_LEN;
@@ -1159,10 +1465,76 @@ mod container {
                 "LOBX part index does not cover LOBZ payload contiguously",
             ));
         }
-        Ok(RawContainerIndex {
+
+        let (symbols, part_symbol_ids) = if ext.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            let tag = take::<1>(&mut ext)?[0];
+            if tag != LOBX_EXT_SYMBOLS {
+                return Err(Error::corrupt("unknown LOBX footer extension tag"));
+            }
+            let sym_count = u32::from_le_bytes(take(&mut ext)?) as usize;
+            if sym_count == 0 || sym_count > footer_len {
+                return Err(Error::corrupt("invalid LOBX symbol count"));
+            }
+            let mut symbols = Vec::with_capacity(sym_count);
+            let mut seen = HashSet::with_capacity(sym_count);
+            for _ in 0..sym_count {
+                let slen = u32::from_le_bytes(take(&mut ext)?) as usize;
+                let (raw, rest) = ext
+                    .split_at_checked(slen)
+                    .ok_or_else(|| Error::corrupt("truncated LOBX symbol string"))?;
+                ext = rest;
+                let s = std::str::from_utf8(raw)
+                    .map_err(|_| Error::corrupt("non-UTF-8 symbol in LOBX footer"))?;
+                if !seen.insert(s) {
+                    return Err(Error::corrupt("duplicate symbol in LOBX footer"));
+                }
+                symbols.push(s.to_string());
+            }
+            let part_symbol_ids = if sym_count == 1 {
+                vec![vec![0u32]; part_count]
+            } else {
+                let mut per_part = Vec::with_capacity(part_count);
+                for _ in 0..part_count {
+                    let count = usize::try_from(read_varint(&mut ext)?)
+                        .map_err(|_| Error::corrupt("LOBX part symbol count overflow"))?;
+                    if count == 0 || count > sym_count {
+                        return Err(Error::corrupt("invalid LOBX part symbol count"));
+                    }
+                    let mut ids = Vec::with_capacity(count);
+                    let mut prev = 0u64;
+                    for i in 0..count {
+                        let delta = read_varint(&mut ext)?;
+                        let id = if i == 0 {
+                            delta
+                        } else {
+                            prev.checked_add(1)
+                                .and_then(|v| v.checked_add(delta))
+                                .ok_or_else(|| Error::corrupt("LOBX symbol id overflow"))?
+                        };
+                        if id >= sym_count as u64 {
+                            return Err(Error::corrupt("LOBX part symbol id out of range"));
+                        }
+                        ids.push(id as u32);
+                        prev = id;
+                    }
+                    per_part.push(ids);
+                }
+                per_part
+            };
+            if !ext.is_empty() {
+                return Err(Error::corrupt("trailing bytes in LOBX symbol index"));
+            }
+            (symbols, part_symbol_ids)
+        };
+
+        Ok(ContainerIndex {
             header: hdr,
             version,
             parts,
+            symbols,
+            part_symbol_ids,
             footer,
             footer_len_bytes,
             file_crc,
@@ -1251,11 +1623,15 @@ mod container {
                     batch
                 };
                 if !chunks.is_empty() {
-                    bytes += 4 * chunk
+                    bytes += chunk
                         .columns()
                         .iter()
-                        .filter(|c| c.data_type() == &DataType::Utf8)
-                        .count();
+                        .map(|c| match c.data_type() {
+                            DataType::Utf8 => 4,
+                            DataType::LargeUtf8 => 8,
+                            _ => 0,
+                        })
+                        .sum::<usize>();
                 }
                 bytes -= part::check_size(&chunk, bytes)?;
                 left -= chunk.num_rows();

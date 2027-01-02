@@ -37,7 +37,7 @@ Encoders write the file in a single forward streaming pass without seeking.
 |   part_len: u32 LE                                          |
 |   part_bytes: [u8; part_len]                                |
 +-------------------------------------------------------------+
-| LOBX Footer Index (footer_len = 4 + 32 * K bytes):          |
+| LOBX Footer Index (footer_len bytes):                         |
 |   part_count: u32 LE (K >= 1)                               |
 |   For i in 0..K (32 bytes each):                            |
 |     offset: u64 LE   (byte offset of part_bytes from 0)     |
@@ -45,9 +45,18 @@ Encoders write the file in a single forward streaming pass without seeking.
 |     rows:   u32 LE   (== part header rows, > 0)             |
 |     min_ts: i64 LE   (== part header min_ts)                |
 |     max_ts: i64 LE   (== part header max_ts, >= min_ts)     |
+|   Optional Symbol Index Extension (when schema has `symbol`)|
+|     ext_tag:   u8 (== 1, LOBX_EXT_SYMBOLS)                  |
+|     sym_count: u32 LE (S >= 1)                              |
+|     For s in 0..S:                                          |
+|       sym_len: u32 LE, sym_utf8: [u8; sym_len] (distinct)   |
+|     If S > 1, for i in 0..K:                                |
+|       k: LEB128 varint (1..=S)                              |
+|       k sorted distinct symbol IDs in 0..S:                 |
+|         first_id: LEB128 varint, then (id[j]-id[j-1]-1)     |
 +-------------------------------------------------------------+
 | Footer Trailer (12 bytes):                                  |
-|   footer_len:   u32 LE  (== 4 + 32 * K, <= 64 MiB)          |
+|   footer_len:   u32 LE  (4 + 32*K <= footer_len <= 64 MiB)  |
 |   footer_magic: "LOBX" (4 B)                                |
 |   file_crc32:   u32 LE  (CRC-32 over bytes [0..file_len-4]) |
 +-------------------------------------------------------------+
@@ -62,14 +71,10 @@ Encoders write the file in a single forward streaming pass without seeking.
    - For part `i > 0`: `offset[i] == offset[i-1] + len[i-1] + 4`.
    - After part `K-1`: `offset[K-1] + len[K-1] == footer_start`.
 4. The inline `u32` `part_len` stored at `offset - 4` MUST equal `len`.
-5. Every part's decoded `rows`, `min_ts`, and `max_ts` MUST equal its footer
-   index entry, and all parts MUST share the identical Arrow schema.
-6. **Whole-file read / `verify`:** MUST validate `file_crc32` over the entire
-   file before emitting batches, in addition to each part's own CRC-32.
-7. **Range read (`decode_range`):** Seeks to the trailer to load the `LOBX`
-   index in O(1), selects only parts where `max_ts >= lo && min_ts <= hi`,
-   verifies each selected part's inline length prefix and part CRC-32, and
-   filters decoded rows to `[lo, hi]` inclusive.
+5. Every part's decoded `rows`, `min_ts`, `max_ts`, and deduplicated `symbol` set (when `LOBX_EXT_SYMBOLS` is present) MUST equal its footer index entry, and all parts MUST share the identical Arrow schema.
+6. When `footer_len > 4 + 32 * K`, the remaining bytes MUST form a complete `LOBX_EXT_SYMBOLS` (`ext_tag == 1`) extension with zero trailing bytes. When `sym_count == 1`, every part implicitly contains symbol `0`.
+7. **Whole-file read / `verify`:** MUST validate `file_crc32` over the entire file before emitting batches, in addition to each part's own CRC-32.
+8. **Filtered/range read (`decode_range`, `decode_filtered`):** Seeks to the trailer to load the `LOBX` index in O(1), skips parts outside `[lo, hi]` or missing the requested `symbol` via `Seek`, verifies each selected part's inline length prefix and part CRC-32, and emits only matching rows.
 
 ---
 
@@ -81,17 +86,20 @@ order-book state).
 ```
 [0..4]     magic:      "LOBP" (4 B)
 [4]        version:    1 (u8)
-[5]        flags:      0 (u8, reserved)
+[5]        flags:      u8 (bit 0 = PART_FLAG_MULTI_BOOK; bits 1..=7 MUST be 0)
 [6..8]     reserved:   0 (u16 LE)
 [8..12]    rows:       u32 LE (1..=i32::MAX)
 [12..20]   min_ts:     i64 LE (minimum primary timestamp in this part)
 [20..28]   max_ts:     i64 LE (maximum primary timestamp in this part, >= min_ts)
 [28..32]   schema_len: u32 LE
 [32..]     schema_ipc: [u8; schema_len]   (Arrow IPC MetadataV5 Schema message)
-           constants:  For each constant Utf8 column in schema field order:
-                         len: u32 LE
-                         utf8_bytes: [u8; len]
-           core_body:  See Section 4
+           If flags == 0 (single-book):
+             constants:  For each extra Utf8 column in schema field order:
+                           len: u32 LE, utf8_bytes: [u8; len]
+             core_body:  See Section 4
+           If flags == PART_FLAG_MULTI_BOOK (multi-book, num_books >= 2):
+             book_strings: See Section 2.1
+             multi_body:   See Section 4.6
 [end-4..]  part_crc32: u32 LE (CRC-32 over all preceding bytes of the part)
 ```
 
@@ -100,16 +108,36 @@ order-book state).
 A valid `LOBP` v1 Arrow schema contains unique column names, zero nulls, and:
 
 - **Primary timestamp (required):** `ts` or `timestamp` (`Int64` or `Timestamp`).
-- **Side (required):** `side` (`Utf8`, values `"bid"` or `"ask"`) or `side_is_bid` (`Boolean`).
-- **Price (required):** `price` (`Float64`).
-- **Quantity (required):** `qty`, `size`, or `amount` (`Float64`).
+- **Side (required):** `side` (`Utf8`, `LargeUtf8`, or `Utf8View`; values `"bid"` or `"ask"`) or `side_is_bid` (`Boolean`).
+- **Price (required):** `price` (`Float64`, `Int64`, `UInt64`, or `Decimal128(precision, scale)` with `0 <= scale <= 18`).
+- **Quantity (required):** `qty`, `size`, or `amount` (`Float64`, `Int64`, `UInt64`, or `Decimal128(precision, scale)` with `0 <= scale <= 18`).
 - **Optional roles:**
   - Secondary timestamp: `cts`, `local_timestamp`, or `receipt_timestamp` (`Int64` or `Timestamp`); defaults to primary timestamp when absent.
   - Update ID: `u` or `update_id` (`Int64` or `Timestamp`); defaults to `0`.
   - Sequence number: `seq` or `sequence_number` (`Int64` or `Timestamp`); defaults to `0`.
   - Snapshot indicator: `is_snapshot` (`Boolean`); defaults to `false`.
-- **Additional columns:** Allowed only as `Utf8` columns whose value is constant
-  across all rows in the part (for example, `exchange` and `symbol`).
+- **Additional columns:** Allowed as `Utf8`, `LargeUtf8`, or `Utf8View` metadata columns (for example,
+  `exchange` and `symbol`). When every extra string column is constant across
+  all rows in a part, the part uses single-book encoding (`flags = 0`). When
+  any extra string column varies within a part, each distinct tuple of extra
+  string values defines an independent logical book (`flags = PART_FLAG_MULTI_BOOK`).
+
+### 2.1 Multi-Book String Table (`book_strings`)
+
+Present when `flags & PART_FLAG_MULTI_BOOK != 0` (requires at least one extra
+`Utf8` column and at least one varying column):
+
+```
+num_books: u32 LE (2 <= num_books <= rows)
+For each extra Utf8 column in schema order:
+  unique_count: u32 LE (1 <= unique_count <= num_books)
+  For u in 0..unique_count:
+    len: u32 LE, utf8_bytes: [u8; len]
+  If unique_count > 1:
+    map_tag: u8
+      0 => identity mapping (requires unique_count == num_books; book b -> b)
+      1 => idx_len: u32 LE, compact_u32([u32; num_books]) with values < unique_count
+```
 
 ---
 
@@ -136,46 +164,54 @@ consecutive rows sharing `(ts, cts, u, seq, snap)` with `bids` bid rows followed
 by `asks` ask rows).
 
 ```
-price_scale: u8 (0..=9, exact base-10 decimal places for prices)
-qty_scale:   u8 (0..=9, exact base-10 decimal places for quantities)
+body_flags:  u8 (bit 0 = BODY_FLAG_SNAPSHOT_DIFF; bits 1..=7 MUST be 0)
+price_scale: u8 (0..=18, exact base-10 decimal places for prices)
+qty_scale:   u8 (0..=18, exact base-10 decimal places for quantities)
 price_lo:    u64 LE (minimum scaled integer price)
 price_step:  u64 LE (GCD tick step >= 1)
 price_span:  u32 LE (number of grid slots: (hi - lo)/step + 1, 1..=2^20)
 meta_len:    u32 LE
 meta_bytes:  [u8; meta_len]      (Section 4.1)
+[If body_flags & BODY_FLAG_SNAPSHOT_DIFF != 0:]
+  diff_len:   u32 LE
+  diff_bytes: [u8; diff_len]     (per-frame diff bid/ask counts, Section 4.1)
 dict_len:    u32 LE
-dict_pco:    [u8; dict_len]      (Pcodec standalone u32 vocabulary, Section 4.2)
+dict_bytes:  [u8; dict_len]      (compact u32 vocabulary, Section 4.2)
 freq_len:    u32 LE
-freq_pco:    [u8; freq_len]      (Pcodec standalone u16 rANS tables, Section 4.4)
+freq_bytes:  [u8; freq_len]      (clustered rANS tables + defaults, Section 4.4)
 tail_bits:   u64 LE              (exact count of raw literal bits)
 tail_bytes:  [u8; ceil(tail_bits / 8)]  (unused high bits of last byte MUST be 0)
-price_ans_len: u32 LE            (even, >= 16)
-price_ans:     [u8; price_ans_len] (4-way interleaved 12-bit rANS stream for price codes, Section 4.5)
-cmd_ans_len:   u32 LE            (even, >= 16)
-cmd_ans:       [u8; cmd_ans_len]   (4-way interleaved 12-bit rANS stream for quantity commands, Section 4.5)
-arg_ans_len:   u32 LE            (even, >= 16)
-arg_ans:       [u8; arg_ans_len]   (4-way interleaved 12-bit rANS stream for quantity arguments, Section 4.5)
+price_ans_len: u32 LE            (0 when empty, else even >= 16)
+price_ans:     [u8; price_ans_len] (4-way interleaved 12-bit rANS stream, Section 4.5)
+cmd_ans_len:   u32 LE            (0 when empty, else even >= 16)
+cmd_ans:       [u8; cmd_ans_len]   (4-way interleaved 12-bit rANS stream, Section 4.5)
+arg_ans_len:   u32 LE            (0 when empty, else even >= 16)
+arg_ans:       [u8; arg_ans_len]   (4-way interleaved 12-bit rANS stream, Section 4.5)
 ```
 
 ### Decimal Integrity Bounds
 
-- `price_lo + price_step * (price_span - 1) < 10^17` (checked overflow).
-- Every decoded scaled integer quantity `q < 10^17`.
-- Restored IEEE-754 `f64` values are computed as
-  `(price_lo + price_step * idx) as f64 / 10^price_scale` and
+- `price_lo + price_step * (price_span - 1) < 10^18` (checked overflow).
+- Every decoded scaled integer quantity `q < 10^18` (`MAX_TICKS`).
+- For `Float64` / `BookSlice` paths, restored IEEE-754 `f64` values are computed
+  as `(price_lo + price_step * idx) as f64 / 10^price_scale` and
   `q as f64 / 10^qty_scale`. Encoders reject inputs where this does not match
   `x.to_bits()` (including `-0.0`, `NaN`, `±inf`, or negative values).
+- For `TicksBookSlice` and Arrow `Int64`/`UInt64`/`Decimal128` columns, exact
+  scaled integers are encoded and restored without floating-point conversion.
+  Arrow `Int64`/`UInt64` require scale `0`, and `Decimal128(precision, scale)`
+  requires exact scale match and values strictly below `10^precision`.
 
-### 4.1 Frame Metadata (`meta_bytes`)
+### 4.1 Frame Metadata (`meta_bytes`) and Snapshot-Diff Counts (`diff_bytes`)
 
 Encodes `F` frames (`0 <= F <= rows`, sum of `bids + asks == rows`):
 
 1. `frame_count: u32 LE`, `step: u64 LE` (dominant positive timestamp period, `>= 1`).
 2. **Primary timestamp `ts`:** 1-byte mode tag:
-   - `0`: Pcodec lane of wrapped `i64` first differences (`ts[i] - ts[i-1]`).
-   - `1`: `origin: u64 LE`, followed by Pcodec lane of tick delta `(tick[i] - tick[i-1])` where `tick = (ts - origin) / step`, plus Pcodec lane of phase `(ts - origin) % step` (each phase MUST be `< step`).
-   - `2`: centered grid PLL: `origin: u64 LE`, followed by Pcodec lane of rounded tick delta (`dtick`), plus delta-coded Pcodec lane of signed centered residuals `rem` such that `ts = origin + tick * step + rem` (`u64` range checked).
-   - `3`: step-PLL: `origin: u64 LE`, followed by Pcodec lane of step multiples `k` and Pcodec lane of signed centered residuals `err` such that `ts[i] = ts[i-1] + (k * step + err)`.
+   - `0`: lane of wrapped `i64` first differences (`ts[i] - ts[i-1]`).
+   - `1`: `origin: u64 LE`, followed by lane of tick delta `(tick[i] - tick[i-1])` where `tick = (ts - origin) / step`, plus lane of phase `(ts - origin) % step` (each phase MUST be `< step`).
+   - `2`: centered grid PLL: `origin: u64 LE`, followed by lane of rounded tick delta (`dtick`), plus delta-coded lane of signed centered residuals `rem` such that `ts = origin + tick * step + rem` (`u64` range checked).
+   - `3`: step-PLL: `origin: u64 LE`, followed by lane of step multiples `k` and lane of signed centered residuals `err` such that `ts[i] = ts[i-1] + (k * step + err)`.
 3. **Side counts & snapshot flag:** 1-byte mode tag:
    - `0`: lane of `bids | (snap << 32)`, followed by 16-bucket grouped lanes of `asks` conditioned on `min(bids, 2)`.
    - `1`: separate `snap` lane (`0` or `1`), followed by 16 causal length-prefixed buckets of `total - 1` conditioned on `count_group(prev_total)`, followed by 16-bucket grouped lanes of `bids` conditioned on `count_group(total)`.
@@ -185,25 +221,34 @@ Encodes `F` frames (`0 <= F <= rows`, sum of `bids + asks == rows`):
    - `0`: single lane (`delta=true`).
    - `1`: 16-bucket grouped by `floor(log2(bids + asks)).min(7)` (`delta=true`).
    - `2`: first differences `lag[i] - lag[i-1]` in 16 buckets conditioned on `dt_group(ts[i] - ts[i-1])` (`0` if `dt == 0`, else `(1 + floor(log2(dt))).min(15)`).
-5. **Update ID `u`:** single Pcodec lane of first differences `u[i] - u[i-1]`.
+5. **Update ID `u`:** single lane of first differences `u[i] - u[i-1]`.
 6. **Sequence `seq`:** 1-byte mode tag:
    - `0`: single lane of first differences.
    - `1`: 16-bucket grouped by `((cts[i] - cts[i-1]) * 8 / step).min(15)`.
    - `2`: same 16-bucket grouping of residuals after subtracting a rolling linear rate forecast from the past up to 33 frames.
    - `3`: residuals `dseq - (bids + asks)` in 16 buckets conditioned on `count_group(bids + asks)`.
 
-Each Pcodec lane is encoded as `len: u32 LE`, `unit: i64 LE (>= 1)`:
-- If `len == 0`, all values in the lane equal `unit` (constant lane).
-- Otherwise, `len` bytes hold a Pcodec standalone `i64` stream multiplied by `unit` on decode.
+Each metadata lane starts with a 1-byte encoding tag:
+- `0`: constant lane — zigzag LEB128 varint `val` (all entries equal `val`).
+- `1`: raw zigzag LEB128 varints (exact lane length).
+- `3`: delta zigzag LEB128 varints (first element + wrapped `i64` first differences).
+- `2`: `len: u32 LE`, `unit: i64 LE (>= 1)`, followed by `len` bytes of a Pcodec standalone `i64` stream multiplied by `unit` on decode.
 - Causal length-prefixed buckets prepend `bucket_count: u32 LE` before each bucket's lane; bucket counts MUST sum to `F`.
 
-### 4.2 Quantity Vocabulary (`dict_pco`)
+When `body_flags & BODY_FLAG_SNAPSHOT_DIFF != 0`, `diff_bytes` stores `F` pairs
+`(diff_bids, diff_asks)` as two metadata lanes (`diff_bids` and `diff_asks`),
+where each frame's snapshot side is reconstructed by applying strictly-increasing
+slot deltas to the prior frame's sorted side and truncating the merged tail to
+the original `frame.bids` / `frame.asks` length (preserving per-level quantity
+memory on truncated tail slots while clearing their `Grid` bits).
 
-A Pcodec standalone stream of `u32` entries (bounded by `min(2^20, 2 * rows / 16)`),
-each strictly in `1..2^20`, selected by descending observed frequency of absolute
-quantities and change magnitudes occurring at least 16 times, then sorted
-ascending within each equal-code-length rank bucket (`32..40, 40..48, 48..56, 56..64, 64..80, ...`)
-so delta-coded Pcodec storage shrinks without altering symbol code lengths.
+### 4.2 Quantity Vocabulary (`dict_bytes`)
+
+A compact `u32` stream (empty when `dict_len == 0`, else 1-byte tag `1` for
+LEB128 varint length + values or tag `2` for Pcodec standalone `u32` stream),
+bounded by `min(2^20, 2 * effective_rows / 16)`, with entries strictly in
+`1..2^20` selected by descending observed frequency (`>= 16` hits) and sorted
+ascending within each equal-code-length rank bucket (`32..40, 40..48, ...`).
 
 Mapping between rank `r` and value `v`:
 - If `r < symbols.len()`: `v = symbols[r]`.
@@ -253,12 +298,19 @@ Using `b = 1` for delta-argument contexts (`tag in {4, 6}`) and `b = 0` otherwis
   - `symbol = 32 + ((exp - 5) << 2) + (high << b) + low` (`32..=255`)
   - `mid = (v >> b) & ((1 << n) - 1)` written least-significant-bit first into `tail_bytes`.
 
-**Clustered frequency section (`freq_pco`):**
-Contexts are partitioned into `n_clusters` shared sparse probability tables (`<= 17,376`)
-plus zero-bit constant mappings for single-symbol contexts:
+**Clustered frequency section (`freq_bytes`):**
+Contexts are partitioned into `n_clusters` shared sparse probability tables (`<= 17,376`),
+per-family default mappings (`default_clusters: [u16; 3]` for price, command, and
+argument families so default-mapped contexts take zero exception bytes), plus
+zero-bit constant mappings for single-symbol contexts:
 - `n_clusters: u16 LE`
-- Five length-prefixed (`u32 LE`) Pcodec standalone `u16` streams (no trailing bytes):
-  1. `active_deltas`: gap-1 delta-coded active context IDs in `0..17376`.
+- `default_clusters: [u16 LE; 3]`: for each family, `u16::MAX` means no default;
+  `< n_clusters` selects default cluster ID; `n_clusters..n_clusters+256` selects
+  default constant symbol `m - n_clusters`.
+- Five compact `u16` sub-tables (each prefixed by a 1-byte tag: `0` = empty,
+  `1` = LEB128 varint length + values, `2` = `u32 LE` byte length + Pcodec
+  standalone `u16` stream; no trailing bytes):
+  1. `active_deltas`: gap-1 delta-coded exception context IDs in `0..17376`.
   2. `active_map` (same length as `active_deltas`): `m < n_clusters` selects cluster `m`; `m in n_clusters..n_clusters+256` maps to constant symbol `m - n_clusters` (consumes no symbols from the rANS stream).
   3. `cl_k` (`n_clusters` entries): active symbol count `k` (`2..=256`) per cluster.
   4. `cl_sym_deltas` (`sum(cl_k)` entries): per cluster, `k` gap-1 delta-coded strictly increasing symbol values in `0..=255`.
@@ -270,7 +322,8 @@ Non-constant symbols are split into three independent rANS streams by family
 (price codes, quantity commands, and quantity arguments), each carrying four
 interleaved state registers (`states[0..4]`) cycling `lane = i & 3` so
 renormalization and multiply latency stay off the critical path on both encode
-and decode. Constant contexts bypass the rANS stream completely.
+and decode. Constant contexts bypass the rANS stream completely; when an entire
+family has zero non-constant symbols, its lane length is `0` bytes.
 
 - Probability scale: `SCALE = 4096` (`SCALE_BITS = 12`).
 - Lower state bound / sentinel: `RANS_L = 65536` (`1 << 16`).
@@ -324,7 +377,36 @@ and decode. Constant contexts bypass the rANS stream completely.
         state = (state << 16) | word
     states[lane] = state
     ```
-  - At end-of-stream, cursor MUST be `0` and all four lanes MUST equal `RANS_L` for all three streams.
+  - At end-of-stream, cursor MUST be `0` and all four lanes MUST equal `RANS_L` for all three streams (or untouched for a `0`-byte empty lane).
+
+### 4.6 Multi-Book Core Payload (`multi_body`)
+
+Present in `LOBP` parts when `flags & PART_FLAG_MULTI_BOOK != 0` (`num_books >= 2`):
+
+```
+total_frames:    u32 LE (num_books <= total_frames <= rows)
+order_len:       u32 LE
+order_bytes:     [u8; order_len]  (frame-to-book order: tag 0 = RLE varints,
+                                   tag 1 = raw varints, tag 2 = Pcodec u32)
+For b in 0..num_books:
+  book_rows:     u32 LE (>= 1; sum across all books == rows)
+  body_flags:    u8 (0 or BODY_FLAG_SNAPSHOT_DIFF)
+  price_scale:   u8 (0..=18)
+  qty_scale:     u8 (0..=18)
+  price_lo:      u64 LE
+  price_step:    u64 LE (>= 1)
+  price_span:    u32 LE (1..=2^20)
+  meta_len:      u32 LE
+  meta_bytes:    [u8; meta_len]  (Section 4.1; frame count == occurrences of b in order_bytes)
+  [If body_flags & BODY_FLAG_SNAPSHOT_DIFF != 0:]
+    diff_len:    u32 LE
+    diff_bytes:  [u8; diff_len]
+dict_len:        u32 LE
+dict_bytes:      [u8; dict_len]  (one shared vocabulary across all books)
+model_bytes:     freq_bytes + tail_bits/tail_bytes + price_ans + cmd_ans + arg_ans
+                 (one shared clustered rANS model encoding books 0..num_books sequentially,
+                  resetting L2 predictor state between books)
+```
 
 ---
 

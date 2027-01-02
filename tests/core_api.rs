@@ -3,9 +3,10 @@
 use lobz::{
     Error, Result,
     core::{
-        BookBbo, BookEvent, BookSlice, CORE_MAGIC, CORE_VERSION, EncodeMode, Frame, Scratch,
-        decode_book, decode_events, decode_events_with, decode_events_with_bbo, decode_meta,
-        encode_book, encode_book_with_mode,
+        BookBbo, BookEvent, BookSlice, CORE_MAGIC, CORE_VERSION, EncodeMode, Frame, MAX_SCALE,
+        MAX_TICKS, Scratch, TicksBookSlice, decode_book, decode_events, decode_events_with,
+        decode_events_with_bbo, decode_meta, decode_ticks, encode_book, encode_book_with_mode,
+        encode_ticks, encode_ticks_with_mode,
     },
 };
 use proptest::prelude::*;
@@ -363,7 +364,8 @@ fn decode_meta_validates_bounds_and_skips_rans_payload() -> Result<()> {
     ));
 
     // Truncate after the meta section and recompute valid CRC -> must fail envelope check.
-    let meta_len_pos = 12 + 2 + 8 + 8 + 4;
+    let body_flags = encoded[12];
+    let meta_len_pos = 12 + 3 + 8 + 8 + 4;
     let meta_len =
         u32::from_le_bytes(encoded[meta_len_pos..meta_len_pos + 4].try_into().unwrap()) as usize;
     let after_meta = meta_len_pos + 4 + meta_len;
@@ -377,9 +379,16 @@ fn decode_meta_validates_bounds_and_skips_rans_payload() -> Result<()> {
 
     // Corrupt a byte inside the frequency-table payload (preserving framing + recomputed CRC):
     // full `decode_book` must reject it, while `decode_meta` still succeeds (proving it skips rANS).
+    let after_diff = if body_flags & 1 != 0 {
+        let diff_len =
+            u32::from_le_bytes(encoded[after_meta..after_meta + 4].try_into().unwrap()) as usize;
+        after_meta + 4 + diff_len
+    } else {
+        after_meta
+    };
     let vocab_len =
-        u32::from_le_bytes(encoded[after_meta..after_meta + 4].try_into().unwrap()) as usize;
-    let freq_len_pos = after_meta + 4 + vocab_len;
+        u32::from_le_bytes(encoded[after_diff..after_diff + 4].try_into().unwrap()) as usize;
+    let freq_len_pos = after_diff + 4 + vocab_len;
     let freq_len =
         u32::from_le_bytes(encoded[freq_len_pos..freq_len_pos + 4].try_into().unwrap()) as usize;
     assert!(freq_len > 2);
@@ -602,8 +611,275 @@ proptest! {
     #[test]
     fn prop_arbitrary_bytes_never_panic_core_decoder(data in prop::collection::vec(any::<u8>(), 0..512)) {
         let _ = decode_book(&data, 4096);
+        let _ = decode_ticks(&data, 4096);
         let _ = decode_events(&data, 4096, |_| Ok(()));
         let _ = decode_events_with_bbo(&data, 4096, &mut Scratch::default(), |_, _| Ok(()));
         let _ = decode_meta(&data, 4096);
     }
+}
+
+#[test]
+fn snapshot_diff_auto_activates_roundtrips_and_rejects_corruption() -> Result<()> {
+    // 60 frames of Top-20 periodic snapshots where 90%+ of levels are unchanged,
+    // including tail truncation bounce-back and an empty-side transition.
+    let mut ts = Vec::new();
+    let mut is_bid = Vec::new();
+    let mut price = Vec::new();
+    let mut qty = Vec::new();
+    let mut snap = Vec::new();
+
+    for f in 0..60usize {
+        let t = 1_700_000_000_000 + f as i64 * 100;
+        let shift = (f / 15) as i32;
+        // Frame 30 briefly empties the bid side, then restores it on frame 31.
+        let n_bids: usize = if f == 30 {
+            0
+        } else if f % 7 == 0 {
+            18
+        } else {
+            20
+        };
+        for level in 0..n_bids {
+            ts.push(t);
+            is_bid.push(true);
+            snap.push(true);
+            let p = 50_000.0 + f64::from(shift) * 0.5 - (level as f64) * 0.5;
+            price.push(p);
+            let q = if level == 0 && f % 3 == 0 {
+                1.5 + (f % 5) as f64 * 0.25
+            } else {
+                2.0 + (level % 4) as f64 * 0.5
+            };
+            qty.push(q);
+        }
+        let n_asks: usize = if f == 35 { 0 } else { 20 };
+        for level in 0..n_asks {
+            ts.push(t);
+            is_bid.push(false);
+            snap.push(true);
+            let p = 50_000.5 + f64::from(shift) * 0.5 + (level as f64) * 0.5;
+            price.push(p);
+            let q = if level == 1 && f % 4 == 0 {
+                3.25 + (f % 3) as f64 * 0.5
+            } else {
+                4.0 + (level % 3) as f64 * 0.25
+            };
+            qty.push(q);
+        }
+    }
+
+    let slice = BookSlice {
+        ts: &ts,
+        cts: None,
+        u: None,
+        seq: None,
+        is_snapshot: Some(&snap),
+        is_bid: &is_bid,
+        price: &price,
+        qty: &qty,
+    };
+
+    let mut scratch = Scratch::default();
+    for mode in [EncodeMode::Optimal, EncodeMode::Fast] {
+        let encoded = encode_book_with_mode(&slice, mode, &mut scratch)?;
+        // Verify Snapshot-Diff flag bit 0 is set in body_flags (byte 12).
+        assert_eq!(
+            encoded[12] & 1,
+            1,
+            "expected snapshot-diff mode to activate"
+        );
+
+        let decoded = decode_book(&encoded, ts.len())?;
+        assert_eq!(decoded.ts, ts);
+        assert_eq!(decoded.is_bid, is_bid);
+        assert_eq!(decoded.is_snapshot, snap);
+        assert_f64_bits_eq(&decoded.price, &price);
+        assert_f64_bits_eq(&decoded.qty, &qty);
+
+        // decode_meta returns exact original frame bid/ask counts without touching rANS.
+        let meta = decode_meta(&encoded, ts.len())?;
+        assert_eq!(meta.rows, ts.len());
+        assert_eq!(meta.frames.len(), 60);
+        assert_eq!(meta.frames[30].bids, 0);
+        assert_eq!(meta.frames[35].asks, 0);
+
+        // decode_events_with_bbo matches exact top-of-book on every emitted row.
+        let mut emitted = 0usize;
+        let mut ev_prices = Vec::with_capacity(ts.len());
+        let mut ev_qtys = Vec::with_capacity(ts.len());
+        let mut bbos = Vec::with_capacity(ts.len());
+        decode_events_with_bbo(&encoded, ts.len(), &mut scratch, |ev, bbo| {
+            assert_eq!(ev.ts, ts[emitted]);
+            assert_eq!(ev.is_bid, is_bid[emitted]);
+            ev_prices.push(ev.price_f64());
+            ev_qtys.push(ev.qty_f64());
+            bbos.push((ev.p_scale, bbo));
+            emitted += 1;
+            Ok(())
+        })?;
+        assert_eq!(emitted, ts.len());
+        assert_f64_bits_eq(&ev_prices, &price);
+        assert_f64_bits_eq(&ev_qtys, &qty);
+        // Check end-of-frame BBO matches actual frame top of book on every frame.
+        let mut offset = 0usize;
+        for frame in &meta.frames {
+            let b = frame.bids as usize;
+            let a = frame.asks as usize;
+            let end = offset + b + a;
+            let (p_scale, bbo) = bbos[end - 1];
+            let exp_bid = if b > 0 { Some(price[offset]) } else { None };
+            let exp_ask = if a > 0 { Some(price[offset + b]) } else { None };
+            assert_eq!(bbo.best_bid_f64(p_scale), exp_bid);
+            assert_eq!(bbo.best_ask_f64(p_scale), exp_ask);
+            offset = end;
+        }
+    }
+
+    // Mutate reserved bit in body_flags (byte 12 |= 2) + recompute CRC -> must fail closed.
+    let encoded = encode_book(&slice)?;
+    let mut bad_flag = encoded[..encoded.len() - 4].to_vec();
+    bad_flag[12] |= 2;
+    let crc = crc32fast::hash(&bad_flag);
+    bad_flag.extend_from_slice(&crc.to_le_bytes());
+    assert!(matches!(
+        decode_book(&bad_flag, ts.len()),
+        Err(Error::CorruptData(_))
+    ));
+    assert!(matches!(
+        decode_meta(&bad_flag, ts.len()),
+        Err(Error::CorruptData(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn short_blocks_and_empty_rans_lanes_roundtrip() -> Result<()> {
+    // 1-row block and constant-value 4-row block exercise empty/const rANS lanes and default clusters.
+    let one = BookSlice {
+        ts: &[1_700_000_000_000],
+        cts: None,
+        u: None,
+        seq: None,
+        is_snapshot: None,
+        is_bid: &[true],
+        price: &[42.25],
+        qty: &[10.0],
+    };
+    let enc_one = encode_book(&one)?;
+    let dec_one = decode_book(&enc_one, 16)?;
+    assert_eq!(dec_one.price, vec![42.25]);
+    assert_eq!(dec_one.qty, vec![10.0]);
+
+    let repeat = BookSlice {
+        ts: &[10, 20, 30, 40],
+        cts: None,
+        u: None,
+        seq: None,
+        is_snapshot: None,
+        is_bid: &[true, true, true, true],
+        price: &[100.0; 4],
+        qty: &[5.0; 4],
+    };
+    let enc_rep = encode_book(&repeat)?;
+    let dec_rep = decode_book(&enc_rep, 16)?;
+    assert_eq!(dec_rep.ts, vec![10, 20, 30, 40]);
+    assert_eq!(dec_rep.price, vec![100.0; 4]);
+    assert_eq!(dec_rep.qty, vec![5.0; 4]);
+    Ok(())
+}
+
+#[test]
+fn high_precision_scales_and_exact_ticks_api_roundtrip() -> Result<()> {
+    // 1. Meme-coin f64 prices with 12 and 18 decimal places.
+    let ts = [100i64, 100, 200, 200];
+    let is_bid = [true, false, true, false];
+    let meme_price = [
+        0.000_000_009_123,
+        0.000_000_009_124,
+        0.000_000_009_122,
+        0.000_000_009_125,
+    ];
+    let meme_qty = [1_250_000.0, 2_500_000.0, 0.0, 500_000.0];
+    let meme_enc = encode_book(&BookSlice {
+        ts: &ts,
+        cts: None,
+        u: None,
+        seq: None,
+        is_snapshot: None,
+        is_bid: &is_bid,
+        price: &meme_price,
+        qty: &meme_qty,
+    })?;
+    let meme_dec = decode_book(&meme_enc, 16)?;
+    assert_f64_bits_eq(&meme_dec.price, &meme_price);
+    assert_f64_bits_eq(&meme_dec.qty, &meme_qty);
+    let meme_meta = decode_meta(&meme_enc, 16)?;
+    assert_eq!(meme_meta.p_scale, 12);
+
+    // 2. Exact integer TicksBookSlice with scale = 18 and values exceeding 2^53 (impossible in f64).
+    let big_prices = [
+        900_000_000_000_000_001u64,
+        900_000_000_000_000_003,
+        900_000_000_000_000_002,
+        900_000_000_000_000_007,
+    ];
+    let big_qtys = [
+        999_999_999_999_999_991u64,
+        500_000_000_000_000_003,
+        0,
+        999_999_999_999_999_999,
+    ];
+    let ticks_slice = TicksBookSlice {
+        ts: &ts,
+        cts: None,
+        u: None,
+        seq: None,
+        is_snapshot: None,
+        is_bid: &is_bid,
+        p_scale: MAX_SCALE,
+        q_scale: MAX_SCALE,
+        price_ticks: &big_prices,
+        qty_lots: &big_qtys,
+    };
+    let mut scratch = Scratch::default();
+    for mode in [EncodeMode::Optimal, EncodeMode::Fast] {
+        let enc = encode_ticks_with_mode(&ticks_slice, mode, &mut scratch)?;
+        let dec = decode_ticks(&enc, 16)?;
+        assert_eq!(dec.p_scale, 18);
+        assert_eq!(dec.q_scale, 18);
+        assert_eq!(dec.price_ticks, big_prices);
+        assert_eq!(dec.qty_lots, big_qtys);
+        assert_eq!(dec.ts, ts);
+        assert_eq!(dec.is_bid, is_bid);
+    }
+
+    // 3. Invalid scales (> 18) and values (>= MAX_TICKS = 10^18) fail cleanly.
+    let bad_scale = TicksBookSlice {
+        p_scale: MAX_SCALE + 1,
+        ..ticks_slice
+    };
+    assert!(matches!(
+        encode_ticks(&bad_scale),
+        Err(Error::InvalidInput(_))
+    ));
+    let bad_qty = TicksBookSlice {
+        qty_lots: &[MAX_TICKS, 1, 2, 3],
+        ..ticks_slice
+    };
+    assert!(matches!(
+        encode_ticks(&bad_qty),
+        Err(Error::InvalidInput(_))
+    ));
+
+    // Mutate wire p_scale to 19 + recompute CRC -> must fail closed.
+    let enc = encode_ticks(&ticks_slice)?;
+    let mut bad_wire = enc[..enc.len() - 4].to_vec();
+    bad_wire[13] = 19;
+    let crc = crc32fast::hash(&bad_wire);
+    bad_wire.extend_from_slice(&crc.to_le_bytes());
+    assert!(matches!(
+        decode_ticks(&bad_wire, 16),
+        Err(Error::CorruptData(_))
+    ));
+    Ok(())
 }

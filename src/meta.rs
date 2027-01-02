@@ -2,7 +2,7 @@
 //! counts, update IDs, and sequence counters) built on Pcodec.
 
 use crate::{
-    codec::{Frame, gcd, read_pco, take},
+    codec::{Frame, gcd, read_pco, read_varint, take, unzig_i64, write_varint, zig_i64},
     error::{Error, Result},
 };
 use pco::{
@@ -22,8 +22,8 @@ fn write_lane_level(
         return Ok(());
     };
     if values.iter().all(|&x| x == first) {
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&first.to_le_bytes());
+        out.push(0);
+        write_varint(out, zig_i64(first));
         return Ok(());
     }
     let mut unit = 1i64;
@@ -44,6 +44,33 @@ fn write_lane_level(
             }
         }
     }
+    let varint_buf = if values.len() <= 256 {
+        let mut raw = Vec::with_capacity(values.len() * 2 + 8);
+        write_varint(&mut raw, unit as u64);
+        if delta {
+            let mut prev = 0i64;
+            for &x in values.iter() {
+                write_varint(&mut raw, zig_i64(x.wrapping_sub(prev)));
+                prev = x;
+            }
+        } else {
+            for &x in values.iter() {
+                write_varint(&mut raw, zig_i64(x));
+            }
+        }
+        Some(raw)
+    } else {
+        None
+    };
+
+    if values.len() <= 16
+        && let Some(raw) = varint_buf
+    {
+        out.push(if delta { 3 } else { 1 });
+        out.extend_from_slice(&raw);
+        return Ok(());
+    }
+
     let mut cfg = ChunkConfig::default()
         .with_delta_spec(if delta {
             DeltaSpec::Auto
@@ -59,8 +86,16 @@ fn write_lane_level(
         cfg = cfg.with_compression_level(lvl);
     }
     let bytes = simple_compress(values, &cfg)?;
+    if let Some(raw) = varint_buf
+        && raw.len() <= 12 + bytes.len()
+    {
+        out.push(if delta { 3 } else { 1 });
+        out.extend_from_slice(&raw);
+        return Ok(());
+    }
     let len = u32::try_from(bytes.len())
         .map_err(|_| Error::LimitExceeded("metadata lane exceeds u32 length"))?;
+    out.push(2);
     out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(&unit.to_le_bytes());
     out.extend_from_slice(&bytes);
@@ -79,29 +114,62 @@ fn read_lane(src: &mut &[u8], values: &mut [i64]) -> Result<()> {
     if values.is_empty() {
         return Ok(());
     }
-    let length = count(src)?;
-    let unit = i64::from_le_bytes(take(src)?);
-    if length == 0 {
-        values.fill(unit);
-        return Ok(());
-    }
-    if unit < 1 {
-        return Err(Error::corrupt("invalid metadata time unit"));
-    }
-    let (blob, rest) = src
-        .split_at_checked(length)
-        .ok_or_else(|| Error::corrupt("truncated metadata column"))?;
-    *src = rest;
-    let (file, body) = FileDecompressor::new(blob)?;
-    read_pco(&file, body, values)?;
-    if unit > 1 {
-        for x in values {
-            *x = x
-                .checked_mul(unit)
-                .ok_or_else(|| Error::corrupt("metadata scale overflow"))?;
+    let mode = take::<1>(src)?[0];
+    match mode {
+        0 => {
+            let val = unzig_i64(read_varint(src)?);
+            values.fill(val);
+            Ok(())
         }
+        1 | 3 => {
+            let unit_u = read_varint(src)?;
+            let unit = i64::try_from(unit_u)
+                .ok()
+                .filter(|&u| u >= 1)
+                .ok_or_else(|| Error::corrupt("invalid metadata time unit"))?;
+            if mode == 3 {
+                let mut prev = 0i64;
+                for x in values.iter_mut() {
+                    prev = prev.wrapping_add(unzig_i64(read_varint(src)?));
+                    *x = prev;
+                }
+            } else {
+                for x in values.iter_mut() {
+                    *x = unzig_i64(read_varint(src)?);
+                }
+            }
+            if unit > 1 {
+                for x in values {
+                    *x = x
+                        .checked_mul(unit)
+                        .ok_or_else(|| Error::corrupt("metadata scale overflow"))?;
+                }
+            }
+            Ok(())
+        }
+        2 => {
+            let length = count(src)?;
+            let unit = i64::from_le_bytes(take(src)?);
+            if unit < 1 {
+                return Err(Error::corrupt("invalid metadata time unit"));
+            }
+            let (blob, rest) = src
+                .split_at_checked(length)
+                .ok_or_else(|| Error::corrupt("truncated metadata column"))?;
+            *src = rest;
+            let (file, body) = FileDecompressor::new(blob)?;
+            read_pco(&file, body, values)?;
+            if unit > 1 {
+                for x in values {
+                    *x = x
+                        .checked_mul(unit)
+                        .ok_or_else(|| Error::corrupt("metadata scale overflow"))?;
+                }
+            }
+            Ok(())
+        }
+        _ => Err(Error::corrupt("invalid metadata lane encoding tag")),
     }
-    Ok(())
 }
 
 fn interval(rows: &[Frame]) -> u64 {
@@ -876,6 +944,47 @@ pub(crate) fn unpack(mut data: &[u8], max_rows: usize) -> Result<Vec<Frame>> {
         return Err(Error::corrupt("trailing metadata bytes"));
     }
     Ok(rows)
+}
+
+/// Encodes per-frame `(delta_bids, delta_asks)` counts for a Snapshot-Diff block.
+pub(crate) fn pack_diff_counts(diff_frames: &[Frame]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut db: Vec<i64> = diff_frames.iter().map(|f| i64::from(f.bids)).collect();
+    let mut da: Vec<i64> = diff_frames.iter().map(|f| i64::from(f.asks)).collect();
+    write_lane(&mut out, &mut db, false, false)?;
+    write_lane(&mut out, &mut da, false, false)?;
+    Ok(out)
+}
+
+/// Decodes and validates per-frame `(delta_bids, delta_asks)` counts for a
+/// Snapshot-Diff block, returning `(diff_counts, total_diff_rows)`.
+pub(crate) fn unpack_diff_counts(
+    mut data: &[u8],
+    frame_count: usize,
+    max_diff_rows: usize,
+) -> Result<(Vec<(u32, u32)>, usize)> {
+    let mut db = vec![0i64; frame_count];
+    let mut da = vec![0i64; frame_count];
+    read_lane(&mut data, &mut db)?;
+    read_lane(&mut data, &mut da)?;
+    if !data.is_empty() {
+        return Err(Error::corrupt("trailing snapshot diff count bytes"));
+    }
+    let mut total = 0usize;
+    let mut out = Vec::with_capacity(frame_count);
+    for (b, a) in db.into_iter().zip(da) {
+        let bu =
+            u32::try_from(b).map_err(|_| Error::corrupt("negative snapshot diff bid count"))?;
+        let au =
+            u32::try_from(a).map_err(|_| Error::corrupt("negative snapshot diff ask count"))?;
+        total = total
+            .checked_add(bu as usize)
+            .and_then(|t| t.checked_add(au as usize))
+            .filter(|&t| t <= max_diff_rows)
+            .ok_or_else(|| Error::corrupt("snapshot diff row count exceeds block budget"))?;
+        out.push((bu, au));
+    }
+    Ok((out, total))
 }
 
 #[cfg(test)]

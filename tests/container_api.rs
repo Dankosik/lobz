@@ -4,8 +4,8 @@
 #![cfg(feature = "arrow")]
 
 use arrow_array::{
-    BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
-    TimestampMillisecondArray,
+    BooleanArray, Decimal128Array, Float64Array, Int64Array, RecordBatch, StringArray,
+    TimestampMicrosecondArray, TimestampMillisecondArray, UInt64Array,
 };
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use lobz::{EncodeMode, Error, Format, Options, PartFrames, Result, core::BookEvent};
@@ -832,5 +832,494 @@ proptest! {
         let _ = opts.decode_events_range(Cursor::new(&data), Some(0), Some(1000), |_| Ok(()));
         let _ = opts.decode_meta(Cursor::new(&data), |_| Ok(()));
         let _ = opts.decode_meta_range(Cursor::new(&data), Some(0), Some(1000), |_| Ok(()));
+        let _ = opts.decode_filtered(Cursor::new(&data), Some(0), Some(1000), Some("BTC"), |_| Ok(()));
+        let _ = opts.decode_events_filtered(Cursor::new(&data), Some(0), Some(1000), Some("BTC"), |_| Ok(()));
+        let _ = opts.decode_meta_filtered(Cursor::new(&data), Some(0), Some(1000), Some("BTC"), |_| Ok(()));
     }
+}
+
+#[test]
+fn arrow_int64_uint64_and_decimal128_roundtrip_and_reject_invalid() -> Result<()> {
+    let opts = Options {
+        workers: 2,
+        rows: 100,
+        max_bytes: 16 << 20,
+    };
+
+    // 1. Decimal128(20, 8) price + Decimal128(24, 12) qty with exact values exceeding f64 precision.
+    let dec_schema = Arc::new(Schema::new(vec![
+        Field::new("ts", DataType::Int64, false),
+        Field::new("side", DataType::Utf8, false),
+        Field::new("price", DataType::Decimal128(20, 8), false),
+        Field::new("qty", DataType::Decimal128(24, 12), false),
+    ]));
+    let dec_batch = RecordBatch::try_new(
+        dec_schema,
+        vec![
+            Arc::new(Int64Array::from(vec![1000, 1000, 2000, 2000])),
+            Arc::new(StringArray::from(vec!["bid", "ask", "bid", "ask"])),
+            Arc::new(
+                Decimal128Array::from(vec![
+                    9_000_000_000_001i128,
+                    9_000_000_000_005,
+                    9_000_000_000_002,
+                    9_000_000_000_009,
+                ])
+                .with_precision_and_scale(20, 8)?,
+            ),
+            Arc::new(
+                Decimal128Array::from(vec![
+                    900_000_000_000_000_007i128,
+                    123_456_789_012_345,
+                    0,
+                    999_999_999_999_999_999,
+                ])
+                .with_precision_and_scale(24, 12)?,
+            ),
+        ],
+    )?;
+
+    for fmt in [Format::Single, Format::Blocked] {
+        let mut buf = Vec::new();
+        opts.encode([Ok(dec_batch.clone())], &mut buf, fmt)?;
+        opts.verify(Cursor::new(&buf))?;
+        let mut out = Vec::new();
+        opts.decode(Cursor::new(&buf), |b| {
+            out.push(b);
+            Ok(())
+        })?;
+        assert_eq!(concat_all(&out), dec_batch);
+
+        let mut events = Vec::new();
+        opts.decode_events(Cursor::new(&buf), |ev| {
+            events.push(ev);
+            Ok(())
+        })?;
+        assert_eq!(events.len(), 4);
+        assert_eq!((events[0].p_scale, events[0].q_scale), (8, 12));
+        assert_eq!(events[0].price_ticks, 9_000_000_000_001);
+        assert_eq!(events[3].qty_lots, 999_999_999_999_999_999);
+    }
+
+    // 1b. Decimal128 with precision < 18 exercises DecimalCheckSink in verify_part.
+    let small_dec_schema = Arc::new(Schema::new(vec![
+        Field::new("ts", DataType::Int64, false),
+        Field::new("symbol", DataType::Utf8, false),
+        Field::new("side", DataType::Utf8, false),
+        Field::new("price", DataType::Decimal128(10, 4), false),
+        Field::new("qty", DataType::Decimal128(8, 3), false),
+    ]));
+    let small_dec_batch = RecordBatch::try_new(
+        small_dec_schema,
+        vec![
+            Arc::new(Int64Array::from(vec![100, 100, 200, 200])),
+            Arc::new(StringArray::from(vec!["AAA", "AAA", "BBB", "BBB"])),
+            Arc::new(StringArray::from(vec!["bid", "ask", "bid", "ask"])),
+            Arc::new(
+                Decimal128Array::from(vec![123_4500i128, 123_5000, 99_1000, 99_2000])
+                    .with_precision_and_scale(10, 4)?,
+            ),
+            Arc::new(
+                Decimal128Array::from(vec![1_000i128, 2_500, 0, 99_999_999])
+                    .with_precision_and_scale(8, 3)?,
+            ),
+        ],
+    )?;
+    for fmt in [Format::Single, Format::Blocked] {
+        let mut buf = Vec::new();
+        opts.encode([Ok(small_dec_batch.clone())], &mut buf, fmt)?;
+        let info = opts.inspect(Cursor::new(&buf))?;
+        assert_eq!(opts.verify(Cursor::new(&buf))?, info);
+    }
+
+    // 2. Mixed Int64 price + UInt64 qty.
+    let int_schema = Arc::new(Schema::new(vec![
+        Field::new("ts", DataType::Int64, false),
+        Field::new("side_is_bid", DataType::Boolean, false),
+        Field::new("price", DataType::Int64, false),
+        Field::new("qty", DataType::UInt64, false),
+    ]));
+    let int_batch = RecordBatch::try_new(
+        int_schema,
+        vec![
+            Arc::new(Int64Array::from(vec![10, 10, 20, 20])),
+            Arc::new(BooleanArray::from(vec![true, false, true, false])),
+            Arc::new(Int64Array::from(vec![500_000, 500_010, 499_995, 500_020])),
+            Arc::new(UInt64Array::from(vec![
+                100u64,
+                250,
+                0,
+                999_999_999_999_999_999,
+            ])),
+        ],
+    )?;
+    let mut buf = Vec::new();
+    opts.encode([Ok(int_batch.clone())], &mut buf, Format::Blocked)?;
+    let mut out = Vec::new();
+    opts.decode(Cursor::new(&buf), |b| {
+        out.push(b);
+        Ok(())
+    })?;
+    assert_eq!(concat_all(&out), int_batch);
+
+    // 3. Negative Int64, UInt64 >= 10^18, and Decimal128 scale > 18 are rejected cleanly.
+    let neg_batch = RecordBatch::try_new(
+        int_batch.schema(),
+        vec![
+            Arc::new(Int64Array::from(vec![10])),
+            Arc::new(BooleanArray::from(vec![true])),
+            Arc::new(Int64Array::from(vec![-1])),
+            Arc::new(UInt64Array::from(vec![10u64])),
+        ],
+    )?;
+    assert!(matches!(
+        opts.encode([Ok(neg_batch)], &mut Vec::new(), Format::Single),
+        Err(Error::InvalidInput(_))
+    ));
+
+    let overflow_batch = RecordBatch::try_new(
+        int_batch.schema(),
+        vec![
+            Arc::new(Int64Array::from(vec![10])),
+            Arc::new(BooleanArray::from(vec![true])),
+            Arc::new(Int64Array::from(vec![100])),
+            Arc::new(UInt64Array::from(vec![1_000_000_000_000_000_000u64])),
+        ],
+    )?;
+    assert!(matches!(
+        opts.encode([Ok(overflow_batch)], &mut Vec::new(), Format::Single),
+        Err(Error::InvalidInput(_))
+    ));
+
+    let bad_dec_schema = Arc::new(Schema::new(vec![
+        Field::new("ts", DataType::Int64, false),
+        Field::new("side_is_bid", DataType::Boolean, false),
+        Field::new("price", DataType::Decimal128(30, 19), false),
+        Field::new("qty", DataType::Float64, false),
+    ]));
+    let bad_dec_batch = RecordBatch::try_new(
+        bad_dec_schema,
+        vec![
+            Arc::new(Int64Array::from(vec![10])),
+            Arc::new(BooleanArray::from(vec![true])),
+            Arc::new(Decimal128Array::from(vec![100i128]).with_precision_and_scale(30, 19)?),
+            Arc::new(Float64Array::from(vec![1.0])),
+        ],
+    )?;
+    assert!(matches!(
+        opts.encode([Ok(bad_dec_batch)], &mut Vec::new(), Format::Single),
+        Err(Error::UnsupportedSchema(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn multi_symbol_interleaved_mixed_modes_and_o1_seek_skip() -> Result<()> {
+    // Mix 3 books in ONE interleaved table:
+    // - (binance, BTC-USDT): periodic top-10 snapshots (triggers Snapshot-Diff!)
+    // - (okx, ETH-USDT): delta updates with qty == 0 (Delta mode!)
+    // - (kraken, PEPE-USDT): 12-decimal meme-coin prices (completely different p_scale & price_lo!)
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ts", DataType::Int64, false),
+        Field::new("exchange", DataType::Utf8, false),
+        Field::new("symbol", DataType::Utf8, false),
+        Field::new("is_snapshot", DataType::Boolean, false),
+        Field::new("side", DataType::Utf8, false),
+        Field::new("price", DataType::Float64, false),
+        Field::new("qty", DataType::Float64, false),
+    ]));
+
+    let mut ts = Vec::new();
+    let mut exch = Vec::new();
+    let mut sym = Vec::new();
+    let mut snap = Vec::new();
+    let mut side = Vec::new();
+    let mut price = Vec::new();
+    let mut qty = Vec::new();
+
+    for f in 0..30usize {
+        let t = 10_000 + (f as i64) * 100;
+        // 1. BTC periodic top-10 snapshot (strictly sorted, qty > 0)
+        for lvl in 0..10usize {
+            ts.push(t);
+            exch.push("binance");
+            sym.push("BTC-USDT");
+            snap.push(true);
+            side.push("bid");
+            price.push(90_000.0 - (lvl as f64) * 0.5);
+            qty.push(if lvl == 0 && f % 4 == 0 {
+                2.5 + (f % 3) as f64 * 0.25
+            } else {
+                1.0 + (lvl as f64) * 0.1
+            });
+        }
+        for lvl in 0..10usize {
+            ts.push(t);
+            exch.push("binance");
+            sym.push("BTC-USDT");
+            snap.push(true);
+            side.push("ask");
+            price.push(90_000.5 + (lvl as f64) * 0.5);
+            qty.push(3.0 + (lvl as f64) * 0.2);
+        }
+        // 2. ETH delta updates (includes qty == 0 removals)
+        ts.extend_from_slice(&[t + 10, t + 10]);
+        exch.extend_from_slice(&["okx", "okx"]);
+        sym.extend_from_slice(&["ETH-USDT", "ETH-USDT"]);
+        snap.extend_from_slice(&[f == 0, f == 0]);
+        side.extend_from_slice(&["bid", "ask"]);
+        price.extend_from_slice(&[
+            3_200.0 + (f % 5) as f64 * 0.05,
+            3_200.5 + (f % 4) as f64 * 0.05,
+        ]);
+        qty.extend_from_slice(&[
+            if f % 3 == 2 {
+                0.0
+            } else {
+                12.5 + (f % 7) as f64
+            },
+            8.75,
+        ]);
+
+        // 3. PEPE 12-decimal meme-coin updates
+        ts.extend_from_slice(&[t + 20, t + 20]);
+        exch.extend_from_slice(&["kraken", "kraken"]);
+        sym.extend_from_slice(&["PEPE-USDT", "PEPE-USDT"]);
+        snap.extend_from_slice(&[f == 0, f == 0]);
+        side.extend_from_slice(&["bid", "ask"]);
+        price.extend_from_slice(&[
+            0.000_000_009_120 + (f % 4) as f64 * 0.000_000_000_001,
+            0.000_000_009_130 + (f % 3) as f64 * 0.000_000_000_001,
+        ]);
+        qty.extend_from_slice(&[5_000_000.0, 7_500_000.0]);
+    }
+
+    let full = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(ts.clone())),
+            Arc::new(StringArray::from(exch.clone())),
+            Arc::new(StringArray::from(sym.clone())),
+            Arc::new(BooleanArray::from(snap.clone())),
+            Arc::new(StringArray::from(side.clone())),
+            Arc::new(Float64Array::from(price.clone())),
+            Arc::new(Float64Array::from(qty.clone())),
+        ],
+    )?;
+
+    for (fmt, rows_per_part, workers) in [(Format::Single, 10_000, 1), (Format::Blocked, 250, 2)] {
+        let opts = Options {
+            workers,
+            rows: rows_per_part,
+            max_bytes: 16 << 20,
+        };
+        for mode in [EncodeMode::Optimal, EncodeMode::Fast] {
+            let mut archive = Vec::new();
+            opts.encode_with_mode([Ok(full.clone())], &mut archive, fmt, mode)?;
+
+            let info = opts.inspect(Cursor::new(&archive))?;
+            assert_eq!(info.symbols, vec!["BTC-USDT", "ETH-USDT", "PEPE-USDT"]);
+            assert_eq!(info.total_rows, full.num_rows() as u64);
+
+            // Full decode preserves EXACT original interleaved row order bit-for-bit!
+            let mut decoded = Vec::new();
+            opts.decode(Cursor::new(&archive), |b| {
+                decoded.push(b);
+                Ok(())
+            })?;
+            assert_eq!(concat_all(&decoded), full);
+
+            // Verify succeeds and matches O(1) inspect metadata (including symbols).
+            assert_eq!(opts.verify(Cursor::new(&archive))?, info);
+
+            // Filtered decode by symbol + time range.
+            let mut pepe_batches = Vec::new();
+            opts.decode_filtered(
+                Cursor::new(&archive),
+                Some(10_500),
+                Some(12_000),
+                Some("PEPE-USDT"),
+                |b| {
+                    pepe_batches.push(b);
+                    Ok(())
+                },
+            )?;
+            let got_pepe = concat_all(&pepe_batches);
+            let expected_idx: Vec<usize> = (0..ts.len())
+                .filter(|&i| sym[i] == "PEPE-USDT" && ts[i] >= 10_500 && ts[i] <= 12_000)
+                .collect();
+            assert_eq!(got_pepe.num_rows(), expected_idx.len());
+            let got_p = got_pepe
+                .column(5)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap();
+            for (row_i, &orig_i) in expected_idx.iter().enumerate() {
+                assert_eq!(got_p.value(row_i).to_bits(), price[orig_i].to_bits());
+            }
+
+            // Unfiltered decode_events matches exact interleaved order!
+            let mut all_events = Vec::new();
+            opts.decode_events(Cursor::new(&archive), |ev| {
+                all_events.push(ev);
+                Ok(())
+            })?;
+            assert_eq!(all_events.len(), full.num_rows());
+            for (i, ev) in all_events.iter().enumerate() {
+                assert_eq!(ev.ts, ts[i]);
+                assert_eq!(ev.price_f64().to_bits(), price[i].to_bits());
+                assert_eq!(ev.qty_f64().to_bits(), qty[i].to_bits());
+            }
+
+            // Symbol-filtered decode_events streams exact ETH-USDT events.
+            let mut eth_events = Vec::new();
+            opts.decode_events_filtered(
+                Cursor::new(&archive),
+                None,
+                None,
+                Some("ETH-USDT"),
+                |ev| {
+                    eth_events.push(ev);
+                    Ok(())
+                },
+            )?;
+            let exp_eth: Vec<usize> = (0..ts.len()).filter(|&i| sym[i] == "ETH-USDT").collect();
+            assert_eq!(eth_events.len(), exp_eth.len());
+            for (ev, &orig_i) in eth_events.iter().zip(&exp_eth) {
+                assert_eq!(ev.ts, ts[orig_i]);
+                assert_eq!(ev.price_f64().to_bits(), price[orig_i].to_bits());
+                assert_eq!(ev.qty_f64().to_bits(), qty[orig_i].to_bits());
+            }
+
+            // Symbol-filtered decode_meta counts exact BTC-USDT rows and frames
+            // (a mid-frame part boundary at rows=250 splits one BTC frame across parts).
+            let mut btc_frames = 0usize;
+            let mut btc_meta_rows = 0usize;
+            opts.decode_meta_filtered(Cursor::new(&archive), None, None, Some("BTC-USDT"), |pf| {
+                btc_frames += pf.frames.len();
+                btc_meta_rows += pf
+                    .frames
+                    .iter()
+                    .map(|f| f.bids as usize + f.asks as usize)
+                    .sum::<usize>();
+                Ok(())
+            })?;
+            assert_eq!(btc_meta_rows, 30 * 20);
+            if fmt == Format::Single {
+                assert_eq!(btc_frames, 30);
+            } else {
+                assert!(btc_frames >= 30);
+            }
+
+            // Missing symbol returns 0 rows cleanly.
+            let mut missing_rows = 0usize;
+            opts.decode_filtered(Cursor::new(&archive), None, None, Some("DOGE-USDT"), |b| {
+                missing_rows += b.num_rows();
+                Ok(())
+            })?;
+            assert_eq!(missing_rows, 0);
+        }
+    }
+
+    // Prove O(1) symbol part skipping via LOBX index:
+    // Build a 3-part LOBZ where Part 0 = BTC, Part 1 = ETH, Part 2 = SOL,
+    // corrupt Part 1's payload bytes, and verify BTC, SOL, and UNKNOWN skip Part 1!
+    let make_sym_part = |symbol_name: &str, base_ts: i64| -> RecordBatch {
+        let s = Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Int64, false),
+            Field::new("symbol", DataType::Utf8, false),
+            Field::new("side", DataType::Utf8, false),
+            Field::new("price", DataType::Float64, false),
+            Field::new("qty", DataType::Float64, false),
+        ]));
+        RecordBatch::try_new(
+            s,
+            vec![
+                Arc::new(Int64Array::from(vec![
+                    base_ts,
+                    base_ts,
+                    base_ts + 10,
+                    base_ts + 10,
+                ])),
+                Arc::new(StringArray::from(vec![symbol_name; 4])),
+                Arc::new(StringArray::from(vec!["bid", "ask", "bid", "ask"])),
+                Arc::new(Float64Array::from(vec![100.0, 100.5, 100.25, 100.75])),
+                Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0, 4.0])),
+            ],
+        )
+        .unwrap()
+    };
+    let part_opts = Options {
+        workers: 1,
+        rows: 4,
+        max_bytes: 1 << 20,
+    };
+    let mut three_parts = Vec::new();
+    let written = part_opts.encode(
+        [
+            Ok(make_sym_part("BTC", 100)),
+            Ok(make_sym_part("ETH", 200)),
+            Ok(make_sym_part("SOL", 300)),
+        ],
+        &mut three_parts,
+        Format::Blocked,
+    )?;
+    assert_eq!(written.len(), 3);
+    let info3 = part_opts.inspect(Cursor::new(&three_parts))?;
+    assert_eq!(info3.symbols, vec!["BTC", "ETH", "SOL"]);
+
+    // Corrupt a byte inside Part 1 ("ETH") payload.
+    let mut corrupt_mid = three_parts.clone();
+    let mid_off = written[1].offset as usize + written[1].len as usize / 2;
+    corrupt_mid[mid_off] ^= 0xFF;
+
+    // Querying BTC, SOL, or UNKNOWN never touches Part 1 -> succeeds!
+    let mut btc_count = 0usize;
+    part_opts.decode_filtered(Cursor::new(&corrupt_mid), None, None, Some("BTC"), |b| {
+        btc_count += b.num_rows();
+        Ok(())
+    })?;
+    assert_eq!(btc_count, 4);
+
+    let mut sol_count = 0usize;
+    part_opts.decode_filtered(Cursor::new(&corrupt_mid), None, None, Some("SOL"), |b| {
+        sol_count += b.num_rows();
+        Ok(())
+    })?;
+    assert_eq!(sol_count, 4);
+
+    let mut unk_count = 0usize;
+    part_opts.decode_filtered(Cursor::new(&corrupt_mid), None, None, Some("XRP"), |b| {
+        unk_count += b.num_rows();
+        Ok(())
+    })?;
+    assert_eq!(unk_count, 0);
+
+    // Querying ETH or running verify hits Part 1 -> fails closed with CorruptData!
+    assert!(matches!(
+        part_opts.decode_filtered(Cursor::new(&corrupt_mid), None, None, Some("ETH"), |_| Ok(
+            ()
+        )),
+        Err(Error::CorruptData(_))
+    ));
+    assert!(matches!(
+        part_opts.verify(Cursor::new(&corrupt_mid)),
+        Err(Error::CorruptData(_))
+    ));
+
+    // Querying `--symbol` on an archive with NO `symbol` column returns InvalidOptions.
+    let no_sym = make_bybit_batch(1000, 16);
+    let mut no_sym_buf = Vec::new();
+    part_opts.encode([Ok(no_sym)], &mut no_sym_buf, Format::Blocked)?;
+    assert!(matches!(
+        part_opts.decode_filtered(
+            Cursor::new(&no_sym_buf),
+            None,
+            None,
+            Some("BTC"),
+            |_| Ok(())
+        ),
+        Err(Error::InvalidOptions(_))
+    ));
+    Ok(())
 }

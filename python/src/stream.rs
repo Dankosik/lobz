@@ -23,6 +23,7 @@ struct StreamInit {
     options: Options,
     from_ts: Option<i64>,
     to_ts: Option<i64>,
+    symbol: Option<String>,
 }
 
 enum ReaderState {
@@ -52,6 +53,7 @@ impl LobzBatchReader {
         options: Options,
         from_ts: Option<i64>,
         to_ts: Option<i64>,
+        symbol: Option<String>,
     ) -> Self {
         Self {
             schema,
@@ -60,6 +62,7 @@ impl LobzBatchReader {
                 options,
                 from_ts,
                 to_ts,
+                symbol,
             })),
         }
     }
@@ -82,9 +85,15 @@ impl LobzBatchReader {
                     }
                     Ok(())
                 };
-                let res = if init.from_ts.is_some() || init.to_ts.is_some() {
-                    init.options
-                        .decode_range(reader, init.from_ts, init.to_ts, &mut emit)
+                let res = if init.from_ts.is_some() || init.to_ts.is_some() || init.symbol.is_some()
+                {
+                    init.options.decode_filtered(
+                        reader,
+                        init.from_ts,
+                        init.to_ts,
+                        init.symbol.as_deref(),
+                        &mut emit,
+                    )
                 } else {
                     init.options.decode(reader, &mut emit)
                 };

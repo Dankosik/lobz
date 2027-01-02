@@ -12,7 +12,7 @@
 
 use crate::{
     cluster::{cluster_histograms, finish_cluster_result},
-    codec::{table, take},
+    codec::{read_compact_u16, take, write_compact_u16},
     error::{Error, Result},
     rans::{self, DecodeArena, DecodeTable, EncodeArena, EncodeTable},
 };
@@ -60,8 +60,9 @@ const SMALL_PRICE: u64 = 64;
 const MAX_PRICE_VALUE: u64 = 1u64 << 30;
 const MAX_VALUE: u64 = 1u64 << 61;
 const DEFAULT_COST: u16 = 8 * 64;
-const MDL_C0_BITS: u32 = 10;
-const MDL_C1_BITS: u32 = 5;
+const MDL_C0_BITS: u32 = 16;
+const MDL_C1_BITS: u32 = 10;
+const MDL_MAP_BITS: u32 = 18;
 const MAX_FAMILY_CLUSTERS: usize = 256;
 
 const _: () = assert!(CONTEXTS < u16::MAX as usize);
@@ -296,7 +297,11 @@ impl EncodeBuffers {
                 self.min_arg[a] = DEFAULT_COST;
             }
         }
-        Trainer { buf: self }
+        self.price_symbols.clear();
+        Trainer {
+            buf: self,
+            plan_base: 0,
+        }
     }
 
     /// Resets any leftover dirty count state and returns a single-pass fast
@@ -322,6 +327,7 @@ impl EncodeBuffers {
 
 pub(crate) struct Trainer<'a> {
     buf: &'a mut EncodeBuffers,
+    plan_base: usize,
 }
 
 impl<'a> Trainer<'a> {
@@ -391,12 +397,13 @@ impl Stream for Trainer<'_> {
 
     #[inline]
     fn prepare_price_plan(&mut self, rows: usize) {
-        self.buf.price_symbols.resize(rows, 0);
+        self.plan_base = self.buf.price_symbols.len();
+        self.buf.price_symbols.resize(self.plan_base + rows, 0);
     }
 
     #[inline]
     fn record_price_plan(&mut self, pos: usize, plan: u32) {
-        self.buf.price_symbols[pos] = plan;
+        self.buf.price_symbols[self.plan_base + pos] = plan;
     }
 
     #[inline]
@@ -468,6 +475,10 @@ impl<const OPTIMIZE: bool> Writer<'_, OPTIMIZE> {
         models: &[EncodeTable],
         symbols: &[u32],
     ) -> Result<()> {
+        if symbols.is_empty() {
+            dst.extend_from_slice(&0u32.to_le_bytes());
+            return Ok(());
+        }
         let len_pos = dst.len();
         dst.extend_from_slice(&0u32.to_le_bytes());
         let mut ans = rans::Encoder::new(dst, symbols.len());
@@ -533,47 +544,37 @@ impl<const OPTIMIZE: bool> Writer<'_, OPTIMIZE> {
             }
         }
 
-        let mut all_mapped = Vec::new();
-        let mut all_clusters = Vec::new();
-        let mut all_consts = Vec::new();
-
         let fam1 = cluster_histograms(
             price_sparse,
             256,
             MAX_FAMILY_CLUSTERS,
             MDL_C0_BITS,
             MDL_C1_BITS,
+            MDL_MAP_BITS,
             0,
         );
-        all_mapped.extend(fam1.mapped);
-        all_clusters.extend(fam1.clusters);
-        all_consts.extend(fam1.consts);
-
+        let base2 = fam1.clusters.len();
         let fam2 = cluster_histograms(
             cmd_sparse,
             8,
             MAX_FAMILY_CLUSTERS,
             MDL_C0_BITS,
             MDL_C1_BITS,
-            all_clusters.len(),
+            MDL_MAP_BITS,
+            base2,
         );
-        all_mapped.extend(fam2.mapped);
-        all_clusters.extend(fam2.clusters);
-        all_consts.extend(fam2.consts);
-
+        let base3 = base2 + fam2.clusters.len();
         let fam3 = cluster_histograms(
             arg_sparse,
             256,
             MAX_FAMILY_CLUSTERS,
             MDL_C0_BITS,
             MDL_C1_BITS,
-            all_clusters.len(),
+            MDL_MAP_BITS,
+            base3,
         );
-        all_mapped.extend(fam3.mapped);
-        all_clusters.extend(fam3.clusters);
-        all_consts.extend(fam3.consts);
 
-        let res = finish_cluster_result(CONTEXTS, all_mapped, all_clusters, all_consts);
+        let res = finish_cluster_result([fam1, fam2, fam3]);
         let n_clusters = u16::try_from(res.cluster_counts.len())
             .map_err(|_| Error::LimitExceeded("cluster count exceeds u16"))?;
 
@@ -614,26 +615,37 @@ impl<const OPTIMIZE: bool> Writer<'_, OPTIMIZE> {
             }
         }
 
-        let mut active_deltas = Vec::<u16>::new();
-        let mut active_map = Vec::<u16>::new();
-        let mut prev_id = 0usize;
-        for (id, &val) in res.ctx_map.iter().enumerate() {
-            if val == u16::MAX {
-                self.buf.models[id] = EncodeTable::default();
+        let family_ranges = [0..PRICE, PRICE..PRICE + COMMAND, PRICE + COMMAND..CONTEXTS];
+        for (range, &def) in family_ranges.into_iter().zip(&res.default_clusters) {
+            let tbl = if def == u16::MAX {
+                EncodeTable::default()
+            } else if def < n_clusters {
+                cluster_tables[usize::from(def)]
             } else {
-                active_deltas.push((id - prev_id) as u16);
-                prev_id = id + 1;
-                active_map.push(val);
-                self.buf.models[id] = if val < n_clusters {
-                    cluster_tables[usize::from(val)]
-                } else {
-                    EncodeTable::constant()
-                };
-            }
+                EncodeTable::constant()
+            };
+            self.buf.models[range].fill(tbl);
+        }
+
+        let mut active_deltas = Vec::<u16>::with_capacity(res.exceptions.len());
+        let mut active_map = Vec::<u16>::with_capacity(res.exceptions.len());
+        let mut prev_id = 0usize;
+        for (id, val) in res.exceptions {
+            active_deltas.push((id - prev_id) as u16);
+            prev_id = id + 1;
+            active_map.push(val);
+            self.buf.models[id] = if val < n_clusters {
+                cluster_tables[usize::from(val)]
+            } else {
+                EncodeTable::constant()
+            };
         }
 
         let mut packed = Vec::new();
         packed.extend_from_slice(&n_clusters.to_le_bytes());
+        for d in res.default_clusters {
+            packed.extend_from_slice(&d.to_le_bytes());
+        }
         for arr in [
             &active_deltas,
             &active_map,
@@ -641,11 +653,7 @@ impl<const OPTIMIZE: bool> Writer<'_, OPTIMIZE> {
             &cl_sym_deltas,
             &cl_freqs,
         ] {
-            let blob = pco::standalone::simple_compress(arr, &pco::ChunkConfig::default())?;
-            let blob_len = u32::try_from(blob.len())
-                .map_err(|_| Error::LimitExceeded("frequency sub-table exceeds u32 length"))?;
-            packed.extend_from_slice(&blob_len.to_le_bytes());
-            packed.extend_from_slice(&blob);
+            write_compact_u16(&mut packed, arr)?;
         }
         let packed_len = u32::try_from(packed.len())
             .map_err(|_| Error::LimitExceeded("frequency table exceeds u32 length"))?;
@@ -694,9 +702,9 @@ impl<const OPTIMIZE: bool> Stream for Writer<'_, OPTIMIZE> {
 
     #[allow(clippy::inline_always)]
     #[inline(always)]
-    fn price_plan(&self, pos: usize) -> u32 {
+    fn price_plan(&self, _pos: usize) -> u32 {
         debug_assert!(OPTIMIZE);
-        self.buf.price_symbols[pos]
+        self.buf.price_symbols[self.price_pos]
     }
 
     #[allow(clippy::inline_always)]
@@ -839,6 +847,7 @@ pub(crate) fn validate_stream_envelope(mut bytes: &[u8]) -> Result<()> {
 pub(crate) struct DecodeBuffers {
     models: Vec<DecodeTable>,
     active: Vec<u16>,
+    default_filled: [bool; 3],
     arena: DecodeArena,
 }
 
@@ -847,6 +856,7 @@ impl DecodeBuffers {
         Self {
             models: vec![DecodeTable::default(); CONTEXTS],
             active: Vec::new(),
+            default_filled: [false; 3],
             arena: DecodeArena::default(),
         }
     }
@@ -865,6 +875,13 @@ pub(crate) struct Reader<'a, 'b> {
 
 impl<'a, 'b> Reader<'a, 'b> {
     pub(crate) fn new_with(buf: &'b mut DecodeBuffers, mut bytes: &'a [u8]) -> Result<Self> {
+        let family_ranges = [0..PRICE, PRICE..PRICE + COMMAND, PRICE + COMMAND..CONTEXTS];
+        for (fi, range) in family_ranges.iter().cloned().enumerate() {
+            if buf.default_filled[fi] {
+                buf.models[range].fill(DecodeTable::default());
+                buf.default_filled[fi] = false;
+            }
+        }
         for id in buf.active.drain(..) {
             buf.models[usize::from(id)] = DecodeTable::default();
         }
@@ -880,20 +897,17 @@ impl<'a, 'b> Reader<'a, 'b> {
         if n_clusters_usize > CONTEXTS {
             return Err(Error::corrupt("cluster count exceeds context count"));
         }
-        let mut read_arr = |max: usize| -> Result<Vec<u16>> {
-            let ln = u32::from_le_bytes(take(&mut cursor)?) as usize;
-            let (sl, rest) = cursor
-                .split_at_checked(ln)
-                .ok_or_else(|| Error::corrupt("truncated clustered frequency sub-table"))?;
-            cursor = rest;
-            table::<u16>(sl, max)
-        };
-        let active_deltas = read_arr(CONTEXTS)?;
-        let active_map = read_arr(CONTEXTS)?;
+        let default_clusters = [
+            u16::from_le_bytes(take(&mut cursor)?),
+            u16::from_le_bytes(take(&mut cursor)?),
+            u16::from_le_bytes(take(&mut cursor)?),
+        ];
+        let active_deltas = read_compact_u16(&mut cursor, CONTEXTS)?;
+        let active_map = read_compact_u16(&mut cursor, CONTEXTS)?;
         if active_deltas.len() != active_map.len() {
             return Err(Error::corrupt("mismatched active context map lengths"));
         }
-        let cl_k = read_arr(n_clusters_usize)?;
+        let cl_k = read_compact_u16(&mut cursor, n_clusters_usize)?;
         if cl_k.len() != n_clusters_usize {
             return Err(Error::corrupt("mismatched cluster alphabet count table"));
         }
@@ -905,8 +919,8 @@ impl<'a, 'b> Reader<'a, 'b> {
             total_syms += usize::from(alpha_len);
         }
         let total_freqs = total_syms - n_clusters_usize;
-        let cl_sym_deltas = read_arr(total_syms)?;
-        let cl_freqs = read_arr(total_freqs)?;
+        let cl_sym_deltas = read_compact_u16(&mut cursor, total_syms)?;
+        let cl_freqs = read_compact_u16(&mut cursor, total_freqs)?;
         if cl_sym_deltas.len() != total_syms || cl_freqs.len() != total_freqs || !cursor.is_empty()
         {
             return Err(Error::corrupt("clustered frequency table length mismatch"));
@@ -945,22 +959,44 @@ impl<'a, 'b> Reader<'a, 'b> {
             cluster_tables.push(buf.arena.build_sparse(&syms, &freqs)?);
         }
 
+        let decode_mapping = |mapped: u16| -> Result<DecodeTable> {
+            if mapped < n_clusters {
+                Ok(cluster_tables[usize::from(mapped)])
+            } else {
+                let sym = mapped - n_clusters;
+                if sym > 255 {
+                    return Err(Error::corrupt("invalid constant context symbol"));
+                }
+                Ok(DecodeTable::constant(sym as u8))
+            }
+        };
+
+        for (fam_idx, (range, &def)) in family_ranges.into_iter().zip(&default_clusters).enumerate()
+        {
+            if def != u16::MAX {
+                let tbl = decode_mapping(def)?;
+                buf.models[range].fill(tbl);
+                buf.default_filled[fam_idx] = true;
+            }
+        }
+
         let mut id = 0usize;
         for (&delta, &mapped) in active_deltas.iter().zip(&active_map) {
             id = id
                 .checked_add(usize::from(delta))
                 .filter(|&x| x < CONTEXTS)
                 .ok_or_else(|| Error::corrupt("active context id out of bounds"))?;
-            buf.models[id] = if mapped < n_clusters {
-                cluster_tables[usize::from(mapped)]
+            buf.models[id] = decode_mapping(mapped)?;
+            let fam = if id < PRICE {
+                0
+            } else if id < PRICE + COMMAND {
+                1
             } else {
-                let sym = mapped - n_clusters;
-                if sym > 255 {
-                    return Err(Error::corrupt("invalid constant context symbol"));
-                }
-                DecodeTable::constant(sym as u8)
+                2
             };
-            buf.active.push(id as u16);
+            if !buf.default_filled[fam] {
+                buf.active.push(id as u16);
+            }
             id += 1;
         }
 
@@ -1270,55 +1306,67 @@ mod tests {
     #[test]
     fn reject_malformed_clustered_frequency_headers() -> Result<()> {
         let mut dec_buf = DecodeBuffers::new();
-        let pack_freq = |n_clusters: u16, arrs: [&[u16]; 5], extra: &[u8]| -> Result<Vec<u8>> {
+        let pack_freq = |n_clusters: u16,
+                         defaults: [u16; 3],
+                         arrs: [&[u16]; 5],
+                         extra: &[u8]|
+         -> Result<Vec<u8>> {
             let mut inner = Vec::new();
             inner.extend_from_slice(&n_clusters.to_le_bytes());
+            for d in defaults {
+                inner.extend_from_slice(&d.to_le_bytes());
+            }
             for a in arrs {
-                let blob = pco::standalone::simple_compress(a, &pco::ChunkConfig::default())?;
-                inner.extend_from_slice(&(blob.len() as u32).to_le_bytes());
-                inner.extend_from_slice(&blob);
+                write_compact_u16(&mut inner, a)?;
             }
             inner.extend_from_slice(extra);
             let mut out = Vec::new();
             out.extend_from_slice(&(inner.len() as u32).to_le_bytes());
             out.extend_from_slice(&inner);
-            // Append empty literal tail + three empty 4-way rANS streams.
+            // Append empty literal tail + three empty rANS streams.
             out.extend_from_slice(&0u64.to_le_bytes());
             for _ in 0..3 {
-                out.extend_from_slice(&16u32.to_le_bytes());
-                for _ in 0..4 {
-                    out.extend_from_slice(&rans::RANS_L.to_le_bytes());
-                }
+                out.extend_from_slice(&0u32.to_le_bytes());
             }
             Ok(out)
         };
+        let no_def = [u16::MAX; 3];
 
         // 1. Cluster count exceeding CONTEXTS.
-        let bad_nc = pack_freq((CONTEXTS + 1) as u16, [&[], &[], &[], &[], &[]], &[])?;
+        let bad_nc = pack_freq(
+            (CONTEXTS + 1) as u16,
+            no_def,
+            [&[], &[], &[], &[], &[]],
+            &[],
+        )?;
         assert!(Reader::new_with(&mut dec_buf, &bad_nc).is_err());
 
-        // 2. Cluster alphabet size < 2.
-        let bad_k = pack_freq(1, [&[0], &[0], &[1], &[0], &[]], &[])?;
+        // 2. Invalid default cluster symbol mapping >= n_clusters + 256.
+        let bad_def = pack_freq(0, [256, u16::MAX, u16::MAX], [&[], &[], &[], &[], &[]], &[])?;
+        assert!(Reader::new_with(&mut dec_buf, &bad_def).is_err());
+
+        // 3. Cluster alphabet size < 2.
+        let bad_k = pack_freq(1, no_def, [&[0], &[0], &[1], &[0], &[]], &[])?;
         assert!(Reader::new_with(&mut dec_buf, &bad_k).is_err());
 
-        // 3. Symbol delta overflowing 255.
-        let bad_sym = pack_freq(1, [&[0], &[0], &[2], &[250, 10], &[2048]], &[])?;
+        // 4. Symbol delta overflowing 255.
+        let bad_sym = pack_freq(1, no_def, [&[0], &[0], &[2], &[250, 10], &[2048]], &[])?;
         assert!(Reader::new_with(&mut dec_buf, &bad_sym).is_err());
 
-        // 4. Constant symbol mapping >= n_clusters + 256.
-        let bad_const = pack_freq(0, [&[0], &[256], &[], &[], &[]], &[])?;
+        // 5. Constant symbol mapping >= n_clusters + 256.
+        let bad_const = pack_freq(0, no_def, [&[0], &[256], &[], &[], &[]], &[])?;
         assert!(Reader::new_with(&mut dec_buf, &bad_const).is_err());
 
-        // 5. Active context delta exceeding CONTEXTS.
-        let bad_id = pack_freq(0, [&[CONTEXTS as u16], &[0], &[], &[], &[]], &[])?;
+        // 6. Active context delta exceeding CONTEXTS.
+        let bad_id = pack_freq(0, no_def, [&[CONTEXTS as u16], &[0], &[], &[], &[]], &[])?;
         assert!(Reader::new_with(&mut dec_buf, &bad_id).is_err());
 
-        // 6. Trailing byte inside frequency table blob.
-        let trailing = pack_freq(0, [&[0], &[0], &[], &[], &[]], &[0xAA])?;
+        // 7. Trailing byte inside frequency table blob.
+        let trailing = pack_freq(0, no_def, [&[0], &[0], &[], &[], &[]], &[0xAA])?;
         assert!(Reader::new_with(&mut dec_buf, &trailing).is_err());
 
-        // 7. Valid zero-cluster constant context succeeds after all errors.
-        let valid = pack_freq(0, [&[0], &[7], &[], &[], &[]], &[])?;
+        // 8. Valid zero-cluster constant context succeeds after all errors.
+        let valid = pack_freq(0, no_def, [&[0], &[7], &[], &[], &[]], &[])?;
         let mut rdr = Reader::new_with(&mut dec_buf, &valid)?;
         assert_eq!(index_price(Ctx(0, 0, 128)), 0);
         assert_eq!(rdr.price_code(Ctx(0, 0, 128), 0)?, 7);

@@ -291,4 +291,99 @@ fn cli_pack_info_verify_unpack_and_range_slice() {
             .status
             .success()
     );
+
+    // Multi-symbol CLI workflow: pack, info (symbols), unpack --symbol, meta --symbol, verify.
+    let ms_schema = Arc::new(Schema::new(vec![
+        Field::new("ts", DataType::Int64, false),
+        Field::new("symbol", DataType::Utf8, false),
+        Field::new("side", DataType::Utf8, false),
+        Field::new("price", DataType::Float64, false),
+        Field::new("qty", DataType::Float64, false),
+    ]));
+    let ms_batch = RecordBatch::try_new(
+        ms_schema,
+        vec![
+            Arc::new(Int64Array::from(vec![
+                100, 100, 110, 110, 200, 200, 210, 210,
+            ])),
+            Arc::new(StringArray::from(vec![
+                "BTC-USDT", "BTC-USDT", "ETH-USDT", "ETH-USDT", "BTC-USDT", "BTC-USDT", "ETH-USDT",
+                "ETH-USDT",
+            ])),
+            Arc::new(StringArray::from(vec![
+                "bid", "ask", "bid", "ask", "bid", "ask", "bid", "ask",
+            ])),
+            Arc::new(Float64Array::from(vec![
+                90_000.0, 90_001.0, 3_200.0, 3_201.0, 90_000.5, 90_001.5, 3_200.5, 3_201.5,
+            ])),
+            Arc::new(Float64Array::from(vec![
+                1.0, 2.0, 10.0, 20.0, 1.5, 2.5, 11.0, 21.0,
+            ])),
+        ],
+    )
+    .unwrap();
+    let ms_ipc = dir.path().join("multi.ipc");
+    let ms_lobz = dir.path().join("multi.lobz");
+    let ms_eth_ipc = dir.path().join("multi_eth.ipc");
+    {
+        let mut writer =
+            FileWriter::try_new(File::create(&ms_ipc).unwrap(), &ms_batch.schema()).unwrap();
+        writer.write(&ms_batch).unwrap();
+        writer.finish().unwrap();
+    }
+
+    assert!(
+        Command::new(bin)
+            .args(["pack", "--rows", "4"])
+            .arg(&ms_ipc)
+            .arg(&ms_lobz)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let ms_info = Command::new(bin)
+        .args(["info"])
+        .arg(&ms_lobz)
+        .output()
+        .unwrap();
+    assert!(ms_info.status.success());
+    let ms_info_out = String::from_utf8(ms_info.stdout).unwrap();
+    assert!(
+        ms_info_out.contains("symbols:    2 (BTC-USDT, ETH-USDT)"),
+        "unexpected multi-symbol info: {ms_info_out}"
+    );
+
+    assert!(
+        Command::new(bin)
+            .args(["unpack", "--symbol", "ETH-USDT"])
+            .arg(&ms_lobz)
+            .arg(&ms_eth_ipc)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let eth_batches = read_ipc_all(&ms_eth_ipc);
+    let eth_rows: usize = eth_batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(eth_rows, 4);
+
+    let ms_meta = Command::new(bin)
+        .args(["meta", "--symbol", "BTC-USDT"])
+        .arg(&ms_lobz)
+        .output()
+        .unwrap();
+    assert!(ms_meta.status.success());
+    let ms_meta_out = String::from_utf8(ms_meta.stdout).unwrap();
+    assert!(
+        ms_meta_out.contains("frames:     2") && ms_meta_out.contains("rows:       4"),
+        "unexpected multi-symbol meta: {ms_meta_out}"
+    );
+
+    assert!(
+        Command::new(bin)
+            .args(["verify"])
+            .arg(&ms_lobz)
+            .status()
+            .unwrap()
+            .success()
+    );
 }

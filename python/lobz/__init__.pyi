@@ -24,6 +24,7 @@ class FileInfoDict(TypedDict):
     max_ts: int
     parts: list[PartInfo]
     columns: list[tuple[str, str]]
+    symbols: list[str]
 
 class LobzStream:
     @property
@@ -33,9 +34,13 @@ class LobzStream:
     @property
     def to_ts(self) -> int | None: ...
     @property
+    def symbol(self) -> str | None: ...
+    @property
     def total_rows(self) -> int: ...
     @property
     def columns(self) -> list[tuple[str, str]]: ...
+    @property
+    def symbols(self) -> list[str]: ...
     def __arrow_c_schema__(self) -> object: ...
     def __arrow_c_stream__(self, requested_schema: object | None = None) -> object: ...
 
@@ -44,6 +49,7 @@ def scan(
     *,
     from_ts: int | None = None,
     to_ts: int | None = None,
+    symbol: str | None = None,
     workers: int = 1,
     rows: int = 2_097_152,
     max_bytes: int = 134_217_728,

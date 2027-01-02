@@ -8,7 +8,7 @@
 //! group vocabulary.
 
 use crate::{
-    codec::{Frame, table},
+    codec::{Frame, decode_compact_u32},
     error::{Error, Result},
     model::{ARG_TAG_STRIDE, Ctx, Stream, arg_context_base, index_command},
 };
@@ -825,7 +825,7 @@ impl Lots {
 
 const DOMAIN: usize = 1 << 20;
 const MIN_HITS: u32 = 16;
-pub(crate) const MAX_QTY: u64 = 100_000_000_000_000_000;
+pub(crate) const MAX_QTY: u64 = 1_000_000_000_000_000_000;
 
 enum DictIndex {
     Empty,
@@ -841,7 +841,7 @@ pub(crate) struct Dictionary {
 impl Dictionary {
     pub(crate) fn decode(bytes: &[u8], rows: usize) -> Result<Self> {
         let limit = DOMAIN.min(2 * rows / MIN_HITS as usize);
-        let symbols = table::<u32>(bytes, limit)?;
+        let symbols = decode_compact_u32(bytes, limit)?;
         if symbols.iter().any(|&v| v == 0 || v as usize >= DOMAIN) {
             return Err(Error::corrupt("invalid lobz vocabulary entry"));
         }
@@ -851,24 +851,21 @@ impl Dictionary {
         })
     }
 
-    pub(crate) fn build(
+    pub(crate) fn accumulate(
         state: &mut State,
+        max_seen: &mut usize,
         rows: &[Frame],
         p: &[u32],
         q: &[u64],
         span: usize,
-    ) -> Self {
-        if 2 * q.len() < MIN_HITS as usize {
-            return Self {
-                symbols: Vec::new(),
-                index: DictIndex::Empty,
-            };
+    ) {
+        if q.is_empty() {
+            return;
         }
         if state.dict_bins.is_empty() {
             state.dict_bins.resize(DOMAIN, 0);
         }
         let bins = &mut state.dict_bins;
-        let mut max_seen = 0usize;
         let mut pos = 0usize;
 
         if span <= DENSE_DICT_LAST {
@@ -884,13 +881,13 @@ impl Dictionary {
                             if old != 0 && v != 0 && v < DOMAIN as u64 {
                                 let vi = v as usize;
                                 bins[vi] += 1;
-                                max_seen = max_seen.max(vi);
+                                *max_seen = (*max_seen).max(vi);
                             }
                             let delta = old.abs_diff(v);
                             if delta < DOMAIN as u64 {
                                 let di = delta as usize;
                                 bins[di] += 1;
-                                max_seen = max_seen.max(di);
+                                *max_seen = (*max_seen).max(di);
                             }
                         }
                         pos += 1;
@@ -925,13 +922,13 @@ impl Dictionary {
                             if old != 0 && v != 0 && v < DOMAIN as u64 {
                                 let vi = v as usize;
                                 bins[vi] += 1;
-                                max_seen = max_seen.max(vi);
+                                *max_seen = (*max_seen).max(vi);
                             }
                             let delta = old.abs_diff(v);
                             if delta < DOMAIN as u64 {
                                 let di = delta as usize;
                                 bins[di] += 1;
-                                max_seen = max_seen.max(di);
+                                *max_seen = (*max_seen).max(di);
                             }
                         }
                         pos += 1;
@@ -942,7 +939,16 @@ impl Dictionary {
                 state.slot[k as usize] = u32::MAX;
             }
         }
+    }
 
+    pub(crate) fn finish(state: &mut State, max_seen: usize) -> Self {
+        if state.dict_bins.is_empty() || max_seen == 0 {
+            return Self {
+                symbols: Vec::new(),
+                index: DictIndex::Empty,
+            };
+        }
+        let bins = &mut state.dict_bins;
         let mut max_sym = 0usize;
         let mut symbols = Vec::new();
         for (i, &k) in bins[..=max_seen].iter().enumerate() {
@@ -990,6 +996,24 @@ impl Dictionary {
         };
 
         Self { symbols, index }
+    }
+
+    pub(crate) fn build(
+        state: &mut State,
+        rows: &[Frame],
+        p: &[u32],
+        q: &[u64],
+        span: usize,
+    ) -> Self {
+        if 2 * q.len() < MIN_HITS as usize {
+            return Self {
+                symbols: Vec::new(),
+                index: DictIndex::Empty,
+            };
+        }
+        let mut max_seen = 0usize;
+        Self::accumulate(state, &mut max_seen, rows, p, q, span);
+        Self::finish(state, max_seen)
     }
 
     #[inline]
@@ -1131,6 +1155,9 @@ pub(crate) struct State {
     lots: Lots,
     dict_bins: Vec<u32>,
     dict_last: Vec<u64>,
+    snap_books: [Vec<(u32, u64)>; 2],
+    snap_deltas: Vec<(u32, u64)>,
+    snap_next: Vec<(u32, u64)>,
 }
 
 impl State {
@@ -1154,7 +1181,128 @@ impl State {
             }
         }
         self.lots.reset(indexed);
+        self.snap_books[0].clear();
+        self.snap_books[1].clear();
+        self.snap_deltas.clear();
+        self.snap_next.clear();
     }
+}
+
+/// Reversible Top-N snapshot-diff delta representation of a periodic snapshot block.
+#[allow(clippy::struct_field_names)]
+pub(crate) struct SnapshotDiff {
+    pub(crate) diff_frames: Vec<Frame>,
+    pub(crate) diff_counts: Vec<(u32, u32)>,
+    pub(crate) diff_prices: Vec<u32>,
+    pub(crate) diff_quantities: Vec<u64>,
+}
+
+/// Attempts to transform a periodic top-N snapshot stream into a smaller
+/// reversible delta stream with zero-bit tail truncation.
+///
+/// Returns `None` immediately on delta feeds (first `qty == 0` or unsorted side)
+/// or whenever the diff does not reduce row count by at least 20%.
+pub(crate) fn try_build_snapshot_diff(
+    frames: &[Frame],
+    prices: &[u32],
+    quantities: &[u64],
+    span: usize,
+) -> Option<SnapshotDiff> {
+    if frames.len() < 2 || prices.len() < 8 {
+        return None;
+    }
+    let span_m1 = (span - 1) as u32;
+    let mut book: [Vec<(u32, u64)>; 2] = [Vec::new(), Vec::new()];
+    let mut cur: Vec<(u32, u64)> = Vec::new();
+    let mut diff_frames = Vec::with_capacity(frames.len());
+    let mut diff_counts = Vec::with_capacity(frames.len());
+    let mut diff_prices = Vec::with_capacity(prices.len() / 2);
+    let mut diff_quantities = Vec::with_capacity(quantities.len() / 2);
+    let mut pos = 0usize;
+
+    for frame in frames {
+        let mut d_counts = [0u32; 2];
+        for (side, count) in [frame.bids as usize, frame.asks as usize]
+            .into_iter()
+            .enumerate()
+        {
+            cur.clear();
+            let mut prev_slot = 0u32;
+            for k in 0..count {
+                let p = prices[pos + k];
+                let q = quantities[pos + k];
+                let slot = if side == 0 { span_m1 - p } else { p };
+                if q == 0 || (k > 0 && slot <= prev_slot) {
+                    return None;
+                }
+                prev_slot = slot;
+                cur.push((slot, q));
+            }
+            pos += count;
+
+            if count == 0 {
+                book[side].clear();
+                continue;
+            }
+            let prev = &book[side];
+            let start_len = diff_prices.len();
+            let (mut i, mut j) = (0usize, 0usize);
+            while i < prev.len() && j < cur.len() {
+                let (ps, pq) = prev[i];
+                let (cs, cq) = cur[j];
+                match ps.cmp(&cs) {
+                    std::cmp::Ordering::Less => {
+                        let price_idx = if side == 0 { span_m1 - ps } else { ps };
+                        diff_prices.push(price_idx);
+                        diff_quantities.push(0);
+                        i += 1;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        let price_idx = if side == 0 { span_m1 - cs } else { cs };
+                        diff_prices.push(price_idx);
+                        diff_quantities.push(cq);
+                        j += 1;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        if pq != cq {
+                            let price_idx = if side == 0 { span_m1 - cs } else { cs };
+                            diff_prices.push(price_idx);
+                            diff_quantities.push(cq);
+                        }
+                        i += 1;
+                        j += 1;
+                    }
+                }
+            }
+            while j < cur.len() {
+                let (cs, cq) = cur[j];
+                let price_idx = if side == 0 { span_m1 - cs } else { cs };
+                diff_prices.push(price_idx);
+                diff_quantities.push(cq);
+                j += 1;
+            }
+            // Any remaining `prev[i..]` entries have `slot > cur.last().slot` and are
+            // implicitly dropped when the decoder truncates to `count` levels.
+            d_counts[side] = (diff_prices.len() - start_len) as u32;
+            std::mem::swap(&mut book[side], &mut cur);
+        }
+        diff_frames.push(Frame {
+            bids: d_counts[0],
+            asks: d_counts[1],
+            ..*frame
+        });
+        diff_counts.push((d_counts[0], d_counts[1]));
+    }
+
+    if diff_prices.is_empty() || diff_prices.len() * 100 >= prices.len() * 80 {
+        return None;
+    }
+    Some(SnapshotDiff {
+        diff_frames,
+        diff_counts,
+        diff_prices,
+        diff_quantities,
+    })
 }
 
 pub(crate) trait RowSink {
@@ -1234,13 +1382,17 @@ pub(crate) fn transfer<C: Stream, S: RowSink>(
     }
     if dense {
         let mut levels = DenseLevels(&mut state.dense);
-        dispatch_transfer(
+        dispatch_transfer::<C, _, S, false>(
             io,
             &mut state.grids,
             &mut state.history,
             &mut levels,
             &mut state.lots,
+            &mut state.snap_books,
+            &mut state.snap_deltas,
+            &mut state.snap_next,
             frames,
+            &[],
             in_ps,
             in_qs,
             span,
@@ -1253,13 +1405,82 @@ pub(crate) fn transfer<C: Stream, S: RowSink>(
             touched: &mut state.touched,
             pool: &mut state.pool,
         };
-        dispatch_transfer(
+        dispatch_transfer::<C, _, S, false>(
             io,
             &mut state.grids,
             &mut state.history,
             &mut levels,
             &mut state.lots,
+            &mut state.snap_books,
+            &mut state.snap_deltas,
+            &mut state.snap_next,
             frames,
+            &[],
+            in_ps,
+            in_qs,
+            span,
+            dict,
+            sink,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn transfer_snapshot_diff<C: Stream, S: RowSink>(
+    io: &mut C,
+    state: &mut State,
+    orig_frames: &[Frame],
+    diff_counts: &[(u32, u32)],
+    diff_rows: usize,
+    in_ps: &[u32],
+    in_qs: &[u64],
+    span: usize,
+    dict: &Dictionary,
+    sink: &mut S,
+) -> Result<()> {
+    debug_assert_eq!(orig_frames.len(), diff_counts.len());
+    debug_assert!(!C::WRITE || (in_ps.len() == diff_rows && in_qs.len() == diff_rows));
+    let dense = use_dense(span, diff_rows);
+    state.reset(span, dense, C::WRITE, !C::OPTIMIZE);
+    if C::TRAIN_ONLY {
+        io.prepare_price_plan(diff_rows);
+    }
+    if dense {
+        let mut levels = DenseLevels(&mut state.dense);
+        dispatch_transfer::<C, _, S, true>(
+            io,
+            &mut state.grids,
+            &mut state.history,
+            &mut levels,
+            &mut state.lots,
+            &mut state.snap_books,
+            &mut state.snap_deltas,
+            &mut state.snap_next,
+            orig_frames,
+            diff_counts,
+            in_ps,
+            in_qs,
+            span,
+            dict,
+            sink,
+        )
+    } else {
+        let mut levels = SparseLevels {
+            slot: &mut state.slot,
+            touched: &mut state.touched,
+            pool: &mut state.pool,
+        };
+        dispatch_transfer::<C, _, S, true>(
+            io,
+            &mut state.grids,
+            &mut state.history,
+            &mut levels,
+            &mut state.lots,
+            &mut state.snap_books,
+            &mut state.snap_deltas,
+            &mut state.snap_next,
+            orig_frames,
+            diff_counts,
             in_ps,
             in_qs,
             span,
@@ -1278,13 +1499,17 @@ pub(crate) fn transfer<C: Stream, S: RowSink>(
     clippy::too_many_arguments,
     reason = "forwards disjoint mutable borrows into the hot inner loop"
 )]
-fn dispatch_transfer<C: Stream, L: LevelAccess, R: RowSink>(
+fn dispatch_transfer<C: Stream, L: LevelAccess, R: RowSink, const SNAP_DIFF: bool>(
     io: &mut C,
     grids: &mut [Grid; 2],
     history: &mut [History; 2],
     levels: &mut L,
     lots: &mut Lots,
+    snap_books: &mut [Vec<(u32, u64)>; 2],
+    snap_deltas: &mut Vec<(u32, u64)>,
+    snap_next: &mut Vec<(u32, u64)>,
     frames: &[Frame],
+    diff_counts: &[(u32, u32)],
     in_ps: &[u32],
     in_qs: &[u64],
     span: usize,
@@ -1294,14 +1519,42 @@ fn dispatch_transfer<C: Stream, L: LevelAccess, R: RowSink>(
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         let simd_level = SimdLevel::new();
-        dispatch!(simd_level, _ => transfer_with(
-            io, grids, history, levels, lots, frames, in_ps, in_qs, span, dict, sink,
+        dispatch!(simd_level, _ => transfer_with::<C, L, R, SNAP_DIFF>(
+            io,
+            grids,
+            history,
+            levels,
+            lots,
+            snap_books,
+            snap_deltas,
+            snap_next,
+            frames,
+            diff_counts,
+            in_ps,
+            in_qs,
+            span,
+            dict,
+            sink,
         ))
     }
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     {
-        transfer_with(
-            io, grids, history, levels, lots, frames, in_ps, in_qs, span, dict, sink,
+        transfer_with::<C, L, R, SNAP_DIFF>(
+            io,
+            grids,
+            history,
+            levels,
+            lots,
+            snap_books,
+            snap_deltas,
+            snap_next,
+            frames,
+            diff_counts,
+            in_ps,
+            in_qs,
+            span,
+            dict,
+            sink,
         )
     }
 }
@@ -1315,13 +1568,17 @@ fn dispatch_transfer<C: Stream, L: LevelAccess, R: RowSink>(
     clippy::too_many_arguments,
     reason = "hot inner loop avoids bundling disjoint mutable borrows into a wrapper struct"
 )]
-fn transfer_with<C: Stream, L: LevelAccess, R: RowSink>(
+fn transfer_with<C: Stream, L: LevelAccess, R: RowSink, const SNAP_DIFF: bool>(
     io: &mut C,
     grids: &mut [Grid; 2],
     history: &mut [History; 2],
     levels: &mut L,
     lots: &mut Lots,
+    snap_books: &mut [Vec<(u32, u64)>; 2],
+    snap_deltas: &mut Vec<(u32, u64)>,
+    snap_next: &mut Vec<(u32, u64)>,
     frames: &[Frame],
+    diff_counts: &[(u32, u32)],
     in_ps: &[u32],
     in_qs: &[u64],
     span: usize,
@@ -1329,14 +1586,53 @@ fn transfer_with<C: Stream, L: LevelAccess, R: RowSink>(
     sink: &mut R,
 ) -> Result<()> {
     let mut pos = 0usize;
-    for frame in frames {
-        for (side, count) in [frame.bids, frame.asks].into_iter().enumerate() {
-            if count == 0 {
+    let mut out_pos = 0usize;
+    for (frame_idx, frame) in frames.iter().enumerate() {
+        let (d_bids, d_asks) = if SNAP_DIFF {
+            diff_counts[frame_idx]
+        } else {
+            (frame.bids, frame.asks)
+        };
+        if SNAP_DIFF && !C::OPTIMIZE && frame.asks == 0 {
+            if d_asks != 0 {
+                return Err(Error::corrupt(
+                    "non-empty snapshot diff delta for empty side",
+                ));
+            }
+            for &(slot, _) in &snap_books[1] {
+                grids[1].set(slot as usize, false);
+            }
+            snap_books[1].clear();
+        }
+        for (side, (orig_count, count)) in [(frame.bids, d_bids), (frame.asks, d_asks)]
+            .into_iter()
+            .enumerate()
+        {
+            if !SNAP_DIFF && count == 0 {
                 continue;
+            }
+            if SNAP_DIFF && !C::OPTIMIZE {
+                snap_deltas.clear();
+                if orig_count == 0 {
+                    if count != 0 {
+                        return Err(Error::corrupt(
+                            "non-empty snapshot diff delta for empty side",
+                        ));
+                    }
+                    for &(slot, _) in &snap_books[side] {
+                        grids[side].set(slot as usize, false);
+                    }
+                    snap_books[side].clear();
+                    continue;
+                }
             }
             let hist = &mut history[side];
             let mut last = 0;
-            let density = if C::TRAIN_ONLY { 0 } else { count.ilog2() };
+            let density = if C::TRAIN_ONLY || count == 0 {
+                0
+            } else {
+                count.ilog2()
+            };
             for step_idx in 0..count {
                 let grid = &mut grids[side];
                 let first = step_idx == 0;
@@ -1615,15 +1911,34 @@ fn transfer_with<C: Stream, L: LevelAccess, R: RowSink>(
                         lots.observe(qty_out, C::WRITE);
                     }
                     lots.observe(change, C::WRITE);
-                    if !C::OPTIMIZE && (qty_out == 0 || level.last == 0) {
-                        grid.set(idx, qty_out != 0);
+                }
+                if !C::OPTIMIZE {
+                    if qty_out == 0 {
+                        if change != 0 || SNAP_DIFF {
+                            grid.set(idx, false);
+                        }
+                    } else if level.last == 0 || (SNAP_DIFF && !grid.contains(idx)) {
+                        grid.set(idx, true);
                     }
                 }
                 level.observe(qty_out);
                 level.previous = pos + 1;
                 hist.gap = gap;
                 hist.tag = tag as u32;
-                if !C::WRITE {
+                if SNAP_DIFF {
+                    if !C::OPTIMIZE {
+                        if !C::WRITE
+                            && snap_deltas
+                                .last()
+                                .is_some_and(|&(prev_slot, _)| idx as u32 <= prev_slot)
+                        {
+                            return Err(Error::corrupt(
+                                "snapshot diff delta slots must be strictly increasing",
+                            ));
+                        }
+                        snap_deltas.push((idx as u32, qty_out));
+                    }
+                } else if !C::WRITE {
                     let (best_bid_idx, best_ask_idx) = if R::TRACK_BBO {
                         let bid = (grids[0].min < span).then(|| span - 1 - grids[0].min);
                         let ask = (grids[1].min < span).then_some(grids[1].min);
@@ -1642,6 +1957,95 @@ fn transfer_with<C: Stream, L: LevelAccess, R: RowSink>(
                     )?;
                 }
                 pos += 1;
+            }
+            if SNAP_DIFF && !C::OPTIMIZE {
+                let target_len = orig_count as usize;
+                if snap_deltas.is_empty() {
+                    if snap_books[side].len() < target_len {
+                        return Err(Error::corrupt(
+                            "snapshot diff book has fewer levels than frame side count",
+                        ));
+                    }
+                    for &(dropped_slot, _) in &snap_books[side][target_len..] {
+                        grids[side].set(dropped_slot as usize, false);
+                    }
+                    snap_books[side].truncate(target_len);
+                } else {
+                    snap_next.clear();
+                    let prev = &snap_books[side];
+                    let (mut ip, mut id) = (0usize, 0usize);
+                    while ip < prev.len() && id < snap_deltas.len() {
+                        let (ps, pq) = prev[ip];
+                        let (ds, dq) = snap_deltas[id];
+                        match ps.cmp(&ds) {
+                            std::cmp::Ordering::Less => {
+                                snap_next.push((ps, pq));
+                                ip += 1;
+                            }
+                            std::cmp::Ordering::Greater => {
+                                if dq == 0 {
+                                    return Err(Error::corrupt(
+                                        "snapshot diff removes an inactive price level",
+                                    ));
+                                }
+                                snap_next.push((ds, dq));
+                                id += 1;
+                            }
+                            std::cmp::Ordering::Equal => {
+                                if dq > 0 {
+                                    snap_next.push((ds, dq));
+                                }
+                                ip += 1;
+                                id += 1;
+                            }
+                        }
+                    }
+                    snap_next.extend_from_slice(&prev[ip..]);
+                    for &(ds, dq) in &snap_deltas[id..] {
+                        if dq == 0 {
+                            return Err(Error::corrupt(
+                                "snapshot diff removes an inactive price level",
+                            ));
+                        }
+                        snap_next.push((ds, dq));
+                    }
+                    if snap_next.len() < target_len {
+                        return Err(Error::corrupt(
+                            "snapshot diff book has fewer levels than frame side count",
+                        ));
+                    }
+                    for &(dropped_slot, _) in &snap_next[target_len..] {
+                        grids[side].set(dropped_slot as usize, false);
+                    }
+                    snap_next.truncate(target_len);
+                    std::mem::swap(&mut snap_books[side], snap_next);
+                }
+                if !C::WRITE {
+                    let (best_bid_idx, best_ask_idx) = if R::TRACK_BBO {
+                        let bid = (grids[0].min < span).then(|| span - 1 - grids[0].min);
+                        let ask = (grids[1].min < span).then_some(grids[1].min);
+                        (bid, ask)
+                    } else {
+                        (None, None)
+                    };
+                    for &(slot, qty) in &snap_books[side] {
+                        let p = if side == 0 {
+                            span - 1 - slot as usize
+                        } else {
+                            slot as usize
+                        };
+                        sink.emit(
+                            out_pos,
+                            frame,
+                            side == 0,
+                            p,
+                            qty,
+                            best_bid_idx,
+                            best_ask_idx,
+                        )?;
+                        out_pos += 1;
+                    }
+                }
             }
         }
     }

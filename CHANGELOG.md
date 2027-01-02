@@ -97,3 +97,35 @@ All notable changes to this project will be documented in this file.
   Hawkes / 1-sided Markov side-count modes, `dt_group`-conditioned first-differenced
   latency mode, and `dseq - (bids + asks)` sequence residual mode selected per block
   via two-stage probing.
+- **Automatic lossless Top-N Snapshot-Diff (`BODY_FLAG_SNAPSHOT_DIFF`, `src/codec.rs`, `src/levels.rs`, `src/meta.rs`, `SPEC.md`):**
+  automatically detects periodic Top-N snapshot feeds (e.g. Binance `depth20@100ms`,
+  Deribit `book.20.100ms`), encodes only changed levels between consecutive frames
+  while preserving exact row order, per-frame side counts, and live `BookBbo` — cutting
+  periodic snapshot archive sizes by **2.1×–4.0×** vs Parquet + Zstd-12 (**−75.0%**
+  on Binance spot `depth20@100ms`, **−52.5%** on Deribit `book.20.100ms`).
+- **Short-block MDL defaults, compact sub-tables & 0-byte empty rANS lanes (`src/cluster.rs`, `src/model.rs`, `src/rans.rs`, `src/meta.rs`):**
+  adds per-family default rANS clusters (`default_clusters: [u16; 3]`) with true-cost
+  MDL merging and rare singleton/context absorption, switches small `dict`/`freq`/`meta`
+  sub-tables to compact LEB128 varints when shorter than Pcodec, and omits empty rANS
+  lanes (0 bytes instead of 16 bytes) — shrinking short-segment `freq` tables **3.9×**
+  and total 76-segment multi-exchange size by **−60.1%** vs Parquet + Zstd-12.
+- **18-decimal precision, exact integer ticks & Arrow string/decimal types (`src/codec.rs`, `src/part.rs`, `src/lib.rs`):**
+  expands decimal scaling to `0..=18` (`MAX_TICKS = 10^18`), adds zero-float
+  `TicksBookSlice` / `DecodedTicksBook` / `encode_ticks*` / `decode_ticks*` core APIs,
+  and supports Arrow `Int64`, `UInt64`, `Decimal128(p, s)` (`s in 0..=18`), `Utf8View`,
+  and `LargeUtf8` columns natively across Rust, CLI, and Python.
+- **Multi-symbol / multi-exchange seekable `LOBP`/`LOBZ` archives (`PART_FLAG_MULTI_BOOK`, `LOBX_EXT_SYMBOLS`, `src/part.rs`, `src/lib.rs`, `src/main.rs`, `python/`):**
+  packs multi-symbol and multi-exchange tables in one pass with independent per-book
+  price grids, decimal scales, metadata predictors, and Snapshot-Diff selection sharing
+  one dictionary and clustered rANS model in O(1) RAM while preserving exact interleaved
+  row order; appends a `LOBX` symbol footer index for O(1) part skipping via
+  `Options::{decode_filtered, decode_events_filtered, decode_meta_filtered}`, CLI
+  `--symbol`, and Python `lobz.scan(..., symbol=...)` / `lobz.info(...)["symbols"]`.
+- **Single-pass container verification & SIMD/normalization optimizations (`src/lib.rs`, `src/part.rs`, `src/levels.rs`, `src/codec.rs`, `src/workers.rs`, `python/`):**
+  streams `Options::verify` in a single pass via `part::verify_part` + `Hasher::combine`
+  across both single-book and multi-book parts (including `Decimal128` bounds and
+  `LOBX` symbol-index verification), folds per-part CRC32 in O(1) during `encode_with_mode`,
+  recycles `Vec<BookEvent>` across workers in `decode_events`, dispatches `levels::transfer`
+  and `transfer_snapshot_diff` via `fearless_simd` on x86/x86_64, uses direct SIMD
+  `f64↔u64` conversions, zero-copy sorted `filter_time_range`, and fast Polars
+  `Utf8View`/`LargeUtf8` normalization.

@@ -52,15 +52,16 @@ rows = duckdb.sql("SELECT side, count(*) FROM stream GROUP BY side").fetchall()
 
 ## API
 
-- `lobz.scan(path, *, from_ts=None, to_ts=None, workers=1, rows=2_097_152, max_bytes=134_217_728) -> LobzStream`
+- `lobz.scan(path, *, from_ts=None, to_ts=None, symbol=None, workers=1, rows=2_097_152, max_bytes=134_217_728) -> LobzStream`
   Returns a lazy, reusable `LobzStream` implementing `__arrow_c_schema__` and
   `__arrow_c_stream__`. Decoding runs on a bounded background Rust thread with
   the Python GIL released, streaming batches lazily without materializing the
-  entire file in RAM.
+  entire file in RAM. When `symbol` and/or `from_ts`/`to_ts` are provided,
+  non-matching parts are skipped in O(1) via the `LOBX` footer index.
 - `lobz.info(path, *, rows=2_097_152, max_bytes=134_217_728) -> dict`
   O(1) metadata inspection returning `format` (`"single"` | `"blocked"`),
-  `version`, `total_bytes`, `total_rows`, `min_ts`, `max_ts`, `parts`, and
-  `columns`.
+  `version`, `total_bytes`, `total_rows`, `min_ts`, `max_ts`, `parts`,
+  `columns`, and `symbols`.
 - `lobz.pack(data, path, *, rows=524_288, workers=1, single=False, fast=False, max_bytes=134_217_728) -> list[dict]`
   Imports any `__arrow_c_stream__` object (normalizing `Utf8View`/`LargeUtf8`
   string columns to `Utf8` on the fly for seamless Polars compatibility) and

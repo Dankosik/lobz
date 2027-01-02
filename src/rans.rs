@@ -824,6 +824,14 @@ pub(crate) struct Decoder<'a> {
 
 impl<'a> Decoder<'a> {
     pub(crate) fn new(payload: &'a [u8]) -> Result<Self> {
+        if payload.is_empty() {
+            return Ok(Self {
+                words: &[],
+                cursor: 0,
+                states: [0; LANES],
+                lane: 0,
+            });
+        }
         if payload.len() < 4 * LANES || !payload.len().is_multiple_of(2) {
             return Err(Error::corrupt("invalid rANS payload length"));
         }
@@ -895,7 +903,10 @@ impl<'a> Decoder<'a> {
     }
 
     pub(crate) fn finish(self) -> Result<()> {
-        if self.cursor != 0 || self.states != [RANS_L; LANES] {
+        if self.cursor != 0
+            || (self.states != [RANS_L; LANES]
+                && !(self.words.is_empty() && self.states == [0; LANES]))
+        {
             return Err(Error::corrupt(
                 "rANS stream did not terminate cleanly at sentinel state",
             ));

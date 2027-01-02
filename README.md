@@ -4,10 +4,11 @@
 
 `lobz` models the live state of an order book — active price levels, best-price anchors, per-level quantity history, short-lived order cancellations, and recent lot sizes — then entropy-codes the residuals with a self-contained, deterministic 12-bit rANS coder and Pcodec metadata lanes.
 
-- **~3.4× smaller than Parquet + Zstd-12** and **~1.6× smaller than Pcodec** on real multi-million-row exchange L2 feeds — bit-exact down to IEEE-754 `f64` bit patterns.
+- **~3.4× smaller than Parquet + Zstd-12** and **~1.6× smaller than Pcodec** on real multi-million-row exchange L2 feeds — bit-exact down to IEEE-754 `f64` bit patterns, plus exact integer ticks (`TicksBookSlice`), Arrow `Int64`/`UInt64`/`Decimal128` (`0..=18` decimals), and `Utf8View`/`LargeUtf8` columns.
+- **Universal L2 coverage (delta feeds, periodic top-N snapshots, short segments & multi-symbol archives):** automatically detects periodic Top-N snapshot feeds (e.g. Binance `depth20@100ms`, Deribit `book.20.100ms`) and applies reversible snapshot-diff encoding (**2.1×–4.0× smaller than Parquet**), keeps short segments compact via per-family default rANS clusters and compact varint/Pcodec sub-tables, and packs multi-symbol / multi-exchange tables into seekable `LOBP`/`LOBZ` archives with per-book price grids and independent snapshot-diff/delta selection.
 - **Fast multi-threaded I/O and low memory:** **~0.65 s** (`Optimal`) or **~0.55 s** (`--fast`, 29.0M rows/s) to pack and **~0.41–0.42 s** to unpack 15.8M rows (836 MB Arrow IPC → 29.8 MB) on 4 threads; low streaming RAM (~105–168 MiB peak RSS at 1t).
-- **O(1) inspection, indexed time slices & metadata-only scans:** `LOBZ` containers append a `LOBX` per-part `[min_ts, max_ts]` footer index (~1 KiB for 32 parts) for **~0.12 s** 1% time-window reads, while `decode_meta` / `lobz meta` skips rANS decoding completely (**8–21× faster**).
-- **Streaming replay & zero-copy Python interop:** `decode_events` replays integer ticks directly with zero output-column allocation (`decode_events_with_bbo` adds live BBO); separate [`python/`](python/README.md) bindings expose the Arrow PyCapsule Interface for direct **Polars (44.2M rows/s), PyArrow, and DuckDB** reads/writes without intermediate IPC files.
+- **O(1) inspection, indexed time & symbol slices, and metadata-only scans:** `LOBZ` containers append a `LOBX` per-part `[min_ts, max_ts]` and symbol footer index (~1 KiB for 32 parts) for **~0.12 s** 1% time-window reads and O(1) symbol part skipping (`--from-ts`/`--to-ts`/`--symbol`), while `decode_meta` / `lobz meta` skips rANS decoding completely (**8–21× faster**).
+- **Streaming replay & zero-copy Python interop:** `decode_events` replays integer ticks directly with zero output-column allocation (`decode_events_with_bbo` adds live BBO); separate [`python/`](python/README.md) bindings expose the Arrow PyCapsule Interface for direct **Polars (44.2M rows/s), PyArrow, and DuckDB** reads/writes with `lobz.scan(..., symbol=...)` and no intermediate IPC files.
 - **Zero `unsafe` code (`#![forbid(unsafe_code)]`)** in the Rust crate (PyCapsule C-FFI is isolated to [`python/`](python/README.md)), and minimal permissive dependencies: the core slice API (`--no-default-features`) depends only on `pco`, `crc32fast`, `fearless_simd`, and `strength_reduce`.
 - **Dual-licensed** under `MIT OR Apache-2.0`.
 
@@ -71,13 +72,26 @@ Because [Bookpack](https://github.com/ndidichenko/bookpack)'s specialized order-
 
 *²Bookpack `pack` reads gzipped JSONL and runs its first-reader check (`--verify-later` disables only the second reader); Bookpack read times measure in-memory `read_records(check=False)` without rebuilding JSON or writing Arrow IPC. Table 2 `lobz` rows are sums of 5-trial per-table medians on `e10c782` over the exact 5-column `[ts, side_is_bid, price, size, u]` Arrow IPC files. On `LTC` (`bk1`), Bookpack is 7% smaller than `lobz --single` at ~54× slower pack / ~20× slower read; on `AVAX` (`bk1`), `lobz` is 10–12% smaller and tens of times faster; on `BTC` (no exchange `u`), Bookpack's trial fell back from `bk1` to `xz`.*
 
+### 3. Multi-exchange snapshot feeds, short segments, and multi-symbol archives
+
+Measured across 5 real multi-exchange BTC feeds totaling **230,852 rows** (`binance` spot `depth20@100ms`, `binance` USDM `depth20@100ms`, `deribit` `book.20.100ms`, `kraken` spot delta, and `okx` swap delta), verifying exact `f64::to_bits()` roundtrip vs Parquet + Zstd-12:
+
+| Workload | Parquet Zstd-12 | `lobz` | Savings vs Parquet |
+|---|---:|---:|---:|
+| 5 exchanges, single file per feed (sum) | 376,559 B | **130,269 B** | **−65.4% (2.89× smaller)** |
+| — `binance` spot `depth20@100ms` (79,520 rows, auto Snapshot-Diff) | 41,245 B | **10,313 B** | **−75.0% (4.00× smaller)** |
+| — `deribit` `book.20.100ms` (24,520 rows, auto Snapshot-Diff) | 17,854 B | **8,475 B** | **−52.5% (2.11× smaller)** |
+| 5 exchanges, 13–16 short segments each (76 short parts) | 527,231 B | **210,128 B** | **−60.1% (2.51× smaller)** |
+| All 5 exchanges combined in 1 interleaved multi-symbol archive | 415,618 B | **133,011 B** | **−68.0% (3.12× smaller)** |
+| 50-symbol multi-coin archive (500k rows incl. 12-decimal meme coins, 10 parts) | 451,091 B | **171,819 B** | **−61.9% (2.63× smaller)** |
+
 ### Honest trade-offs
 
-- **Where `lobz` shines:** long single-instrument L2 archives (hundreds of thousands to millions of updates), archival storage cost, fast ingestion/packing (including 1-pass `--fast`), low streaming RAM, indexed timestamp slicing (`decode_range`), metadata-only scans (`decode_meta`), zero-allocation tick replay (`decode_events`), and zero-copy Polars/PyArrow/DuckDB loading.
+- **Where `lobz` shines:** single-instrument and multi-symbol L2 archives (both incremental delta feeds and periodic Top-N snapshot feeds), archival storage cost, fast ingestion/packing (including 1-pass `--fast`), low streaming RAM, indexed timestamp & symbol slicing (`decode_filtered`), metadata-only scans (`decode_meta`), zero-allocation tick replay (`decode_events`), and zero-copy Polars/PyArrow/DuckDB loading.
 - **Where another format is better:**
   - If **maximum single-threaded full-table decode throughput** matters more than storage size, **Pcodec** decodes ~2.9× faster single-threaded (`0.43 s` vs `1.25 s`, at ~1.6× the size). Multi-threaded `lobz` matches or beats it (`0.41–0.42 s` on 4 threads for 15.8M rows, or `44.2M rows/s` directly into Polars).
-  - If you are archiving **thousands of tiny multi-symbol fragments** mixed in small groups (dozens of updates per book before resetting), static per-part rANS tables and headers add overhead — adaptive byte/context coders or general columnar formats can beat `lobz` there.
-  - `lobz` targets **Level-2 (aggregated price-level)** books with exact decimal prices/quantities (`0..=9` decimal places, price span `<= 2^20` ticks per part); it is not designed for L3 order-by-order feeds or arbitrary floating-point scientific data.
+  - If you are archiving **microscopic standalone files of just a few dozen rows each**, fixed Arrow IPC schema headers (~330 B per standalone file) dominate total size — group multiple symbols into one multi-symbol `LOBP`/`LOBZ` part when possible.
+  - `lobz` targets **Level-2 (aggregated price-level)** books with exact decimal prices/quantities (`0..=18` decimal places, raw ticks `< 10^18`, price span `<= 2^20` ticks per book per part); it is not designed for L3 order-by-order feeds or arbitrary floating-point scientific data.
 
 ---
 
@@ -124,8 +138,8 @@ lobz verify --workers 4 book.lobz
 # Restore the full table back to Arrow IPC
 lobz unpack --workers 4 book.lobz restored.ipc
 
-# Extract only an inclusive timestamp slice (skips non-overlapping parts via LOBX index)
-lobz unpack --workers 4 --from-ts 1748750000000 --to-ts 1748750600000 book.lobz slice.ipc
+# Extract an inclusive timestamp and/or symbol slice (skips non-matching parts via LOBX index in O(1))
+lobz unpack --workers 4 --symbol BTC-USDT --from-ts 1748750000000 --to-ts 1748750600000 book.lobz slice.ipc
 ```
 
 ---
@@ -234,9 +248,11 @@ parts = lobz.pack(pl.read_ipc("book.ipc"), "book.lobz", rows=524_288, workers=4,
 meta = lobz.info("book.lobz")
 lobz.verify("book.lobz", workers=4)
 
-# Zero-copy streaming directly into Polars, PyArrow, or DuckDB (with optional LOBX time slice)
+# Zero-copy streaming directly into Polars, PyArrow, or DuckDB (with optional LOBX time/symbol filter)
 df = pl.DataFrame(lobz.scan("book.lobz", workers=4))
-slice_df = pl.DataFrame(lobz.scan("book.lobz", from_ts=meta["min_ts"], to_ts=meta["min_ts"] + 60_000))
+slice_df = pl.DataFrame(
+    lobz.scan("book.lobz", symbol="BTCUSDT", from_ts=meta["min_ts"], to_ts=meta["min_ts"] + 60_000)
+)
 table = pa.RecordBatchReader.from_stream(lobz.scan("book.lobz")).read_all()
 stream = lobz.scan("book.lobz")
 counts = duckdb.sql("SELECT side, count(*) FROM stream GROUP BY side").fetchall()

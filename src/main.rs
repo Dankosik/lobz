@@ -69,6 +69,9 @@ enum Command {
         /// Inclusive upper bound on the primary timestamp column (integer source units).
         #[arg(long, allow_hyphen_values = true)]
         to_ts: Option<i64>,
+        /// Filter rows to a single symbol (requires a `symbol` column; uses LOBX symbol index in O(1)).
+        #[arg(long)]
+        symbol: Option<String>,
     },
     /// Print file metadata, schema, timestamp bounds, and part index in O(1).
     Info {
@@ -100,6 +103,9 @@ enum Command {
         /// Inclusive upper bound on the primary timestamp column (integer source units).
         #[arg(long, allow_hyphen_values = true)]
         to_ts: Option<i64>,
+        /// Filter frames to a single symbol (requires a `symbol` column; uses LOBX symbol index in O(1)).
+        #[arg(long)]
+        symbol: Option<String>,
     },
     /// Verify container CRC32, footer index, per-part CRC32, and full lossless decoding.
     Verify {
@@ -166,6 +172,7 @@ fn run() -> Result<()> {
             max_bytes,
             from_ts,
             to_ts,
+            symbol,
         } => {
             let options = Options {
                 workers,
@@ -186,8 +193,8 @@ fn run() -> Result<()> {
                     writer.write(&batch)?;
                     Ok(())
                 };
-                if from_ts.is_some() || to_ts.is_some() {
-                    options.decode_range(reader, from_ts, to_ts, write)?;
+                if from_ts.is_some() || to_ts.is_some() || symbol.is_some() {
+                    options.decode_filtered(reader, from_ts, to_ts, symbol.as_deref(), write)?;
                 } else {
                     options.decode(reader, write)?;
                 }
@@ -214,6 +221,21 @@ fn run() -> Result<()> {
             );
             println!("parts:      {}", info.parts.len());
             println!("ts_range:   {}..={}", info.min_ts, info.max_ts);
+            if !info.symbols.is_empty() {
+                if info.symbols.len() <= 8 {
+                    println!(
+                        "symbols:    {} ({})",
+                        info.symbols.len(),
+                        info.symbols.join(", ")
+                    );
+                } else {
+                    println!(
+                        "symbols:    {} ({}, ...)",
+                        info.symbols.len(),
+                        info.symbols[..8].join(", ")
+                    );
+                }
+            }
             println!("columns:");
             for field in info.schema.fields() {
                 println!("  - {}: {:?}", field.name(), field.data_type());
@@ -227,6 +249,7 @@ fn run() -> Result<()> {
             max_bytes,
             from_ts,
             to_ts,
+            symbol,
         } => {
             let options = Options {
                 workers,
@@ -284,8 +307,14 @@ fn run() -> Result<()> {
                         writer.write(&batch)?;
                         Ok(())
                     };
-                    if from_ts.is_some() || to_ts.is_some() {
-                        options.decode_meta_range(reader, from_ts, to_ts, &mut write_part)?;
+                    if from_ts.is_some() || to_ts.is_some() || symbol.is_some() {
+                        options.decode_meta_filtered(
+                            reader,
+                            from_ts,
+                            to_ts,
+                            symbol.as_deref(),
+                            &mut write_part,
+                        )?;
                     } else {
                         options.decode_meta(reader, &mut write_part)?;
                     }
@@ -322,8 +351,14 @@ fn run() -> Result<()> {
                     }
                     Ok(())
                 };
-                if from_ts.is_some() || to_ts.is_some() {
-                    options.decode_meta_range(reader, from_ts, to_ts, &mut tally)?;
+                if from_ts.is_some() || to_ts.is_some() || symbol.is_some() {
+                    options.decode_meta_filtered(
+                        reader,
+                        from_ts,
+                        to_ts,
+                        symbol.as_deref(),
+                        &mut tally,
+                    )?;
                 } else {
                     options.decode_meta(reader, &mut tally)?;
                 }

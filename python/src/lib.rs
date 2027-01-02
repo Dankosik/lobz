@@ -86,6 +86,7 @@ fn file_info_to_dict<'py>(py: Python<'py>, info: &FileInfo) -> PyResult<Bound<'p
     dict.set_item("max_ts", info.max_ts)?;
     dict.set_item("parts", parts_to_list(py, &info.parts)?)?;
     dict.set_item("columns", columns_from_schema(&info.schema))?;
+    dict.set_item("symbols", &info.symbols)?;
     Ok(dict)
 }
 
@@ -100,8 +101,10 @@ pub struct LobzStream {
     options: Options,
     from_ts: Option<i64>,
     to_ts: Option<i64>,
+    symbol: Option<String>,
     schema: SchemaRef,
     total_rows: u64,
+    symbols: Vec<String>,
 }
 
 #[pymethods]
@@ -135,6 +138,7 @@ impl LobzStream {
             self.options,
             self.from_ts,
             self.to_ts,
+            self.symbol.clone(),
         );
         capsule::export_stream_capsule(py, Box::new(reader))
     }
@@ -158,7 +162,13 @@ impl LobzStream {
         self.to_ts
     }
 
-    /// Total rows recorded in the file header/footer (prior to time filtering).
+    /// Optional symbol filter.
+    #[getter]
+    fn symbol(&self) -> Option<&str> {
+        self.symbol.as_deref()
+    }
+
+    /// Total rows recorded in the file header/footer (prior to filtering).
     #[getter]
     fn total_rows(&self) -> u64 {
         self.total_rows
@@ -170,13 +180,20 @@ impl LobzStream {
         columns_from_schema(&self.schema)
     }
 
+    /// Deduplicated `symbol` values present in the archive (empty if no `symbol` column).
+    #[getter]
+    fn symbols(&self) -> Vec<String> {
+        self.symbols.clone()
+    }
+
     fn __repr__(&self) -> String {
         format!(
-            "LobzStream(path={:?}, total_rows={}, from_ts={:?}, to_ts={:?})",
+            "LobzStream(path={:?}, total_rows={}, from_ts={:?}, to_ts={:?}, symbol={:?})",
             self.path.to_string_lossy(),
             self.total_rows,
             self.from_ts,
             self.to_ts,
+            self.symbol,
         )
     }
 }
@@ -184,12 +201,13 @@ impl LobzStream {
 /// Opens a `.lobz` or `.lobp` archive for zero-copy streaming via the Arrow
 /// `PyCapsule` Interface.
 #[pyfunction]
-#[allow(clippy::needless_pass_by_value)]
+#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
 #[pyo3(signature = (
     path,
     *,
     from_ts = None,
     to_ts = None,
+    symbol = None,
     workers = 1,
     rows = DEFAULT_READ_ROWS,
     max_bytes = DEFAULT_MAX_BYTES,
@@ -199,6 +217,7 @@ fn scan(
     path: PathBuf,
     from_ts: Option<i64>,
     to_ts: Option<i64>,
+    symbol: Option<String>,
     workers: usize,
     rows: usize,
     max_bytes: usize,
@@ -223,13 +242,21 @@ fn scan(
         })
         .map_err(lobz_err_to_py)?;
 
+    if symbol.is_some() && info.schema.index_of("symbol").is_err() {
+        return Err(PyValueError::new_err(
+            "cannot filter by symbol: schema has no `symbol` column",
+        ));
+    }
+
     Ok(LobzStream {
         path,
         options,
         from_ts,
         to_ts,
+        symbol,
         schema: info.schema,
         total_rows: info.total_rows,
+        symbols: info.symbols,
     })
 }
 

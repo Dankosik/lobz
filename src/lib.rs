@@ -123,6 +123,9 @@ mod container {
     const MAX_FOOTER_BYTES: usize = 64 << 20;
     const LOBX_EXT_SYMBOLS: u8 = 1;
 
+    trait ReadSeek: Read + Seek {}
+    impl<T: Read + Seek> ReadSeek for T {}
+
     /// Container layout produced by [`Options::encode`].
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Format {
@@ -417,7 +420,7 @@ mod container {
 
         fn resolve_parts(
             &self,
-            src: &mut (impl Read + Seek),
+            src: &mut (impl Read + Seek + ?Sized),
             min_ts: Option<i64>,
             max_ts: Option<i64>,
             symbol: Option<&str>,
@@ -962,6 +965,14 @@ mod container {
             mut src: impl Read + Seek,
             mut consume: impl FnMut(BookEvent) -> Result<()>,
         ) -> Result<()> {
+            self.decode_events_dyn(&mut src, &mut consume)
+        }
+
+        fn decode_events_dyn(
+            self,
+            src: &mut dyn ReadSeek,
+            consume: &mut dyn FnMut(BookEvent) -> Result<()>,
+        ) -> Result<()> {
             self.validate()?;
             let total_bytes = src.seek(SeekFrom::End(0))?;
             src.rewind()?;
@@ -972,7 +983,7 @@ mod container {
                 PART_MAGIC => {
                     src.rewind()?;
                     let mut bytes = Vec::new();
-                    read_part(&mut src, &mut bytes, total_bytes, self.max_bytes)?;
+                    read_part(src, &mut bytes, total_bytes, self.max_bytes)?;
                     part::decode_events(
                         &bytes,
                         self.rows,
@@ -988,19 +999,11 @@ mod container {
                     Ok(())
                 }
                 CONTAINER_MAGIC => {
-                    let index = read_container_index(&mut src, total_bytes)?;
-                    verify_container_crc(&mut src, total_bytes)?;
+                    let index = read_container_index(src, total_bytes)?;
+                    verify_container_crc(src, total_bytes)?;
                     let selected: Vec<(usize, PartMeta)> =
                         index.parts.iter().copied().enumerate().collect();
-                    self.stream_container_events(
-                        &mut src,
-                        &index,
-                        &selected,
-                        None,
-                        None,
-                        None,
-                        &mut consume,
-                    )
+                    self.stream_container_events(src, &index, &selected, None, None, None, consume)
                 }
                 _ => Err(Error::corrupt("unrecognized LOBP/LOBZ file magic")),
             }
@@ -1032,6 +1035,17 @@ mod container {
             symbol: Option<&str>,
             mut consume: impl FnMut(BookEvent) -> Result<()>,
         ) -> Result<()> {
+            self.decode_events_filtered_dyn(&mut src, min_ts, max_ts, symbol, &mut consume)
+        }
+
+        fn decode_events_filtered_dyn(
+            self,
+            src: &mut dyn ReadSeek,
+            min_ts: Option<i64>,
+            max_ts: Option<i64>,
+            symbol: Option<&str>,
+            consume: &mut dyn FnMut(BookEvent) -> Result<()>,
+        ) -> Result<()> {
             self.validate()?;
             if let (Some(lo), Some(hi)) = (min_ts, max_ts)
                 && lo > hi
@@ -1039,7 +1053,7 @@ mod container {
                 return Err(Error::InvalidOptions("min_ts must be <= max_ts"));
             }
             if min_ts.is_none() && max_ts.is_none() && symbol.is_none() {
-                return self.decode_events(src, consume);
+                return self.decode_events_dyn(src, consume);
             }
 
             let lo = min_ts.unwrap_or(i64::MIN);
@@ -1053,7 +1067,7 @@ mod container {
                 PART_MAGIC => {
                     src.rewind()?;
                     let mut bytes = Vec::new();
-                    read_part(&mut src, &mut bytes, total_bytes, self.max_bytes)?;
+                    read_part(src, &mut bytes, total_bytes, self.max_bytes)?;
                     let hdr = part::inspect_part(&bytes)?;
                     if symbol.is_some() && hdr.schema.index_of("symbol").is_err() {
                         return Err(Error::InvalidOptions(
@@ -1081,20 +1095,14 @@ mod container {
                     Ok(())
                 }
                 CONTAINER_MAGIC => {
-                    let index = read_container_index(&mut src, total_bytes)?;
+                    let index = read_container_index(src, total_bytes)?;
                     let selected =
-                        index.resolve_parts(&mut src, min_ts, max_ts, symbol, self.max_bytes)?;
+                        index.resolve_parts(src, min_ts, max_ts, symbol, self.max_bytes)?;
                     if selected.is_empty() {
                         return Ok(());
                     }
                     self.stream_container_events(
-                        &mut src,
-                        &index,
-                        &selected,
-                        min_ts,
-                        max_ts,
-                        symbol,
-                        &mut consume,
+                        src, &index, &selected, min_ts, max_ts, symbol, consume,
                     )
                 }
                 _ => Err(Error::corrupt("unrecognized LOBP/LOBZ file magic")),
@@ -1104,13 +1112,13 @@ mod container {
         #[allow(clippy::too_many_arguments)]
         fn stream_container_events(
             self,
-            src: &mut (impl Read + Seek),
+            src: &mut dyn ReadSeek,
             index: &ContainerIndex,
             parts: &[(usize, PartMeta)],
             min_ts: Option<i64>,
             max_ts: Option<i64>,
             symbol: Option<&str>,
-            consume: &mut impl FnMut(BookEvent) -> Result<()>,
+            consume: &mut dyn FnMut(BookEvent) -> Result<()>,
         ) -> Result<()> {
             let mut schema: Option<SchemaRef> = None;
             if self.workers == 1 {
@@ -1134,7 +1142,7 @@ mod container {
                         min_ts,
                         max_ts,
                         symbol,
-                        &mut *consume,
+                        consume,
                     )?;
                     index.verify_part_symbols(part_idx, &stats.symbols)?;
                     if schema.is_none() {
@@ -1176,7 +1184,7 @@ mod container {
                         min_ts,
                         max_ts,
                         symbol,
-                        |ev| {
+                        &mut |ev| {
                             if buf.1.is_empty()
                                 && full_part
                                 && buf.1.capacity() < meta.rows as usize
@@ -1673,6 +1681,23 @@ mod container {
             symbol: Option<&str>,
             mut consume: impl FnMut(BookEvent, &BookState) -> Result<()>,
         ) -> Result<()> {
+            self.decode_events_with_book_filtered_dyn(
+                &mut src,
+                min_ts,
+                max_ts,
+                symbol,
+                &mut consume,
+            )
+        }
+
+        fn decode_events_with_book_filtered_dyn(
+            self,
+            src: &mut dyn ReadSeek,
+            min_ts: Option<i64>,
+            max_ts: Option<i64>,
+            symbol: Option<&str>,
+            consume: &mut dyn FnMut(BookEvent, &BookState) -> Result<()>,
+        ) -> Result<()> {
             self.validate()?;
             if let (Some(lo), Some(hi)) = (min_ts, max_ts)
                 && lo > hi
@@ -1691,7 +1716,7 @@ mod container {
                 PART_MAGIC => {
                     src.rewind()?;
                     let mut bytes = Vec::new();
-                    read_part(&mut src, &mut bytes, total_bytes, self.max_bytes)?;
+                    read_part(src, &mut bytes, total_bytes, self.max_bytes)?;
                     if min_ts.is_some() || max_ts.is_some() || symbol.is_some() {
                         let hdr = part::inspect_part(&bytes)?;
                         if symbol.is_some() && hdr.schema.index_of("symbol").is_err() {
@@ -1722,7 +1747,7 @@ mod container {
                         None,
                         symbol,
                         true,
-                        |item| match item {
+                        &mut |item| match item {
                             BookPartItem::Seed(seed) => {
                                 if let Some(s) = seed {
                                     book = BookState::from_seed(&s);
@@ -1741,17 +1766,17 @@ mod container {
                     Ok(())
                 }
                 CONTAINER_MAGIC => {
-                    let index = read_container_index(&mut src, total_bytes)?;
+                    let index = read_container_index(src, total_bytes)?;
                     if symbol.is_none() && index.symbols.len() > 1 {
                         return Err(Error::invalid_input(
                             "symbol filter required for multi-book BBO replay",
                         ));
                     }
                     let selected = if min_ts.is_none() && max_ts.is_none() && symbol.is_none() {
-                        verify_container_crc(&mut src, total_bytes)?;
+                        verify_container_crc(src, total_bytes)?;
                         index.parts.iter().copied().enumerate().collect()
                     } else {
-                        index.resolve_parts(&mut src, min_ts, max_ts, symbol, self.max_bytes)?
+                        index.resolve_parts(src, min_ts, max_ts, symbol, self.max_bytes)?
                     };
                     if selected.is_empty() {
                         return Ok(());
@@ -1766,7 +1791,7 @@ mod container {
                         let mut scratch = Scratch::default();
                         let mut bytes = Vec::new();
                         for &(part_idx, meta) in &selected {
-                            read_indexed_part(&mut src, meta, &mut bytes, self.max_bytes)?;
+                            read_indexed_part(src, meta, &mut bytes, self.max_bytes)?;
                             let expected = PartStats {
                                 rows: meta.rows,
                                 min_ts: meta.min_ts,
@@ -1784,7 +1809,7 @@ mod container {
                                 first_book_key.as_deref(),
                                 symbol,
                                 want_seed,
-                                |item| match item {
+                                &mut |item| match item {
                                     BookPartItem::Seed(seed) => {
                                         if let Some(s) = seed {
                                             book = BookState::from_seed(&s);
@@ -1826,7 +1851,7 @@ mod container {
                                 return Ok(None);
                             };
                             idx += 1;
-                            read_indexed_part(&mut src, meta, &mut buf.0, self.max_bytes)?;
+                            read_indexed_part(src, meta, &mut buf.0, self.max_bytes)?;
                             Ok(Some((part_idx, meta)))
                         },
                         |(part_idx, meta), scratch, buf| {
@@ -1848,7 +1873,7 @@ mod container {
                                 None,
                                 symbol,
                                 true,
-                                |item| match item {
+                                &mut |item| match item {
                                     BookPartItem::Seed(seed) => {
                                         part_seed = seed;
                                         Ok(())
@@ -2282,7 +2307,7 @@ mod container {
     }
 
     fn read_container_index(
-        src: &mut (impl Read + Seek),
+        src: &mut (impl Read + Seek + ?Sized),
         total_bytes: u64,
     ) -> Result<ContainerIndex> {
         let min_len = CONTAINER_HEADER_LEN + 4 + 4 + FOOTER_ENTRY_LEN as u64 + FOOTER_TRAILER_LEN;
@@ -2460,7 +2485,7 @@ mod container {
         })
     }
 
-    fn verify_container_crc(src: &mut (impl Read + Seek), total_bytes: u64) -> Result<()> {
+    fn verify_container_crc(src: &mut (impl Read + Seek + ?Sized), total_bytes: u64) -> Result<()> {
         src.rewind()?;
         let mut remaining = total_bytes
             .checked_sub(4)
@@ -2480,7 +2505,7 @@ mod container {
     }
 
     fn read_indexed_part(
-        src: &mut (impl Read + Seek),
+        src: &mut (impl Read + Seek + ?Sized),
         meta: PartMeta,
         out: &mut Vec<u8>,
         max_bytes: usize,
@@ -2495,7 +2520,12 @@ mod container {
         read_part(src, out, u64::from(meta.len), max_bytes)
     }
 
-    fn read_part(src: &mut impl Read, out: &mut Vec<u8>, len: u64, limit: usize) -> Result<()> {
+    fn read_part(
+        src: &mut (impl Read + ?Sized),
+        out: &mut Vec<u8>,
+        len: u64,
+        limit: usize,
+    ) -> Result<()> {
         if len == 0 || len > limit as u64 {
             return Err(Error::LimitExceeded(
                 "LOBP part length is zero or exceeds max_bytes",

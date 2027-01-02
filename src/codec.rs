@@ -1989,13 +1989,13 @@ pub(crate) fn frames_ts_bounds(frames: &[Frame]) -> (i64, i64) {
     (min_ts, max_ts)
 }
 
-struct EventSink<'a, F> {
+struct EventSink<'a> {
     header: BookHeader,
     price_map: PriceMap<'a>,
-    consume: F,
+    consume: &'a mut dyn FnMut(BookEvent) -> Result<()>,
 }
 
-impl<F: FnMut(BookEvent) -> Result<()>> levels::RowSink for EventSink<'_, F> {
+impl levels::RowSink for EventSink<'_> {
     #[inline]
     fn emit(
         &mut self,
@@ -2023,16 +2023,16 @@ impl<F: FnMut(BookEvent) -> Result<()>> levels::RowSink for EventSink<'_, F> {
 }
 
 #[cfg(feature = "arrow")]
-struct RangeEventSink<'a, F> {
+struct RangeEventSink<'a> {
     header: BookHeader,
     price_map: PriceMap<'a>,
     lo: i64,
     hi: i64,
-    consume: F,
+    consume: &'a mut dyn FnMut(BookEvent) -> Result<()>,
 }
 
 #[cfg(feature = "arrow")]
-impl<F: FnMut(BookEvent) -> Result<()>> levels::RowSink for RangeEventSink<'_, F> {
+impl levels::RowSink for RangeEventSink<'_> {
     #[inline]
     fn emit(
         &mut self,
@@ -2063,13 +2063,13 @@ impl<F: FnMut(BookEvent) -> Result<()>> levels::RowSink for RangeEventSink<'_, F
     }
 }
 
-struct BboEventSink<'a, F> {
+struct BboEventSink<'a> {
     header: BookHeader,
     price_map: PriceMap<'a>,
-    consume: F,
+    consume: &'a mut dyn FnMut(BookEvent, BookBbo) -> Result<()>,
 }
 
-impl<F: FnMut(BookEvent, BookBbo) -> Result<()>> levels::RowSink for BboEventSink<'_, F> {
+impl levels::RowSink for BboEventSink<'_> {
     const TRACK_BBO: bool = true;
 
     #[inline]
@@ -2775,7 +2775,7 @@ impl Scratch {
         &mut self,
         parsed: &ParsedBodyMeta<'_>,
         mut aux_budget: Option<usize>,
-        consume: impl FnMut(BookEvent) -> Result<()>,
+        consume: &mut dyn FnMut(BookEvent) -> Result<()>,
     ) -> Result<()> {
         let (_continues_snapshot, diff_state, dict, model_bytes) = decode_parsed_sidecar(
             parsed,
@@ -2831,8 +2831,8 @@ impl Scratch {
     fn unpack_events_with_seed_from_parsed(
         &mut self,
         parsed: &ParsedBodyMeta<'_>,
-        on_seed: impl FnOnce(Option<BookSeed>) -> Result<()>,
-        consume: impl FnMut(BookEvent, BookBbo) -> Result<()>,
+        on_seed: &mut dyn FnMut(Option<BookSeed>) -> Result<()>,
+        consume: &mut dyn FnMut(BookEvent, BookBbo) -> Result<()>,
     ) -> Result<()> {
         let (continues_snapshot, diff_state, dict, model_bytes) = decode_parsed_sidecar(
             parsed,
@@ -2904,7 +2904,7 @@ impl Scratch {
         min_ts: Option<i64>,
         max_ts: Option<i64>,
         mut aux_budget: Option<usize>,
-        consume: impl FnMut(BookEvent) -> Result<()>,
+        consume: &mut dyn FnMut(BookEvent) -> Result<()>,
     ) -> Result<()> {
         if min_ts.is_none() && max_ts.is_none() {
             return self.unpack_events_from_parsed(parsed, aux_budget, consume);
@@ -3426,11 +3426,11 @@ pub fn decode_events_with(
     bytes: &[u8],
     max_rows: usize,
     scratch: &mut Scratch,
-    consume: impl FnMut(BookEvent) -> Result<()>,
+    mut consume: impl FnMut(BookEvent) -> Result<()>,
 ) -> Result<BookHeader> {
     let (rows, body) = parse_core_header(bytes, max_rows)?;
     let parsed = parse_body_meta(rows, body)?;
-    scratch.unpack_events_from_parsed(&parsed, None, consume)?;
+    scratch.unpack_events_from_parsed(&parsed, None, &mut consume)?;
     Ok(parsed.header)
 }
 
@@ -3454,11 +3454,16 @@ pub fn decode_events_with_seed(
     max_rows: usize,
     scratch: &mut Scratch,
     on_seed: impl FnOnce(Option<BookSeed>) -> Result<()>,
-    consume: impl FnMut(BookEvent, BookBbo) -> Result<()>,
+    mut consume: impl FnMut(BookEvent, BookBbo) -> Result<()>,
 ) -> Result<BookHeader> {
     let (rows, body) = parse_core_header(bytes, max_rows)?;
     let parsed = parse_body_meta(rows, body)?;
-    scratch.unpack_events_with_seed_from_parsed(&parsed, on_seed, consume)?;
+    let mut on_seed = Some(on_seed);
+    scratch.unpack_events_with_seed_from_parsed(
+        &parsed,
+        &mut |seed| on_seed.take().expect("on_seed called once")(seed),
+        &mut consume,
+    )?;
     Ok(parsed.header)
 }
 
@@ -4466,7 +4471,7 @@ impl Scratch {
         book_mask: Option<&[bool]>,
         min_ts: Option<i64>,
         max_ts: Option<i64>,
-        mut consume: impl FnMut(BookEvent) -> Result<()>,
+        consume: &mut dyn FnMut(BookEvent) -> Result<()>,
     ) -> Result<()> {
         self.price_table.clear();
         self.seed_bids.clear();
@@ -4544,7 +4549,7 @@ impl Scratch {
                     let mut sink = EventSink {
                         header: book.header,
                         price_map,
-                        consume: &mut consume,
+                        consume: &mut *consume,
                     };
                     if let Some((ref diff_counts, diff_rows)) = book.diff_state {
                         levels::transfer_snapshot_diff(
@@ -4579,7 +4584,7 @@ impl Scratch {
                         price_map,
                         lo: min_ts.unwrap_or(i64::MIN),
                         hi: max_ts.unwrap_or(i64::MAX),
-                        consume: &mut consume,
+                        consume: &mut *consume,
                     };
                     if let Some((ref diff_counts, diff_rows)) = book.diff_state {
                         levels::transfer_snapshot_diff(
@@ -5373,7 +5378,7 @@ mod tests {
                 Some(&[false, true]),
                 None,
                 None,
-                |ev| {
+                &mut |ev| {
                     ev_b1.push((ev.price_ticks, ev.qty_lots));
                     Ok(())
                 },
@@ -5388,7 +5393,7 @@ mod tests {
                 None,
                 None,
                 None,
-                |ev| {
+                &mut |ev| {
                     ev_all.push((ev.ts, ev.price_ticks, ev.qty_lots));
                     Ok(())
                 },

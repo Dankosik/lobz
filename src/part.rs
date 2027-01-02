@@ -1241,7 +1241,7 @@ pub(crate) fn decode_events_for_book(
     expected_book_key: Option<&[String]>,
     symbol: Option<&str>,
     want_seed: bool,
-    mut consume: impl FnMut(BookPartItem) -> Result<()>,
+    consume: &mut dyn FnMut(BookPartItem) -> Result<()>,
 ) -> Result<BookPartMeta> {
     let (hdr, layout, strings, _side_bytes, body) = parse_part_prefix(bytes, Some(max_rows))?;
     let rows = hdr.rows as usize;
@@ -1333,7 +1333,7 @@ pub(crate) fn decode_events_for_book(
                     .transpose()?;
                 consume(BookPartItem::Seed(seed))?;
             }
-            scratch.unpack_events_range(&parsed, None, None, Some(aux_budget), |ev| {
+            scratch.unpack_events_range(&parsed, None, None, Some(aux_budget), &mut |ev| {
                 consume(BookPartItem::Event(ev))
             })?;
             Ok(BookPartMeta {
@@ -1410,7 +1410,7 @@ pub(crate) fn decode_events_for_book(
                 Some(&book_mask),
                 None,
                 None,
-                |ev| consume(BookPartItem::Event(ev)),
+                &mut |ev| consume(BookPartItem::Event(ev)),
             )?;
             Ok(BookPartMeta {
                 stats,
@@ -1434,7 +1434,7 @@ pub(crate) fn decode_events(
     min_ts: Option<i64>,
     max_ts: Option<i64>,
     symbol: Option<&str>,
-    consume: impl FnMut(BookEvent) -> Result<()>,
+    consume: &mut dyn FnMut(BookEvent) -> Result<()>,
 ) -> Result<(PartStats, SchemaRef)> {
     let (hdr, layout, strings, _side_bytes, body) = parse_part_prefix(bytes, Some(max_rows))?;
     let rows = hdr.rows as usize;
